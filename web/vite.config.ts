@@ -83,6 +83,9 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
+      "@/shared/api/overlayRequestPolicy": fileURLToPath(
+        new URL("./src/shared/api/northrouterRequestPolicy.ts", import.meta.url),
+      ),
       "@/app/nav/overlayWalletSlot": fileURLToPath(
         new URL("./src/app/nav/northrouterWalletSlot.tsx", import.meta.url),
       ),
