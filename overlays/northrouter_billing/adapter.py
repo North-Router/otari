@@ -320,8 +320,11 @@ class NorthRouterBillingAdapter(BillingPort):
         billed: BilledModel | None,
         tools: frozenset[str],
         actor_user_id: uuid.UUID | None,
+        api_key_id: str | None = None,
     ) -> None:
-        del tools, actor_user_id
+        # NorthRouter funds do not differ per API key, so the key is accepted
+        # for port compatibility and ignored.
+        del tools, actor_user_id, api_key_id
         org = await self._find(organization_id)
         if org is None:
             raise NorthRouterInsufficientFundsError(_ZERO)
