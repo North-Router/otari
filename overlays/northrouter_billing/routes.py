@@ -53,13 +53,13 @@ from northrouter_billing.models import (
     NrStatusEvent,
     _money,
 )
-from northrouter_billing.settings import MASTER, BillingSettings, current_settings
+from northrouter_billing.settings import CREDIT_CURRENCY, MASTER, BillingSettings, current_settings
 
 billing_router = APIRouter(prefix="/nr/billing", tags=["NorthRouter billing"])
 logger = logging.getLogger(__name__)
 
 _DECIMAL_AMOUNT = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
-_INVALID_AMOUNT = "amount must be a finite non-zero decimal USD amount"
+_INVALID_AMOUNT = "amount must be a finite non-zero decimal amount of credits (CAD)"
 # How far ahead of this server's clock a status decision may claim to take effect.
 _STATUS_CLOCK_SKEW = timedelta(minutes=5)
 # The shortest life a free-credit grant's explicit expiry may give its lot.
@@ -71,7 +71,7 @@ SettingsDep = Annotated[BillingSettings, Depends(current_settings)]
 
 
 class GrantRequest(BaseModel):
-    """A signed USD grant or reversal and its stable idempotency key."""
+    """A signed grant or reversal in credits (CAD) and its stable idempotency key."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -327,8 +327,8 @@ def _parse_amount(raw: str, settings: BillingSettings) -> Decimal:
         raise HTTPException(status_code=422, detail=_INVALID_AMOUNT) from exc
     if amount == 0:
         raise HTTPException(status_code=422, detail=_INVALID_AMOUNT)
-    if abs(amount) > settings.max_grant_usd:
-        raise HTTPException(status_code=422, detail=f"amount must be at most {settings.max_grant_usd} USD either way")
+    if abs(amount) > settings.max_grant:
+        raise HTTPException(status_code=422, detail=f"amount must be at most {settings.max_grant} credits either way")
     return amount
 
 
@@ -501,7 +501,7 @@ async def grant_funds(
     balance_after = org.balance
     await db.commit()
     logger.info(
-        "Billing %s of %s USD applied to organization %s by %s (key %s)",
+        "Billing %s of %s credits applied to organization %s by %s (key %s)",
         ledger_type,
         amount,
         organization_id,
@@ -664,7 +664,7 @@ async def expire_lot(
     await db.commit()
     if written_off > 0:
         logger.info(
-            "Billing write-off of %s USD from lot %s of organization %s by %s",
+            "Billing write-off of %s credits from lot %s of organization %s by %s",
             written_off,
             lot_id,
             organization_id,
@@ -832,7 +832,7 @@ async def get_my_account(
         "balance": str(balance),
         "held": str(held),
         "available": str(_money(balance - held)),
-        "currency": "USD",
+        "currency": CREDIT_CURRENCY,
     }
     credit = await _free_credit(db, org.id, datetime.now(UTC))
     if _money(credit["balance"]) > 0:
@@ -937,7 +937,8 @@ async def get_account(
         "balance": str(balance),
         "held": str(held),
         "available": str(_money(balance - held)),
-        "min_available": str(settings.min_available_usd),
+        "currency": CREDIT_CURRENCY,
+        "min_available": str(settings.min_available),
         "concurrency_limit": settings.concurrency_limit,
     }
     if reader.internal:
@@ -1000,19 +1001,32 @@ async def get_ledger(
         await db.scalars(query.order_by(NrLedgerEntry.created_at.desc(), NrLedgerEntry.id.desc()).limit(limit + 1))
     )
     page, more = entries[:limit], len(entries) > limit
-    data: list[dict[str, Any]] = []
-    for entry in page:
-        row: dict[str, Any] = {
-            "id": str(entry.id),
-            "type": entry.type,
-            "amount": str(entry.amount),
-            "description": entry.description,
-            "created_at": _utc(entry.created_at).isoformat(),
-            # Free-credit grants leave the balance alone, and a charge drawn from
-            # several lots spans several rows; scope is what explains both.
-            "scope": entry.scope,
-        }
-        if reader.internal:
-            row["ref"] = entry.ref
-        data.append(row)
-    return {"data": data, "next_cursor": _encode_cursor(page[-1]) if more and page else None}
+    return {
+        "data": [ledger_row(entry, internal=reader.internal) for entry in page],
+        "next_cursor": _encode_cursor(page[-1]) if more and page else None,
+    }
+
+
+def ledger_row(entry: NrLedgerEntry, *, internal: bool) -> dict[str, Any]:
+    """One ledger entry as a reader sees it; ``internal`` adds the service's own reference."""
+    row: dict[str, Any] = {
+        "id": str(entry.id),
+        "type": entry.type,
+        "amount": str(entry.amount),
+        "currency": CREDIT_CURRENCY,
+        "description": entry.description,
+        "created_at": _utc(entry.created_at).isoformat(),
+        # Free-credit grants leave the balance alone, and a charge drawn from
+        # several lots spans several rows; scope is what explains both.
+        "scope": entry.scope,
+        # On a charge: what core priced it at, in which currency, and the rate applied.
+        "source_amount": str(_money(entry.source_amount)) if entry.source_amount is not None else None,
+        "source_currency": entry.source_currency,
+        "fx_rate": str(entry.fx_rate) if entry.fx_rate is not None else None,
+        "provider": entry.provider,
+        "instance": entry.instance,
+        "model": entry.model,
+    }
+    if internal:
+        row["ref"] = entry.ref
+    return row

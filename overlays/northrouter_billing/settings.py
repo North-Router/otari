@@ -1,6 +1,7 @@
 """The overlay's environment configuration, validated once when the overlay is bound."""
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -9,9 +10,23 @@ from northrouter_billing.models import MONEY_MAX, _money
 
 MIN_SERVICE_TOKEN_LENGTH = 32
 DEFAULT_CONCURRENCY_LIMIT = 8
-DEFAULT_MIN_AVAILABLE_USD = Decimal("1.00")
-DEFAULT_MAX_GRANT_USD = Decimal("10000")
+DEFAULT_MIN_AVAILABLE = Decimal("1.00")
+DEFAULT_MAX_GRANT = Decimal("10000")
 DEFAULT_FREE_CREDIT_EXPIRY_DAYS = 365
+# What the balance and every ledger amount are counted in: 1 credit is one Canadian dollar.
+CREDIT_CURRENCY = "CAD"
+DEFAULT_PRICE_CURRENCY = "USD"
+DEFAULT_FX_MAX_AGE_MINUTES = 60
+MAX_FX_MARGIN_PERCENT = Decimal("10")
+# The Stripe API version the FX Quotes call pins. FX Quotes is a preview API, so
+# only a preview version serves it; confirm the current one before changing this.
+DEFAULT_FX_STRIPE_API_VERSION = "2026-11-18.preview"
+_CURRENCY = re.compile(r"^[A-Z]{3}$")
+DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("25"), Decimal("100"))
+DEFAULT_PURCHASE_MIN = Decimal("5")
+DEFAULT_PURCHASE_MAX = Decimal("500")
+# Stripe's smallest charge in CAD.
+STRIPE_MIN_CAD = Decimal("0.50")
 # Keeps a defaulted expiry within the one year an explicit one is allowed.
 MAX_FREE_CREDIT_EXPIRY_DAYS = 365
 
@@ -29,17 +44,42 @@ class BillingSettings:
     oauth_client_id: str | None
     """The registered OAuth app whose keys may read billing, or ``None`` for none."""
     concurrency_limit: int
-    min_available_usd: Decimal
-    max_grant_usd: Decimal
+    min_available: Decimal
+    """Credits (CAD) below which deployment-paid requests are refused."""
+    max_grant: Decimal
+    """The largest single grant or reversal, in credits (CAD)."""
     free_credit_default_expiry_days: int
+    stripe_secret_key: str | None = None
+    """Stripe API key, or ``None`` when Stripe is not configured (no FX refresh, no purchases)."""
+    fx_stripe_api_version: str = DEFAULT_FX_STRIPE_API_VERSION
+    fx_margin_percent: Decimal = Decimal("0")
+    """Added to Stripe's base rate before a rate is applied; shown to customers when non-zero."""
+    fx_max_age_minutes: int = DEFAULT_FX_MAX_AGE_MINUTES
+    """Past this age the newest rate is still applied, but reported stale."""
+    price_currency_default: str = DEFAULT_PRICE_CURRENCY
+    """The currency a provider instance's prices are in when no row in ``nr_price_currencies`` names one."""
+    tool_price_currency: str = DEFAULT_PRICE_CURRENCY
+    """The currency gateway-run tools (web search and the like) are priced in."""
+    billing_url: str | None = None
+    """Where a customer adds funds; given to a refused request as its action link."""
+    purchase_presets: tuple[Decimal, ...] = DEFAULT_PURCHASE_PRESETS
+    """The credit purchases the dashboard offers as one-click amounts, in CAD."""
+    purchase_min: Decimal = DEFAULT_PURCHASE_MIN
+    purchase_max: Decimal = DEFAULT_PURCHASE_MAX
 
     def __repr__(self) -> str:
-        # Never render the tokens, wherever a settings object ends up printed.
+        # Never render the tokens or keys, wherever a settings object ends up printed.
         return (
             f"BillingSettings(service_tokens=<{len(self.service_tokens)} hidden>, "
             f"oauth_client_id={self.oauth_client_id!r}, concurrency_limit={self.concurrency_limit}, "
-            f"min_available_usd={self.min_available_usd}, max_grant_usd={self.max_grant_usd}, "
-            f"free_credit_default_expiry_days={self.free_credit_default_expiry_days})"
+            f"min_available={self.min_available}, max_grant={self.max_grant}, "
+            f"free_credit_default_expiry_days={self.free_credit_default_expiry_days}, "
+            f"stripe_secret_key={'<hidden>' if self.stripe_secret_key else None}, "
+            f"fx_stripe_api_version={self.fx_stripe_api_version!r}, fx_margin_percent={self.fx_margin_percent}, "
+            f"fx_max_age_minutes={self.fx_max_age_minutes}, price_currency_default={self.price_currency_default!r}, "
+            f"tool_price_currency={self.tool_price_currency!r}, billing_url={self.billing_url!r}, "
+            f"purchase_presets={tuple(str(p) for p in self.purchase_presets)}, purchase_min={self.purchase_min}, "
+            f"purchase_max={self.purchase_max})"
         )
 
 
@@ -51,6 +91,47 @@ def _decimal(environ: Mapping[str, str], name: str, default: Decimal) -> Decimal
         return _money(Decimal(raw))
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a finite decimal") from exc
+
+
+def _aliased(environ: Mapping[str, str], name: str, legacy: str) -> str:
+    """The variable a setting is read from: ``name`` when set, else its legacy ``_USD`` spelling."""
+    return name if environ.get(name, "").strip() or not environ.get(legacy, "").strip() else legacy
+
+
+def _currency(environ: Mapping[str, str], name: str, default: str) -> str:
+    value = environ.get(name, "").strip().upper() or default
+    if not _CURRENCY.fullmatch(value):
+        raise ValueError(f"{name} must be a three-letter ISO 4217 currency code")
+    return value
+
+
+def _positive_int(environ: Mapping[str, str], name: str, default: int, maximum: int) -> int:
+    raw = environ.get(name, "").strip()
+    error = f"{name} must be a whole number between 1 and {maximum}"
+    try:
+        value = int(raw) if raw else default
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if not 1 <= value <= maximum:
+        raise ValueError(error)
+    return value
+
+
+def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: Decimal) -> tuple[Decimal, ...]:
+    raw = environ.get(name, "").strip()
+    error = f"{name} must be a comma-separated list of amounts within the purchase minimum and maximum"
+    values: tuple[Decimal, ...]
+    if not raw:
+        values = DEFAULT_PURCHASE_PRESETS
+    else:
+        try:
+            values = tuple(_money(Decimal(part.strip())) for part in raw.split(","))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(error) from exc
+    presets = tuple(sorted({_money(value) for value in values}))
+    if not presets or any(not minimum <= value <= maximum for value in presets):
+        raise ValueError(error)
+    return presets
 
 
 def _token(environ: Mapping[str, str], name: str) -> str | None:
@@ -90,13 +171,16 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     if limit < 1:
         raise ValueError("NORTHROUTER_ORG_CONCURRENCY_LIMIT must be a positive integer")
 
-    minimum = _decimal(env, "NORTHROUTER_MIN_AVAILABLE_USD", DEFAULT_MIN_AVAILABLE_USD)
+    # Balances are CAD credits; the _USD spellings predate that and are still read.
+    minimum_name = _aliased(env, "NORTHROUTER_MIN_AVAILABLE", "NORTHROUTER_MIN_AVAILABLE_USD")
+    minimum = _decimal(env, minimum_name, DEFAULT_MIN_AVAILABLE)
     if minimum < 0:
-        raise ValueError("NORTHROUTER_MIN_AVAILABLE_USD must not be negative")
+        raise ValueError(f"{minimum_name} must not be negative")
 
-    max_grant = _decimal(env, "NORTHROUTER_MAX_GRANT_USD", DEFAULT_MAX_GRANT_USD)
+    max_grant_name = _aliased(env, "NORTHROUTER_MAX_GRANT", "NORTHROUTER_MAX_GRANT_USD")
+    max_grant = _decimal(env, max_grant_name, DEFAULT_MAX_GRANT)
     if max_grant <= 0 or max_grant > MONEY_MAX:
-        raise ValueError(f"NORTHROUTER_MAX_GRANT_USD must be positive and at most {MONEY_MAX}")
+        raise ValueError(f"{max_grant_name} must be positive and at most {MONEY_MAX}")
 
     expiry_error = f"NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS must be between 1 and {MAX_FREE_CREDIT_EXPIRY_DAYS}"
     raw_expiry_days = env.get("NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS", "").strip()
@@ -107,14 +191,46 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     if not 1 <= expiry_days <= MAX_FREE_CREDIT_EXPIRY_DAYS:
         raise ValueError(expiry_error)
 
+    stripe_key = env.get("NORTHROUTER_STRIPE_SECRET_KEY", "").strip() or None
+    if stripe_key is not None and not stripe_key.startswith(("sk_test_", "sk_live_", "rk_test_", "rk_live_")):
+        raise ValueError("NORTHROUTER_STRIPE_SECRET_KEY must be a Stripe secret or restricted key")
+    api_version = env.get("NORTHROUTER_FX_STRIPE_API_VERSION", "").strip() or DEFAULT_FX_STRIPE_API_VERSION
+
+    margin = _decimal(env, "NORTHROUTER_FX_MARGIN_PERCENT", Decimal("0"))
+    if not Decimal("0") <= margin <= MAX_FX_MARGIN_PERCENT:
+        raise ValueError(f"NORTHROUTER_FX_MARGIN_PERCENT must be between 0 and {MAX_FX_MARGIN_PERCENT}")
+
+    billing_url = env.get("NORTHROUTER_BILLING_URL", "").strip() or None
+    if billing_url is not None and not billing_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        raise ValueError("NORTHROUTER_BILLING_URL must be an https:// URL")
+
+    purchase_min = _decimal(env, "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", DEFAULT_PURCHASE_MIN)
+    purchase_max = _decimal(env, "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", DEFAULT_PURCHASE_MAX)
+    if purchase_min < STRIPE_MIN_CAD:
+        raise ValueError(f"NORTHROUTER_STRIPE_MIN_PURCHASE_CAD must be at least {STRIPE_MIN_CAD}")
+    # A purchase is a grant, so checkout also caps it at the max grant when it applies one.
+    if purchase_max < purchase_min:
+        raise ValueError("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be below NORTHROUTER_STRIPE_MIN_PURCHASE_CAD")
+    presets = _presets(env, "NORTHROUTER_STRIPE_PRESETS_CAD", purchase_min, purchase_max)
+
     client_id = env.get("NORTHROUTER_BILLING_OAUTH_CLIENT_ID", "").strip() or None
     return BillingSettings(
         service_tokens=tokens,
         oauth_client_id=client_id,
         concurrency_limit=limit,
-        min_available_usd=minimum,
-        max_grant_usd=max_grant,
+        min_available=minimum,
+        max_grant=max_grant,
         free_credit_default_expiry_days=expiry_days,
+        stripe_secret_key=stripe_key,
+        fx_stripe_api_version=api_version,
+        fx_margin_percent=margin,
+        fx_max_age_minutes=_positive_int(env, "NORTHROUTER_FX_MAX_AGE_MINUTES", DEFAULT_FX_MAX_AGE_MINUTES, 10080),
+        price_currency_default=_currency(env, "NORTHROUTER_PRICE_CURRENCY_DEFAULT", DEFAULT_PRICE_CURRENCY),
+        tool_price_currency=_currency(env, "NORTHROUTER_TOOL_PRICE_CURRENCY", DEFAULT_PRICE_CURRENCY),
+        billing_url=billing_url,
+        purchase_presets=presets,
+        purchase_min=purchase_min,
+        purchase_max=purchase_max,
     )
 
 

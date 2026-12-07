@@ -9,9 +9,10 @@ from gateway.log_config import logger
 from gateway.ports.billing_port import BillingPort
 from gateway.ports.entitlement_port import EntitlementPort
 from northrouter_billing.adapter import NorthRouterBillingAdapter
+from northrouter_billing.credit_routes import credit_router
 from northrouter_billing.entitlements import NorthRouterEntitlementAdapter
 from northrouter_billing.routes import billing_router
-from northrouter_billing.settings import configure, load_settings
+from northrouter_billing.settings import CREDIT_CURRENCY, configure, load_settings
 
 
 def _entitlement_factory(session: AsyncSession | None) -> EntitlementPort:
@@ -29,6 +30,13 @@ def register(container: Container) -> None:
     container.bind(BillingPort, billing_factory)
     container.bind(EntitlementPort, _entitlement_factory)
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=billing_router))
+    container.contribute_router(RouterContribution(capability="northrouter_billing", router=credit_router))
+    priced_abroad = {settings.price_currency_default, settings.tool_price_currency} != {CREDIT_CURRENCY}
+    if settings.stripe_secret_key is None and priced_abroad:
+        logger.warning(
+            "NorthRouter billing: NORTHROUTER_STRIPE_SECRET_KEY is not set, so exchange rates cannot be refreshed; "
+            "calls priced in a currency other than CAD are refused until a rate is stored."
+        )
     if os.getenv("OTARI_DEPLOYMENT_PAID_JOBS", "").strip().lower() not in {"false", "0", "no", "off"}:
         # The overlay cannot read config.yml, so it cannot tell whether the file turns jobs off.
         logger.warning(

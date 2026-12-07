@@ -22,6 +22,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 MONEY_SCALE = Decimal("0.000001")
+# Exchange rates keep more places than money, so a rate applied to a large amount stays exact to the cent.
+RATE_SCALE = Decimal("0.0000000001")
 # The largest magnitude ``Numeric(18, 6)`` holds.
 MONEY_MAX = Decimal("999999999999.999999")
 LEDGER_TYPES = ("grant", "consume", "hold", "release", "refund", "expire")
@@ -39,6 +41,15 @@ def _money(value: Any) -> Decimal:
     return amount.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
 
 
+def _rate(value: Any) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, Decimal | int | str):
+        raise TypeError("Exchange rates must be Decimal, int, or decimal text")
+    rate = Decimal(value)
+    if not rate.is_finite() or rate <= 0:
+        raise ValueError("Exchange rates must be finite and positive")
+    return rate.quantize(RATE_SCALE, rounding=ROUND_HALF_UP)
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -48,13 +59,27 @@ def _in_list(column: str, values: tuple[str, ...]) -> str:
 
 
 class UsdAmount(TypeDecorator[Decimal]):
-    """Store USD as a fixed-scale NUMERIC and reject binary floating-point input."""
+    """Store money as a fixed-scale NUMERIC and reject binary floating-point input.
+
+    The name predates CAD credits: balances and ledger amounts are now CAD, and a
+    debit's provider-currency amount sits beside it in ``source_amount``.
+    """
 
     impl = Numeric(18, 6)
     cache_ok = True
 
     def process_bind_param(self, value: Any, dialect: Dialect) -> Decimal | None:
         return None if value is None else _money(value)
+
+
+class RateAmount(TypeDecorator[Decimal]):
+    """Store an exchange rate as a fixed-scale NUMERIC and reject binary floating-point input."""
+
+    impl = Numeric(20, 10)
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Decimal | None:
+        return None if value is None else _rate(value)
 
 
 class BillingBase(DeclarativeBase):
@@ -99,11 +124,23 @@ class NrLedgerEntry(BillingBase):
     description: Mapped[str | None] = mapped_column(String(500))
     metadata_json: Mapped[str | None] = mapped_column(String)
     scope: Mapped[str] = mapped_column(String(64), nullable=False, server_default="general")
+    # A debit's price-list amount and the rate that turned it into credits. On a charge
+    # whose parts are priced in different currencies, these describe the model's part
+    # and ``metadata_json`` carries every part.
+    source_amount: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    source_currency: Mapped[str | None] = mapped_column(String(3))
+    fx_rate: Mapped[Decimal | None] = mapped_column(RateAmount())
+    fx_rate_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    # What a charge was for, so spending can be summed without parsing metadata.
+    provider: Mapped[str | None] = mapped_column(String(128))
+    instance: Mapped[str | None] = mapped_column(String(128))
+    model: Mapped[str | None] = mapped_column(String(255))
 
     __table_args__ = (
         CheckConstraint(_in_list("type", LEDGER_TYPES), name="ck_nr_ledger_type"),
         UniqueConstraint("type", "ref", name="uq_nr_ledger_type_ref"),
         Index("ix_nr_ledger_org_created", "org_id", "created_at", "id"),
+        Index("ix_nr_ledger_org_type_created", "org_id", "type", "created_at"),
     )
 
 
@@ -122,6 +159,10 @@ class NrHold(BillingBase):
     ref: Mapped[str | None] = mapped_column(String(255))
     # NULL only on holds placed before the port named them, which are matched by amount.
     hold_id: Mapped[str | None] = mapped_column(String(255))
+    # The amount core held, in its price-list currency, which no longer equals
+    # ``amount`` (credits) once a rate is applied; ``hold_for_call`` returns it.
+    source_amount: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    source_currency: Mapped[str | None] = mapped_column(String(3))
 
     __table_args__ = (
         CheckConstraint("state IN ('open', 'released')", name="ck_nr_holds_state"),
@@ -218,3 +259,37 @@ class NrStatusEvent(BillingBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     __table_args__ = (Index("ix_nr_status_events_org_created", "org_id", "created_at"),)
+
+
+class NrFxRate(BillingBase):
+    """One exchange rate as fetched, append-only, so every rate ever applied stays explainable."""
+
+    __tablename__ = "nr_fx_rates"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    from_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    to_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    rate: Mapped[Decimal] = mapped_column(RateAmount(), nullable=False)
+    """What a debit applies: ``to_currency`` per one ``from_currency``, margin included."""
+    base_rate: Mapped[Decimal] = mapped_column(RateAmount(), nullable=False)
+    """The source's rate before the margin (Stripe's rate before its own FX fee)."""
+    reference_rate: Mapped[Decimal | None] = mapped_column(RateAmount())
+    reference_provider: Mapped[str | None] = mapped_column(String(32))
+    margin_percent: Mapped[Decimal] = mapped_column(Numeric(9, 4), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref: Mapped[str | None] = mapped_column(String(255))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    """When the source last returned this same rate; what staleness is judged by."""
+
+    __table_args__ = (Index("ix_nr_fx_rates_pair_fetched", "from_currency", "to_currency", "fetched_at"),)
+
+
+class NrPriceCurrency(BillingBase):
+    """The currency one provider instance's prices are in, when it is not the configured default."""
+
+    __tablename__ = "nr_price_currencies"
+
+    provider: Mapped[str] = mapped_column(String(128), primary_key=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
