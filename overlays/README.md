@@ -1,9 +1,13 @@
 # NorthRouter billing overlay
 
-The overlay keeps a prepaid USD balance per Otari organization and gates
-deployment-paid requests on it. Payment intake (cards, e-transfers, invoices)
-lives in the NorthRouter web service, which credits or reverses funds and
-suspends or reactivates organizations through the machine API below.
+The overlay keeps a prepaid balance of credits per Otari organization and gates
+deployment-paid requests on it. One credit is one Canadian dollar. Providers
+price calls in the currency they bill (mostly USD); the overlay converts each
+hold and charge into credits at the newest exchange rate it has stored from
+Stripe, and records the rate on the debit (see [Credits and exchange
+rates](#credits-and-exchange-rates)). Funds are credited, reversed, suspended
+and reactivated through the machine API below; Stripe card purchases are
+planned in `docs/stripe-credits-plan.md`.
 
 Install the package into the Otari environment:
 
@@ -22,9 +26,15 @@ NORTHROUTER_BILLING_SERVICE_TOKEN=...            # required, at least 32 charact
 NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS=...   # optional, during a rotation
 NORTHROUTER_BILLING_OAUTH_CLIENT_ID=northrouter-billing
 NORTHROUTER_ORG_CONCURRENCY_LIMIT=8
-NORTHROUTER_MIN_AVAILABLE_USD=1.00
-NORTHROUTER_MAX_GRANT_USD=10000
+NORTHROUTER_MIN_AVAILABLE=1.00
+NORTHROUTER_MAX_GRANT=10000
 NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS=365
+NORTHROUTER_STRIPE_SECRET_KEY=rk_live_...       # needed to refresh exchange rates
+NORTHROUTER_PRICE_CURRENCY_DEFAULT=USD
+NORTHROUTER_TOOL_PRICE_CURRENCY=USD
+NORTHROUTER_FX_MARGIN_PERCENT=0
+NORTHROUTER_FX_MAX_AGE_MINUTES=60
+NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 ```
 
 | Variable | Meaning |
@@ -33,8 +43,16 @@ NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS=365
 | `NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS` | A second accepted token, so the service token can rotate without downtime. See [Rotating the service token](#rotating-the-service-token). |
 | `NORTHROUTER_BILLING_OAUTH_CLIENT_ID` | The `oauth_apps` client whose keys may read billing for their organization. Unset, only the service token and the master key read. |
 | `NORTHROUTER_ORG_CONCURRENCY_LIMIT` | Deployment-paid model calls one organization may have in flight at once. Defaults to 8. |
-| `NORTHROUTER_MIN_AVAILABLE_USD` | Balance below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. |
-| `NORTHROUTER_MAX_GRANT_USD` | Largest single grant or reversal accepted. Defaults to 10000. |
+| `NORTHROUTER_MIN_AVAILABLE` | Balance, in credits, below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. The older `NORTHROUTER_MIN_AVAILABLE_USD` is still read when this is unset. |
+| `NORTHROUTER_MAX_GRANT` | Largest single grant or reversal accepted, in credits. Defaults to 10000. `NORTHROUTER_MAX_GRANT_USD` is still read when this is unset. |
+| `NORTHROUTER_STRIPE_SECRET_KEY` | A Stripe secret or restricted key. Exchange rates are refreshed from Stripe with it. Unset, `POST /fx/refresh` answers `503`, and calls priced in anything but CAD are refused once no rate is stored. |
+| `NORTHROUTER_FX_STRIPE_API_VERSION` | The `Stripe-Version` the FX Quotes call sends. FX Quotes is a Stripe preview API served only under a preview version; defaults to `2026-11-18.preview`. |
+| `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | The currency a provider instance's prices are in unless `PUT /price-currencies/{provider}` says otherwise. Defaults to `USD`. |
+| `NORTHROUTER_TOOL_PRICE_CURRENCY` | The currency gateway-run tools (web search) are priced in. Defaults to `USD`. |
+| `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of Stripe's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
+| `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 60. |
+| `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
 
 `OTARI_DEPLOYMENT_PAID_JOBS=false` is a core setting, not the overlay's. Leave
@@ -113,19 +131,26 @@ capability:
 | `GET /orgs/{organization_id}/ledger?limit=&cursor=` | Service token, master key, or the billing app's key of an organization owner/admin |
 | `GET /context` | The billing app's key (any active organization member) or master key |
 | `GET /me/account` | Dashboard session of an owner/admin of the active organization |
+| `GET /me/ledger?kind=funding\|all&limit=&cursor=` | Dashboard session of an owner/admin |
+| `GET /me/spend?group_by=model\|provider\|instance\|api_key\|user\|day&start=&end=` | Dashboard session of an owner/admin |
+| `GET /me/config` | Dashboard session of any active member |
+| `GET /me/fx` | Dashboard session of any active member |
+| `POST /fx/refresh` | Service token or master key |
+| `GET /price-currencies` | Service token or master key |
+| `PUT /price-currencies/{provider}`, `DELETE /price-currencies/{provider}` | Service token or master key |
 
 The master key is accepted only in a header. A dashboard session reaches only
 `/me/account`.
 
 ### Grants
 
-A grant has a signed decimal USD `amount`, a non-empty `idempotency_key`, a
+A grant has a signed decimal `amount` in credits (CAD), a non-empty `idempotency_key`, a
 `reason`, and an optional `source_ref` (the web service's own payment id).
 Positive amounts append a `grant`; negative amounts append a `refund` and may
 take the balance below zero. The key and ledger update commit together. A
 replay returns the original amount, ledger entry and resulting balance without
 crediting twice; reusing a key with a different payload is a `409`. Amounts
-beyond `NORTHROUTER_MAX_GRANT_USD` either way are a `422`.
+beyond `NORTHROUTER_MAX_GRANT` either way are a `422`.
 
 The `reason` is shown to the organization's owners and admins in their ledger,
 so keep internal notes in `source_ref` or in the web service.
@@ -133,7 +158,7 @@ so keep internal notes in `source_ref` or in the web service.
 A grant with a `scope` other than `general` (for example `free_tier`) creates a
 free-credit lot instead of adding to the balance. It must be positive, may set
 an `expires_at` (timezone required; otherwise `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS`
-from now), and is still capped by `NORTHROUTER_MAX_GRANT_USD`. An `expires_at`
+from now), and is still capped by `NORTHROUTER_MAX_GRANT`. An `expires_at`
 less than one hour or more than one year from now is a `422`, as is one on a
 `general` grant; a retry of a grant already made replays even after its expiry
 has passed. The lot is keyed on `source_ref`, or on the
@@ -235,3 +260,60 @@ reconciling a scope (grants less `consume` entries carrying a `lot_id`, less
 Holds expire after an hour. `POST /holds/sweep` releases up to 500 expired
 holds per call and returns `more: true` while more remain; run it on a
 schedule.
+
+## Credits and exchange rates
+
+Balances, grants, holds and charges are all in credits, and one credit is one
+Canadian dollar. Core still prices each call in the currency its provider bills;
+the overlay converts at `hold`, `release_hold` and `charge`:
+
+- **Which currency.** A provider instance's price currency is the row
+  `PUT /price-currencies/{provider}` stored for it, falling back from a region
+  (`tokenhub@sg`) to its provider (`tokenhub`), and otherwise
+  `NORTHROUTER_PRICE_CURRENCY_DEFAULT`. A call that names no instance, and every
+  hold, uses the default. Gateway-run tools use `NORTHROUTER_TOOL_PRICE_CURRENCY`,
+  so one charge may convert its tools' part and its model's part differently.
+  CAD converts at exactly 1.
+- **Which rate.** The newest row in `nr_fx_rates` for that currency. Nothing on
+  the request path calls Stripe. A charge reads each rate once, so its rows
+  never mix two.
+- **What is recorded.** Every debit row keeps `source_amount`,
+  `source_currency`, `fx_rate` and `fx_rate_id`, plus the provider, instance
+  and model it paid for. A charge split across free-credit lots splits the
+  source amount in proportion, and the rows still add up to exactly what core
+  priced. A charge whose parts are in different currencies records them in its
+  metadata instead. A hold keeps the amount core held, because core releases
+  a hold by that amount.
+- **No rate.** With no stored rate for a currency, the funds gates refuse calls
+  priced in it before any work is done (`402`, "Pricing for this model is
+  temporarily unavailable"). A rate past `NORTHROUTER_FX_MAX_AGE_MINUTES` is
+  still applied and reported `stale`.
+
+### Refreshing rates
+
+`POST /fx/refresh` asks Stripe's FX Quotes API (`POST /v1/fx_quotes`,
+`lock_duration=none`, which Stripe does not charge for) for every currency in
+use into CAD. It stores Stripe's `base_rate` (before Stripe's own FX fee) plus
+`NORTHROUTER_FX_MARGIN_PERCENT`. An unchanged rate only reconfirms the newest
+row, and a new row is written at least hourly. Run it every minute from cron,
+next to the hold sweep. Stripe failing answers `502` and the stored rates stay
+in use.
+
+FX Quotes is a Stripe preview API. Confirm the account can call it and which
+preview version to pin before relying on it.
+
+### Converting existing balances
+
+Balances from before `nr_0003_cad_fx` are USD figures. Run once, after the
+migration and the first refresh, before purchases open:
+
+```bash
+NORTHROUTER_DATABASE_URL=postgresql+asyncpg://... \
+    uv run python overlays/scripts/convert_balances_to_cad.py [--rate 1.3712] [--yes]
+```
+
+It multiplies each balance and live free-credit lot by the rate (the newest
+stored one unless `--rate` is given) as ordinary ledger entries described
+"Balance converted to CAD at 1 USD = x CAD", one transaction per
+organization. It is a dry run without `--yes`, and a second run changes
+nothing.

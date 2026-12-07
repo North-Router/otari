@@ -9,16 +9,16 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from gateway.core.config import REGION_SEPARATOR
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
 from gateway.ports.billing_port import BilledModel, BillingPort, InsufficientFundsError, ToolUse
 from gateway.services.tenancy import OrganizationService
+from northrouter_billing.fx import Conversion, FxRateUnavailableError, RateBook, instance_names, price_currency
 from northrouter_billing.models import (
     MODEL_CATEGORIES,
     PAID_IN_TYPES,
@@ -37,6 +37,8 @@ HOLD_TTL = timedelta(hours=1)
 _SUSPENDED_MESSAGE = "This organization is suspended; sign in at northrouter.ca to review your account details."
 # Told to an organization whose only funds are free credit, when it calls something that credit does not cover.
 _FREE_CREDIT_ONLY_MESSAGE = "Free credit only pays for free-tier models; add funds to use this one."
+# Told when a call is priced in a currency no exchange rate has been stored for yet.
+_FX_UNAVAILABLE_MESSAGE = "Pricing for this model is temporarily unavailable; try again in a few minutes."
 _ZERO = Decimal("0.000000")
 _SCOPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 logger = logging.getLogger(__name__)
@@ -69,22 +71,13 @@ async def lot_balance(session: AsyncSession, org_id: uuid.UUID, now: datetime, *
     return _money(await session.scalar(query) or 0)
 
 
-def _instance_names(instance: str) -> list[str]:
-    """The names a rule for ``instance`` may be stored under, most specific first.
-
-    A hosted provider's region (``name@slug``) falls back to the provider's own rule.
-    """
-    base, separator, _region = instance.rpartition(REGION_SEPARATOR)
-    return [instance, base] if separator and base else [instance]
-
-
 def _resolve_rule(rules: Mapping[tuple[str, str], NrModelRule], instance: str, model: str) -> NrModelRule | None:
     """The rule for ``model`` on ``instance``, or ``None`` when none applies.
 
     The most specific name decides, so a region's own rule overrides its provider's.
     A rule with a corrupt category or scope applies as none, which bills the call as paid.
     """
-    for name in _instance_names(instance):
+    for name in instance_names(instance):
         rule = rules.get((name, model))
         if rule is None:
             continue
@@ -103,7 +96,7 @@ async def _model_rule(session: AsyncSession, billed: BilledModel | None) -> NrMo
     """
     if billed is None or billed.instance is None:
         return None
-    names = _instance_names(billed.instance)
+    names = instance_names(billed.instance)
     rules = await session.scalars(
         select(NrModelRule).where(NrModelRule.provider.in_(names), NrModelRule.model == billed.model)
     )
@@ -111,7 +104,7 @@ async def _model_rule(session: AsyncSession, billed: BilledModel | None) -> NrMo
 
 
 def _has_minimum_available(available: Decimal, settings: BillingSettings) -> bool:
-    return available > 0 and available >= settings.min_available_usd
+    return available > 0 and available >= settings.min_available
 
 
 async def insert_if_absent(
@@ -172,12 +165,14 @@ async def post_ledger(
     api_key_id: str | None = None,
     metadata_json: str | None = None,
     scope: str = "general",
+    details: Mapping[str, Any] | None = None,
 ) -> bool:
     """Insert a ledger entry and update ``nr_orgs.balance`` atomically under the org row lock.
 
     The balance is updated only when the ledger insert actually lands
     (``rowcount == 1``), so idempotent replays never double-apply a credit or
-    debit.
+    debit. ``details`` sets the entry's optional audit columns (source amount,
+    rate, provider and model).
     """
     await session.flush()
     await lock_org(session, org_id)
@@ -195,6 +190,7 @@ async def post_ledger(
         "description": description,
         "metadata_json": metadata_json,
         "scope": scope,
+        **(details or {}),
     }
     if not await insert_if_absent(session, NrLedgerEntry, values, ["type", "ref"]):
         return False
@@ -243,6 +239,62 @@ class NorthRouterInsufficientFundsError(InsufficientFundsError):
         self.available = available
 
 
+def _single_currency(model: Conversion, tools: Conversion) -> Conversion | None:
+    """The one conversion a whole charge was made at, or ``None`` when its parts used different currencies."""
+    if tools.source_amount == 0:
+        return model
+    if model.source_amount == 0:
+        return tools
+    if model.source_currency != tools.source_currency:
+        return None
+    return Conversion(
+        _money(model.source_amount + tools.source_amount),
+        model.source_currency,
+        _money(model.credits + tools.credits),
+        model.rate,
+        model.rate_id,
+    )
+
+
+async def _record_charge_fx(
+    session: AsyncSession, refs: list[str], conversion: Conversion | None, billed: BilledModel | None
+) -> None:
+    """Write the rate and attribution onto every ledger row of one charge.
+
+    A charge drawn from several lots spans several rows; the source amount is
+    split across them in proportion to their credits, the last row taking the
+    remainder, so the rows still add up to exactly what core priced.
+    """
+    rows = list(
+        await session.scalars(
+            select(NrLedgerEntry)
+            .where(NrLedgerEntry.type == "consume", NrLedgerEntry.ref.in_(refs))
+            .order_by(NrLedgerEntry.amount, NrLedgerEntry.id)
+        )
+    )
+    if not rows:
+        return
+    total = _money(sum((_money(row.amount) for row in rows), _ZERO))
+    assigned = _ZERO
+    for index, row in enumerate(rows):
+        if billed is not None:
+            row.provider = billed.provider
+            row.instance = billed.instance
+            row.model = billed.model
+        if conversion is None:
+            continue
+        row.source_currency = conversion.source_currency
+        row.fx_rate = conversion.rate
+        row.fx_rate_id = conversion.rate_id
+        if index == len(rows) - 1:
+            row.source_amount = _money(conversion.source_amount - assigned)
+        else:
+            share = _money(conversion.source_amount * _money(row.amount) / total) if total > 0 else _ZERO
+            row.source_amount = share
+            assigned = _money(assigned + share)
+    await session.flush()
+
+
 class NorthRouterBillingAdapter(BillingPort):
     """Billing adapter whose writes remain part of Otari's request transaction."""
 
@@ -258,6 +310,28 @@ class NorthRouterBillingAdapter(BillingPort):
         if self.session is None:
             raise RuntimeError("NorthRouterBillingAdapter requires a request database session")
         return self.session
+
+    def _refuse(self, available: Decimal, message: str | None = None) -> NorthRouterInsufficientFundsError:
+        """A refusal carrying the link where the organization adds funds, when one is configured."""
+        return NorthRouterInsufficientFundsError(available, message, action_url=self.settings.billing_url)
+
+    async def _call_currencies(self, billed: BilledModel | None, tools: frozenset[str]) -> set[str]:
+        """The currencies a call's charge will be priced in: its provider's, and the tools' if it runs any."""
+        currencies = {await price_currency(self._session(), billed.instance if billed else None, self.settings)}
+        if tools:
+            currencies.add(self.settings.tool_price_currency)
+        return currencies
+
+    async def _rates_ready(self, billed: BilledModel | None, tools: frozenset[str]) -> bool:
+        """Whether every currency the call is priced in can be turned into credits."""
+        book = RateBook(self._session())
+        try:
+            for currency in await self._call_currencies(billed, tools):
+                await book.convert(_ZERO, currency)
+        except FxRateUnavailableError as exc:
+            logger.error("No %s exchange rate is stored; refusing calls priced in it", exc.currency)
+            return False
+        return True
 
     async def _find(self, organization_id: uuid.UUID) -> NrOrg | None:
         # Re-read the row even when the session holds it, so a gate never decides on a stale balance or status.
@@ -324,22 +398,25 @@ class NorthRouterBillingAdapter(BillingPort):
     ) -> None:
         # NorthRouter funds do not differ per API key, so the key is accepted
         # for port compatibility and ignored.
-        del tools, actor_user_id, api_key_id
+        del actor_user_id, api_key_id
         org = await self._find(organization_id)
         if org is None:
-            raise NorthRouterInsufficientFundsError(_ZERO)
+            raise self._refuse(_ZERO)
         available = _money(org.balance)
         if org.status != "active":
-            raise NorthRouterInsufficientFundsError(available, _SUSPENDED_MESSAGE)
+            raise self._refuse(available, _SUSPENDED_MESSAGE)
+        # Refused before any work, so a call is never served that could not be charged.
+        if not await self._rates_ready(billed, tools):
+            raise self._refuse(available, _FX_UNAVAILABLE_MESSAGE)
         rule = await _model_rule(self._session(), billed)
         if rule is not None and rule.free_tier_scope is not None:
             scoped = await lot_balance(self._session(), org.id, datetime.now(UTC), scope=rule.free_tier_scope)
             if scoped > 0 or _has_minimum_available(available, self.settings):
                 return
-            raise NorthRouterInsufficientFundsError(_money(available + scoped))
+            raise self._refuse(_money(available + scoped))
         if not _has_minimum_available(available, self.settings):
             free_credit = await lot_balance(self._session(), org.id, datetime.now(UTC))
-            raise NorthRouterInsufficientFundsError(available, _FREE_CREDIT_ONLY_MESSAGE if free_credit > 0 else None)
+            raise self._refuse(available, _FREE_CREDIT_ONLY_MESSAGE if free_credit > 0 else None)
 
     async def has_funds_on_deposit(
         self,
@@ -349,9 +426,11 @@ class NorthRouterBillingAdapter(BillingPort):
         tools: frozenset[str],
         actor_user_id: uuid.UUID | None,
     ) -> bool:
-        del tools, actor_user_id
+        del actor_user_id
         org = await self._find(organization_id)
         if org is None or org.status != "active":
+            return False
+        if not await self._rates_ready(billed, tools):
             return False
         available = _money(org.balance)
         rule = await _model_rule(self._session(), billed)
@@ -370,24 +449,27 @@ class NorthRouterBillingAdapter(BillingPort):
         session = self._session()
         org = await self._find(organization_id)
         if org is None:
-            raise NorthRouterInsufficientFundsError(_ZERO)
+            raise self._refuse(_ZERO)
         # A held request's charge carries no billed model and so never draws a lot;
         # counting free credit here would let a free-only org pass a hold its charge
         # can only pay by driving the paid balance negative.
         available = _money(org.balance - await held_amount(session, org.id, datetime.now(UTC)))
         if org.status != "active":
-            raise NorthRouterInsufficientFundsError(available, _SUSPENDED_MESSAGE)
+            raise self._refuse(available, _SUSPENDED_MESSAGE)
+        if not await self._rates_ready(None, frozenset()):
+            raise self._refuse(available, _FX_UNAVAILABLE_MESSAGE)
         if not _has_minimum_available(available, self.settings):
-            raise NorthRouterInsufficientFundsError(available)
+            raise self._refuse(available)
 
     async def hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+        """Claim ``amount`` (core's price-list currency, as a held call names no model) in credits."""
         amount = _money(amount)
         if amount <= 0:
             return
         session = self._session()
         org = await self._find(organization_id)
         if org is None:
-            raise NorthRouterInsufficientFundsError(_ZERO)
+            raise self._refuse(_ZERO)
         # Lock before reading the balance, so overlapping holds decide one at a time.
         await lock_org(session, org.id)
         await session.refresh(org)
@@ -396,19 +478,45 @@ class NorthRouterBillingAdapter(BillingPort):
         # count toward what a hold may claim.
         available = _money(org.balance - await held_amount(session, org.id, now))
         if org.status != "active":
-            raise NorthRouterInsufficientFundsError(available, _SUSPENDED_MESSAGE)
-        if available < amount:
-            raise NorthRouterInsufficientFundsError(available)
-        hold = NrHold(org_id=org.id, amount=amount, state="open", created_at=now, expires_at=now + HOLD_TTL)
+            raise self._refuse(available, _SUSPENDED_MESSAGE)
+        try:
+            conversion = await RateBook(session).convert(amount, self.settings.price_currency_default)
+        except FxRateUnavailableError:
+            raise self._refuse(available, _FX_UNAVAILABLE_MESSAGE) from None
+        if available < conversion.credits:
+            raise self._refuse(available)
+        hold = NrHold(
+            org_id=org.id,
+            amount=conversion.credits,
+            state="open",
+            created_at=now,
+            expires_at=now + HOLD_TTL,
+            source_amount=amount,
+            source_currency=conversion.source_currency,
+        )
         session.add(hold)
         await session.flush()
         hold.ref = f"hold:{hold.id}"
-        await post_ledger(session, org_id=org.id, entry_type="hold", amount=amount, ref=hold.ref)
+        await post_ledger(
+            session,
+            org_id=org.id,
+            entry_type="hold",
+            amount=conversion.credits,
+            ref=hold.ref,
+            details={
+                "source_amount": amount,
+                "source_currency": conversion.source_currency,
+                "fx_rate": conversion.rate,
+                "fx_rate_id": conversion.rate_id,
+            },
+        )
 
     async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
-        """Release one open hold of ``amount``, preferring one that has not expired.
+        """Release one open hold core took for ``amount``, preferring one that has not expired.
 
-        The port names a hold by its amount alone. If the sweep already released
+        The port names a hold by the amount core passed alone, which is the
+        hold's ``source_amount`` (holds from before CAD credits carry none, and
+        match on ``amount``). If the sweep already released
         this caller's expired hold, the release lands on another open hold of the
         same amount, which ends that hold early; totals stay right, and the TTL is
         far longer than any call that takes a hold.
@@ -424,7 +532,14 @@ class NorthRouterBillingAdapter(BillingPort):
         now = datetime.now(UTC)
         hold = await session.scalar(
             select(NrHold)
-            .where(NrHold.org_id == org.id, NrHold.amount == amount, NrHold.state == "open")
+            .where(
+                NrHold.org_id == org.id,
+                NrHold.state == "open",
+                or_(
+                    NrHold.source_amount == amount,
+                    and_(NrHold.source_amount.is_(None), NrHold.amount == amount),
+                ),
+            )
             .order_by(case((expired_condition(now), 1), else_=0), NrHold.created_at, NrHold.id)
             .limit(1)
             .with_for_update(skip_locked=True)
@@ -434,7 +549,7 @@ class NorthRouterBillingAdapter(BillingPort):
             return
         hold.state = "released"
         hold.released_at = now
-        await post_ledger(session, org_id=org.id, entry_type="release", amount=amount, ref=f"release:{hold.id}")
+        await post_ledger(session, org_id=org.id, entry_type="release", amount=hold.amount, ref=f"release:{hold.id}")
         await session.flush()
 
     async def charge(
@@ -448,6 +563,11 @@ class NorthRouterBillingAdapter(BillingPort):
         actor_user_id: uuid.UUID | None = None,
         api_key_id: str | None = None,
     ) -> None:
+        """Debit a served call: ``amount`` is in core's price-list currency and is converted to credits here.
+
+        The tools' part converts at the tool currency and the rest at the
+        provider's, each at the newest stored rate.
+        """
         amount = _money(amount)
         if amount < 0:
             raise ValueError("A charge amount cannot be negative")
@@ -456,6 +576,15 @@ class NorthRouterBillingAdapter(BillingPort):
         await lock_org(session, org.id)
         await session.refresh(org)
         now = datetime.now(UTC)
+        book = RateBook(session)
+        tool_source = _money(min(sum((_money(usage.amount) for usage in tools.values()), _ZERO), amount))
+        model_conversion = await book.convert(
+            _money(amount - tool_source),
+            await price_currency(session, billed.instance if billed is not None else None, self.settings),
+        )
+        tool_conversion = await book.convert(tool_source, self.settings.tool_price_currency)
+        source_amount = amount
+        amount = _money(model_conversion.credits + tool_conversion.credits)
         rule = await _model_rule(session, billed)
         scope = rule.free_tier_scope if rule is not None else None
         category = rule.category if rule is not None else "other"
@@ -473,12 +602,17 @@ class NorthRouterBillingAdapter(BillingPort):
             "tools": {
                 name: {"calls": usage.calls, "amount": str(_money(usage.amount))} for name, usage in tools.items()
             },
+            # ``tools`` amounts above are in the tool currency; these say how each part became credits.
+            "fx": {"model": model_conversion.audit(), "tools": tool_conversion.audit()},
+            "source_amount": str(source_amount),
         }
         charge_id = uuid.uuid4()
+        # Every ledger row this charge writes, so its rate can be recorded on each.
+        refs: list[str] = []
         paid = amount
         if scope is not None:
             # Free credit pays for the model's share only; gateway-run tools are paid usage.
-            tool_share = _money(min(sum((_money(usage.amount) for usage in tools.values()), _ZERO), amount))
+            tool_share = _money(min(tool_conversion.credits, amount))
             model_share = await self._charge_free_credit(
                 org,
                 scope,
@@ -486,6 +620,7 @@ class NorthRouterBillingAdapter(BillingPort):
                 tool_share=tool_share,
                 now=now,
                 charge_id=charge_id,
+                refs=refs,
                 audit=audit,
                 description=description,
                 actor_user_id=actor_user_id,
@@ -494,6 +629,7 @@ class NorthRouterBillingAdapter(BillingPort):
             paid = _money(tool_share + model_share)
 
         if paid > 0 or amount == 0:
+            refs.append(f"charge:{charge_id}")
             await post_ledger(
                 session,
                 org_id=org.id,
@@ -505,6 +641,7 @@ class NorthRouterBillingAdapter(BillingPort):
                 api_key_id=api_key_id,
                 metadata_json=json.dumps(audit, sort_keys=True, separators=(",", ":")),
             )
+        await _record_charge_fx(session, refs, _single_currency(model_conversion, tool_conversion), billed)
 
         if billed is not None and scope is None and org.ever_paid_model_at is None:
             org.ever_paid_model_at = now
@@ -528,6 +665,7 @@ class NorthRouterBillingAdapter(BillingPort):
         tool_share: Decimal,
         now: datetime,
         charge_id: uuid.UUID,
+        refs: list[str],
         audit: dict[str, Any],
         description: str | None,
         actor_user_id: uuid.UUID | None,
@@ -569,6 +707,7 @@ class NorthRouterBillingAdapter(BillingPort):
                 lot.remaining = _money(lot.remaining - draw)
                 left = _money(left - draw)
                 lot_audit = {**audit, "lot_id": str(lot.id)}
+                refs.append(f"charge:{charge_id}:lot:{lot.id}")
                 await post_ledger(
                     session,
                     org_id=org.id,
@@ -585,6 +724,7 @@ class NorthRouterBillingAdapter(BillingPort):
         absorbed = _money(max(left - max(_money(org.balance) - tool_share, _ZERO), _ZERO))
         if absorbed > 0:
             left = _money(left - absorbed)
+            refs.append(f"charge:{charge_id}:absorbed")
             await post_ledger(
                 session,
                 org_id=org.id,
