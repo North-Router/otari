@@ -1,6 +1,6 @@
 # Stripe credit purchases: overlay implementation plan
 
-**Status:** DRAFT 2026-12-07, for review. Nothing is implemented.
+**Status:** Decisions locked 2026-12-07; implementation under way, one PR per phase.
 
 The canonical plan (product decisions D0 to D5, dashboard work, email matrix, rollout)
 is `docs/plans/08-stripe-credits.md` in `North-Router/Dashboard`. This file is the
@@ -10,6 +10,8 @@ out of Otari's source.
 ## Scope
 
 Organizations buy prepaid credits with one-time Stripe Checkout payments in CAD.
+1 credit = C$1.00. Providers that bill in USD are converted to CAD when the debit
+lands, at a live rate from Stripe that is stored on the debit and shown to customers.
 Stripe is the ledger of money (payments, tax, refunds, disputes, receipts). The
 overlay stays the authority on the balance and on what was spent. Stripe events
 become grants; nothing flows the other way. No subscriptions, no saved cards.
@@ -30,6 +32,8 @@ Everything lands under `overlays/`. Verified against `origin/main` (b9e69ed8e):
 | Stripe customer id per organization | Overlay table. `Organization` has no metadata column and gets none. |
 | "Add funds" link on a 402 | `InsufficientFundsError(action_url=...)`, which core already renders as `billing_url` and `Otari-Billing-Url`. |
 | Stripe SDK | `overlays/pyproject.toml` only. The root `pyproject.toml` and `uv.lock` are untouched. |
+| Converting price-list amounts to CAD | Core passes the overlay a price-list amount at `BillingPort.hold`, `release_hold` and `charge`, and never reads the balance's unit. The adapter converts there. Core releases a hold by the amount it passed, so a hold stores its source amount and the release matches on it. |
+| Per-provider price currency | Overlay table, resolved from `BilledModel.instance` with the region fallback model rules already use. |
 
 If implementation finds a real missing seam, stop and record it here before touching
 `src/`. None is expected.
@@ -38,6 +42,8 @@ If implementation finds a real missing seam, stop and record it here before touc
 
 ```
 overlays/northrouter_billing/
+  fx.py              NEW  rate lookup, conversion, price-currency resolution
+  fx_source.py       NEW  the Stripe FX Quotes call (preview API version pinned here only)
   grants.py          NEW  apply_grant(): the body of today's grant_funds route, extracted
                           so the route and Stripe fulfilment share one code path
   stripe/
@@ -52,11 +58,13 @@ overlays/northrouter_billing/
   mail_templates/    NEW  overlay-owned bodies (html + txt)
   routes.py          EDIT grant_funds delegates to grants.apply_grant; add /me/ledger,
                           /me/settings; /me/account reports the configured currency
-  adapter.py         EDIT charge() writes low-balance outbox rows; gates pass action_url
+  adapter.py         EDIT hold/release/charge convert to CAD and record the rate;
+                          charge() writes low-balance outbox rows; gates pass action_url
   models.py          EDIT new tables and two nr_orgs columns
   settings.py        EDIT Stripe and notification settings
   overlay.py         EDIT mount the Stripe router only when a secret key is configured
-  alembic/versions/nr_0003_stripe.py   NEW
+  alembic/versions/nr_0003_cad_fx.py   NEW
+  alembic/versions/nr_0004_stripe.py   NEW
 ```
 
 `apply_grant` is a pure refactor first, landed and tested on its own, so the existing
@@ -68,17 +76,53 @@ overlay suite proves nothing moved before any Stripe code arrives.
 | --- | --- |
 | `NORTHROUTER_STRIPE_SECRET_KEY` | Restricted key. Unset: Stripe routes are not mounted and `/me/config` reports `purchases_enabled: false`. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `..._PREVIOUS` | Endpoint signing secret, with a second accepted during rotation (same pattern as the service token). Required when the secret key is set. |
-| `NORTHROUTER_BILLING_CURRENCY` | What `/me/account` reports. Default stays `USD` until decision D1 is locked. |
-| `NORTHROUTER_STRIPE_CREDIT_PER_CAD` | Credits granted per CAD paid, before tax. `1` under D1(a). |
-| `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `_MAX_PURCHASE_CAD`, `_PRESETS_CAD` | Purchase bounds and the amounts the dashboard offers. Max is also bounded by `NORTHROUTER_MAX_GRANT_USD`. |
-| `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `_INVOICE_CREATION` | On/off switches for decisions D2 and D5. |
+| `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `_MAX_PURCHASE_CAD`, `_PRESETS_CAD` | Purchase bounds and the amounts the dashboard offers: `5`, `500`, `10,25,100`. Max is also bounded by the max grant. |
+| `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `_INVOICE_CREATION` | Both on (decisions D2 and D5); switches exist for sandbox work. |
+| `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | Price currency of a provider instance with no row in `nr_price_currencies`. `USD`. |
+| `NORTHROUTER_TOOL_PRICE_CURRENCY` | Price currency of gateway-run tools. `USD`. |
+| `NORTHROUTER_FX_MARGIN_PERCENT` | Added to Stripe's base rate, shown to customers when non-zero. `0`. |
+| `NORTHROUTER_FX_MAX_AGE_MINUTES` | Past this, the newest rate is still used but flagged stale and alerted. `60`. |
+| `NORTHROUTER_FX_STRIPE_API_VERSION` | The preview `Stripe-Version` the FX call pins. |
+| `NORTHROUTER_MIN_AVAILABLE`, `NORTHROUTER_MAX_GRANT` | Renamed from the `_USD` names, which stay accepted as aliases. Now CAD credits. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. Default `config.ui_link("/billing")`. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | Default low-balance threshold; an organization may override it. |
 
 `BillingSettings.__repr__` keeps hiding secrets. A key whose mode (`sk_test_`/`sk_live_`)
 disagrees with an event's `livemode` is refused per event.
 
-## Schema (`nr_0003_stripe`, overlay chain only)
+## Currency and FX (`nr_0003_cad_fx`)
+
+The balance and every ledger amount are CAD credits. `/me/account` reports `CAD`.
+
+- `nr_fx_rates(id, from_currency, to_currency, rate, base_rate, reference_rate,
+  reference_provider, margin_percent, source, source_ref, fetched_at)`, append-only.
+  `rate` is what debits apply: Stripe's `base_rate` (before Stripe's own FX fee)
+  plus the margin. A row is written when the rate moves or an hour has passed.
+- `nr_price_currencies(provider PK, currency, updated_at)`.
+- `nr_ledger_entries` gains nullable `source_amount`, `source_currency`, `fx_rate`,
+  `fx_rate_id`, `provider`, `instance`, `model`, and an index on
+  `(org_id, type, created_at)` for spend reads.
+- `nr_holds` gains `source_amount`, `source_currency`.
+
+Source: `POST https://api.stripe.com/v1/fx_quotes` with `to_currency=cad`,
+`from_currencies[]` for each non-CAD currency in use, `lock_duration=none` (free),
+over the gateway's HTTP client with the pinned preview version. **A preview API:**
+the response shape is pinned by a contract test and nothing outside `fx_source.py`
+knows the source. `POST /fx/refresh` (service token, cron every minute) calls it.
+
+Applying: `hold`, `release_hold` and `charge` read the newest stored rate per
+currency; no network on the request path. `charge` converts the tool share at the
+tool currency and the model share at the provider's. Amounts are quantized to six
+places, half up. A CAD-priced provider converts at exactly 1 with no rate row.
+
+Failure: a stale rate is still applied, flagged in `/me/fx` and alerted. With no rate
+at all for a currency, `require_funds_on_deposit` and `hold` refuse calls priced in it.
+
+Cutover: `scripts/convert_balances_to_cad.py` grants each organization
+`balance × (rate − 1)` under `fx-cutover:{org}` and scales live free-credit lots,
+recording the rate; it is idempotent and has a dry-run mode.
+
+## Schema (`nr_0004_stripe`, overlay chain only)
 
 - `nr_stripe_customers(org_id FK, livemode, stripe_customer_id, created_at)`, unique
   on `(org_id, livemode)` and on `stripe_customer_id`.
@@ -115,8 +159,10 @@ session belongs to the caller's active organization), and from the reconcile job
 `apply_grant`'s idempotency key makes the three race-safe; a PostgreSQL test runs the
 webhook and the confirm concurrently for one session and pins exactly one grant.
 
-`reverse(db, refund)`: credits = `refund.amount / payment.paid_minor` of
-`credits_granted`, capped at what is left unreversed, applied as a negative grant with
+`reverse(db, refund)`: credits = `refund.amount / payment.amount_total_minor`
+(tax included, so a full refund reverses every credit) of `credits_granted`, capped
+at what is left unreversed, under the organization row lock and in the same
+transaction as the event row and the payment's `credits_reversed` update, applied as a negative grant with
 key `stripe:refund:{refund.id}`. `refund.failed` re-grants under
 `stripe:refund-failed:{refund.id}`. Disputes use `stripe:dispute:{id}:withdrawn` and
 `:reinstated`, and set organization status through the existing status logic with
@@ -144,7 +190,13 @@ their effect on the object id, not on the event id alone.
 Session routes (`get_current_identity`, active organization, owner/admin unless noted):
 
 - `GET /me/config` (any member): `currency`, `purchases_enabled`, `presets`,
-  `min_purchase`, `max_purchase`, `credit_per_cad`, `can_purchase`.
+  `min_purchase`, `max_purchase`, `can_purchase`.
+- `GET /me/fx` (any member): each rate in use with source, `fetched_at`,
+  `base_rate`, `reference_rate`, margin and `stale`; each provider instance's price
+  currency and the default.
+- `GET /me/spend?group_by=model|provider|instance|api_key|user|day&start&end`:
+  credits spent per group from `consume` rows, with the summed source amount per
+  source currency and the average applied rate.
 - `POST /me/checkout-sessions {amount_cad, idempotency_key}` → `{id, url, expires_at}`.
   Requires a verified email. Rate-limited per user and per organization. The
   client's key is forwarded as Stripe's `Idempotency-Key`, so a double click yields
@@ -158,10 +210,11 @@ Session routes (`get_current_identity`, active organization, owner/admin unless 
   behind session auth. `funding` excludes `consume`.
 - `PUT /me/settings {low_balance_threshold, low_balance_enabled}`.
 
-Service-token routes: `POST /stripe/reconcile {since?}` and
-`POST /notifications/sweep`, both batch-bounded with a `more` flag like the hold sweep.
+Service-token routes: `POST /stripe/reconcile {since?}`, `POST /fx/refresh` and
+`POST /notifications/sweep`, batch-bounded with a `more` flag like the hold sweep;
+`PUT /price-currencies/{provider}` (service token or master key).
 
-Changed: `/me/account` reports `currency` from settings and adds
+Changed: `/me/account` reports `CAD` and adds
 `low_balance_threshold`; the funds gates pass `action_url`.
 
 ## Low balance
@@ -177,6 +230,10 @@ balance above the threshold. The request path only ever writes a row.
 Stripe is faked at the client wrapper; no network in CI.
 
 - `apply_grant` refactor: existing suite unchanged and green.
+- FX: conversion and rounding, CAD provider at 1, region fallback for price
+  currency, mixed tool/model charge, hold released by source amount after the rate
+  moved, no rate refuses before work, stale rate still applies, refresh writes on
+  move or hourly only, the FX Quotes response contract, ledger audit columns.
 - Checkout: amount bounds, non-manager refused, unverified email refused, client
   idempotency key, customer reuse, metadata contents, dark when unconfigured.
 - Fulfil: paid only, wrong currency, wrong mode, metadata/subtotal mismatch credits
@@ -196,9 +253,10 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 
 ## Phases (one PR each)
 
-1. **Reads and refactor.** `grants.apply_grant`, `/me/ledger`, `/me/config`
-   (reporting `purchases_enabled: false`), configurable currency, 402 `action_url`.
-   No Stripe dependency yet. Unblocks dashboard M15a.
+1. **CAD credits and reads.** FX tables, source, refresh and conversion; price
+   currencies; `grants.apply_grant`; `/me/ledger`, `/me/spend`, `/me/fx`, `/me/config`
+   (reporting `purchases_enabled: false`); `CAD` on `/me/account`; 402 `action_url`;
+   the cutover script. Unblocks dashboard M15a.
 2. **Stripe purchases.** Migration, client, checkout, webhook, confirm, purchases,
    reconcile, refunds and disputes. Deploys dark. Unblocks dashboard M15b.
 3. **Notifications.** Outbox, sweep, mail bodies, low-balance logic, `/me/settings`.
@@ -209,8 +267,8 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 - Stripe Dashboard: restricted key; webhook endpoint subscribed to exactly the
   handled events; customer emails and branding; Tax registrations.
 - Cloudflare: the webhook path must pass with no Access policy and no bot challenge.
-- R640 cron, next to the hold sweep: reconcile every 15 minutes, notification sweep
-  every minute.
+- R640 cron, next to the hold sweep: FX refresh every minute, reconcile every 15
+  minutes, notification sweep every minute.
 - README: new settings, routes, rotation steps for the webhook secret, and a
   replacement for the opening paragraph, which still says payment intake lives in a
   separate web service.
@@ -219,5 +277,5 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 
 - How the overlay is installed into the production image (the repo Dockerfile does
   not install `overlays/`), so the `stripe` dependency lands in the same place.
-- Decision D1 (what a credit is worth) fixes the `NORTHROUTER_BILLING_CURRENCY` default
-  and whether the `_USD` setting names get CAD aliases.
+- Confirm FX Quotes preview access on the account, the version to pin, and the
+  direction of `base_rate` (CAD per USD) against a live sandbox response.
