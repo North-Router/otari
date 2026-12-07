@@ -253,11 +253,11 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 
 ## Phases (one PR each)
 
-1. **CAD credits and reads.** FX tables, source, refresh and conversion; price
-   currencies; `grants.apply_grant`; `/me/ledger`, `/me/spend`, `/me/fx`, `/me/config`
+1. **CAD credits and reads** (#17). FX tables, source, refresh and conversion; price
+   currencies; `/me/ledger`, `/me/spend`, `/me/fx`, `/me/config`
    (reporting `purchases_enabled: false`); `CAD` on `/me/account`; 402 `action_url`;
    the cutover script. Unblocks dashboard M15a.
-2. **Stripe purchases.** Migration, client, checkout, webhook, confirm, purchases,
+2. **Stripe purchases.** `grants.apply_grant` refactor first, then migration, client, checkout, webhook, confirm, purchases,
    reconcile, refunds and disputes. Deploys dark. Unblocks dashboard M15b.
 3. **Notifications.** Outbox, sweep, mail bodies, low-balance logic, `/me/settings`.
    Unblocks dashboard M15c.
