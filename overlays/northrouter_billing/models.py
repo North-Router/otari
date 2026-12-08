@@ -108,7 +108,7 @@ class NrLedgerEntry(BillingBase):
 
 
 class NrHold(BillingBase):
-    """An amount-matched hold that participates in the caller's transaction."""
+    """A hold that participates in the caller's transaction, named by the port's ``hold_id``."""
 
     __tablename__ = "nr_holds"
 
@@ -120,11 +120,20 @@ class NrHold(BillingBase):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ref: Mapped[str | None] = mapped_column(String(255))
+    # NULL only on holds placed before the port named them, which are matched by amount.
+    hold_id: Mapped[str | None] = mapped_column(String(255))
 
     __table_args__ = (
         CheckConstraint("state IN ('open', 'released')", name="ck_nr_holds_state"),
         Index("ix_nr_holds_open", "org_id", "state", "amount"),
         Index("ix_nr_holds_state_expires", "state", "expires_at"),
+        Index(
+            "uq_nr_holds_hold_id",
+            "hold_id",
+            unique=True,
+            sqlite_where=text("hold_id IS NOT NULL"),
+            postgresql_where=text("hold_id IS NOT NULL"),
+        ),
     )
 
 

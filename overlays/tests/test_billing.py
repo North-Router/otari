@@ -685,29 +685,31 @@ async def test_suspended_organization_is_refused_with_available_amount(db: Async
 async def test_holds_reserve_and_release_unheld_funds(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db)
     adapter = NorthRouterBillingAdapter(db)
-    await adapter.hold(organization_id=org_id, amount=Decimal("10"))
+    await adapter.hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
     await adapter.require_unheld_funds(organization_id=org_id)
-    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"))
-    await adapter.hold(organization_id=org_id, amount=Decimal("25"))
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
+    await adapter.hold(organization_id=org_id, amount=Decimal("25"), hold_id="call-2")
 
 
 @pytest.mark.asyncio
 async def test_hold_beyond_unheld_funds_raises_and_zero_hold_is_noop(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db, Decimal("10"))
     adapter = NorthRouterBillingAdapter(db)
-    await adapter.hold(organization_id=org_id, amount=Decimal("8"))
+    await adapter.hold(organization_id=org_id, amount=Decimal("8"), hold_id="call-1")
     with pytest.raises(InsufficientFundsError) as raised:
-        await adapter.hold(organization_id=org_id, amount=Decimal("3"))
+        await adapter.hold(organization_id=org_id, amount=Decimal("3"), hold_id="call-2")
     assert raised.value.available == Decimal("2.000000")
-    await adapter.hold(organization_id=org_id, amount=Decimal("0"))
+    await adapter.hold(organization_id=org_id, amount=Decimal("0"), hold_id="call-3")
     assert await db.scalar(select(func.count()).select_from(NrHold)) == 1
 
 
 @pytest.mark.asyncio
-async def test_release_hold_without_match_logs_warning(db: AsyncSession, caplog: pytest.LogCaptureFixture) -> None:
+async def test_release_hold_without_match_lands_nothing(db: AsyncSession, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger="northrouter_billing.adapter")
     org_id = await _org_and_credit(db)
-    await NorthRouterBillingAdapter(db).release_hold(organization_id=org_id, amount=Decimal("10"))
-    assert "No open hold matches amount" in caplog.text
+    await NorthRouterBillingAdapter(db).release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="unknown")
+    assert "No open hold unknown" in caplog.text
+    assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "release")) == 0
 
 
 def _hold(org: NrOrg, *, amount: str, created_at: datetime, ttl: timedelta = timedelta(hours=1)) -> NrHold:
@@ -726,11 +728,11 @@ async def test_release_hold_prefers_unexpired_match_before_expired_match(db: Asy
     db.add_all([expired_hold, unexpired_hold])
     await db.flush()
     adapter = NorthRouterBillingAdapter(db)
-    await adapter.release_hold(organization_id=org_id, amount=Decimal("25"))
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("25"), hold_id="legacy-1")
     await db.refresh(unexpired_hold)
     await db.refresh(expired_hold)
     assert (unexpired_hold.state, expired_hold.state) == ("released", "open")
-    await adapter.release_hold(organization_id=org_id, amount=Decimal("25"))
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("25"), hold_id="legacy-2")
     await db.refresh(expired_hold)
     assert expired_hold.state == "released"
 
@@ -738,7 +740,7 @@ async def test_release_hold_prefers_unexpired_match_before_expired_match(db: Asy
 @pytest.mark.asyncio
 async def test_release_hold_zero_is_a_noop(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db)
-    await NorthRouterBillingAdapter(db).release_hold(organization_id=org_id, amount=Decimal("0"))
+    await NorthRouterBillingAdapter(db).release_hold(organization_id=org_id, amount=Decimal("0"), hold_id="none")
     assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "release")) == 0
 
 
@@ -771,6 +773,88 @@ async def test_the_sweep_works_in_batches(db: AsyncSession, monkeypatch: pytest.
     assert open_amounts == [Decimal("4.000000")]
 
 
+@pytest.mark.asyncio
+async def test_release_hold_ends_only_the_named_hold_and_lands_once(db: AsyncSession) -> None:
+    org_id = await _org_and_credit(db)
+    adapter = NorthRouterBillingAdapter(db)
+    await adapter.hold(organization_id=org_id, amount=Decimal("10"), hold_id="a")
+    await adapter.hold(organization_id=org_id, amount=Decimal("10"), hold_id="b")
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="a")
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="a")
+    states = {hold_id: state for hold_id, state in (await db.execute(select(NrHold.hold_id, NrHold.state))).all()}
+    assert states == {"a": "released", "b": "open"}
+    assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "release")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_named_hold_the_sweep_released_lands_nothing_when_released_later(db: AsyncSession) -> None:
+    org_id = await _org_and_credit(db)
+    lapsed = _hold(await _nr_org(db, org_id), amount="5", created_at=datetime.now(UTC) - timedelta(hours=2))
+    lapsed.hold_id = "lapsed"
+    db.add(lapsed)
+    await db.flush()
+    assert await sweep_holds(db, "service") == {"released": 1, "more": False}
+    await NorthRouterBillingAdapter(db).release_hold(organization_id=org_id, amount=Decimal("5"), hold_id="lapsed")
+    assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "release")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_hold_name_placed_twice_claims_once(db: AsyncSession) -> None:
+    org_id = await _org_and_credit(db, Decimal("10"))
+    adapter = NorthRouterBillingAdapter(db)
+    await adapter.hold(organization_id=org_id, amount=Decimal("8"), hold_id="same")
+    await adapter.hold(organization_id=org_id, amount=Decimal("8"), hold_id="same")
+    assert await db.scalar(select(func.count()).select_from(NrHold)) == 1
+
+
+@pytest.mark.asyncio
+async def test_hold_for_call_lasts_as_long_as_the_caller_says(db: AsyncSession) -> None:
+    org_id = await _org_and_credit(db, Decimal("10"))
+    adapter = NorthRouterBillingAdapter(db)
+    billed = BilledModel(provider="openai", model="sora-2", open_weights=False)
+    held = await adapter.hold_for_call(
+        organization_id=org_id,
+        amount=Decimal("6"),
+        billed=billed,
+        actor_user_id=None,
+        api_key_id=None,
+        lasts=timedelta(hours=26),
+        hold_id="video-1",
+    )
+    assert held == Decimal("6.000000")
+    hold = await db.scalar(select(NrHold).where(NrHold.hold_id == "video-1"))
+    assert hold is not None
+    assert hold.expires_at - hold.created_at == timedelta(hours=26)
+    with pytest.raises(InsufficientFundsError) as raised:
+        await adapter.hold_for_call(
+            organization_id=org_id,
+            amount=Decimal("5"),
+            billed=billed,
+            actor_user_id=None,
+            api_key_id=None,
+            lasts=timedelta(minutes=15),
+            hold_id="video-2",
+        )
+    assert raised.value.available == Decimal("4.000000")
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_charge_replayed_lands_once(db: AsyncSession) -> None:
+    org_id = await _org_and_credit(db, Decimal("10"))
+    adapter = NorthRouterBillingAdapter(db)
+    for _ in range(2):
+        await adapter.charge(
+            organization_id=org_id, amount=Decimal("3"), billed=None, tools=NO_TOOLS, idempotency_key="call-1"
+        )
+    await adapter.charge(
+        organization_id=org_id, amount=Decimal("3"), billed=None, tools=NO_TOOLS, idempotency_key="call-2"
+    )
+    await db.commit()
+    org = await _nr_org(db, org_id)
+    assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "consume")) == 2
+    assert org.balance == await _ledger_sum(db, org.id) == Decimal("4.000000")
+
+
 # Charges and ledger
 
 
@@ -799,8 +883,8 @@ async def test_charge_rejects_negative_amount(db: AsyncSession) -> None:
 async def test_customer_ledger_hides_hold_release_and_internal_refs(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db, Decimal("50"))
     adapter = NorthRouterBillingAdapter(db)
-    await adapter.hold(organization_id=org_id, amount=Decimal("10"))
-    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"))
+    await adapter.hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
     await adapter.charge(organization_id=org_id, amount=Decimal("3"), billed=None, tools=NO_TOOLS, description="chat")
     await db.commit()
     response = await get_ledger(BillingReader(organization_id=org_id, internal=False), db)
@@ -839,7 +923,7 @@ async def test_the_ledger_pages_newest_first_without_gaps(db: AsyncSession) -> N
 @pytest.mark.asyncio
 async def test_the_account_reports_what_the_gates_judge(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db, Decimal("30"))
-    await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("4"))
+    await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("4"), hold_id="call-1")
     await _status(db, org_id, "suspended", reason="Card declined")
     customer = await get_account(BillingReader(organization_id=org_id, internal=False), db, _settings())
     assert customer == {
@@ -866,7 +950,7 @@ async def test_me_account_reports_balance_and_held_for_owner_and_admin(db: Async
     org_id, owner, _workspace, _owner_key = await seed_tenancy_org(db, role="owner")
     _, admin, _workspace2, _admin_key = await seed_tenancy_org(db, org_id=org_id, role="admin")
     await _grant(db, org_id, "100.00", "me-account-grant")
-    await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("12.50"))
+    await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("12.50"), hold_id="call-1")
     await db.commit()
 
     expected = {
@@ -923,8 +1007,8 @@ async def test_stored_balance_equals_ledger_sum_for_grants_refunds_holds_and_cha
     await _grant(db, org_id, "12.50", "balance-grant")
     await _grant(db, org_id, "-2.50", "balance-refund", reason="Reversal")
     adapter = NorthRouterBillingAdapter(db)
-    await adapter.hold(organization_id=org_id, amount=Decimal("10"))
-    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"))
+    await adapter.hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("10"), hold_id="call-1")
     await adapter.charge(organization_id=org_id, amount=Decimal("4.25"), billed=None, tools=NO_TOOLS)
     await db.commit()
     org = await _nr_org(db, org_id)
@@ -1024,7 +1108,9 @@ async def test_pg_concurrent_holds_on_same_funds(pg_session_factory: Any) -> Non
     async def place_hold() -> bool:
         async with pg_session_factory() as session:
             try:
-                await NorthRouterBillingAdapter(session).hold(organization_id=org_id, amount=Decimal("8"))
+                await NorthRouterBillingAdapter(session).hold(
+                    organization_id=org_id, amount=Decimal("8"), hold_id=str(uuid.uuid4())
+                )
                 await session.commit()
                 return True
             except InsufficientFundsError:

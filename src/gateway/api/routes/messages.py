@@ -102,7 +102,7 @@ from gateway.services.inference import (
     with_upstream_user,
 )
 from gateway.services.log_writer import LogWriter
-from gateway.services.mcp_loop import RoundGate, ToolBackend
+from gateway.services.mcp_loop import LoopRounds, RoundGate, ToolBackend
 from gateway.services.mcp_loop_messages import (
     MAX_TOOL_ITERATIONS_CAP,
     MCP_ACTIVITY_ID_PREFIX,
@@ -790,6 +790,12 @@ class _MessagesAdapter:
                 mapping.status_code,
                 with_retry_hint(exc, mapping.status_code, failure.headers),
             )
+        # Anthropic's own answer to an overload, so its clients back off as they would from Anthropic.
+        # The status decides, so another 5xx whose body says overloaded keeps the generic answer.
+        if upstream_exception_shape(exc)[1] == 529:
+            return _anthropic_error(
+                _ERR_OVERLOADED, _STREAM_ERROR_MESSAGES[_ERR_OVERLOADED], 529, with_retry_hint(exc, 529, None)
+            )
         return _anthropic_error(
             _ERR_API,
             failure.unclassified_detail(_PROVIDER_ERROR),
@@ -905,10 +911,13 @@ class _MessagesAdapter:
         use_budget: ToolUseBudget | None = None,
         round_gate: RoundGate | None = None,
         container: ContainerLease | None = None,
+        rounds: LoopRounds | None = None,
         on_first_response: Callable[[], None] | None = None,
     ) -> AsyncIterator[MessageStreamEvent]:
         provider_kwargs, emit_native_mcp = _split_client_betas(_with_upstream_user(kwargs))
         extra: dict[str, Any] = {}
+        if rounds is not None:
+            extra["rounds"] = rounds
         if on_first_response is not None:
             extra["on_first_response"] = on_first_response
         if emit_native_mcp:
@@ -1030,6 +1039,7 @@ async def create_message(
             hosted_credential=target.hosted_credential,
             upstream_user=target.upstream_user,
             country_gate=target.country_gate,
+            vision_spend=target.vision_spend,
             sandbox_requested=sandbox_requested(
                 request.tools,
                 config=config,

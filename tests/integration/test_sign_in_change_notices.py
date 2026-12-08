@@ -183,10 +183,12 @@ def test_a_reset_of_a_password_an_unverified_address_cannot_sign_in_with_mails_n
 
     The person told "if it wasn't you" would be the one who just used the link.
     """
-    added = client.post(
-        f"{API_ROOT}/organizations/me/members", json={"email": EMAIL, "role": "member"}, headers=master_key_header
+    invited = client.post(
+        f"{API_ROOT}/organizations/me/member-invitations",
+        json={"email": EMAIL, "role": "member"},
+        headers=master_key_header,
     )
-    assert added.status_code == 201, added.text
+    assert invited.status_code == 201, invited.text
     assert client.post(f"{API_ROOT}/auth/signup", json={"email": EMAIL, "password": PASSWORD}).status_code == 200
     refused = client.post(f"{API_ROOT}/auth/session", json={"email": EMAIL, "password": PASSWORD})
     assert refused.status_code != 200, refused.text

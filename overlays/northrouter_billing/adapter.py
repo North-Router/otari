@@ -38,6 +38,8 @@ _SUSPENDED_MESSAGE = "This organization is suspended; sign in at northrouter.ca 
 # Told to an organization whose only funds are free credit, when it calls something that credit does not cover.
 _FREE_CREDIT_ONLY_MESSAGE = "Free credit only pays for free-tier models; add funds to use this one."
 _ZERO = Decimal("0.000000")
+# Derives a keyed charge's ledger ref, so the same key always names the same row.
+_CHARGE_KEY_NAMESPACE = uuid.UUID("5d0a3c1e-8f4b-4e7a-9c2d-6b1f0e3a7c59")
 _SCOPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 logger = logging.getLogger(__name__)
 
@@ -380,10 +382,46 @@ class NorthRouterBillingAdapter(BillingPort):
         if not _has_minimum_available(available, self.settings):
             raise NorthRouterInsufficientFundsError(available)
 
-    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+    async def hold_for_call(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        amount: Decimal,
+        billed: BilledModel,
+        actor_user_id: uuid.UUID | None,
+        api_key_id: str | None,
+        lasts: timedelta,
+        hold_id: str,
+    ) -> Decimal:
+        """Hold a call's estimate under ``hold_id`` until ``lasts`` runs out; returns what was held.
+
+        A free-tier call draws its scoped credit first and never takes the paid
+        balance below zero, so only the share that credit leaves uncovered is
+        held, and no more than the paid balance has.
+        """
+        del actor_user_id, api_key_id
+        amount = _money(amount)
+        if amount <= 0:
+            return _ZERO
+        rule = await _model_rule(self._session(), billed)
+        scope = rule.free_tier_scope if rule is not None else None
+        return await self._place_hold(organization_id, amount, hold_id=hold_id, lasts=lasts, free_tier_scope=scope)
+
+    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
         amount = _money(amount)
         if amount <= 0:
             return
+        await self._place_hold(organization_id, amount, hold_id=hold_id, lasts=HOLD_TTL)
+
+    async def _place_hold(
+        self,
+        organization_id: uuid.UUID,
+        amount: Decimal,
+        *,
+        hold_id: str,
+        lasts: timedelta,
+        free_tier_scope: str | None = None,
+    ) -> Decimal:
         session = self._session()
         org = await self._find(organization_id)
         if org is None:
@@ -392,49 +430,70 @@ class NorthRouterBillingAdapter(BillingPort):
         await lock_org(session, org.id)
         await session.refresh(org)
         now = datetime.now(UTC)
+        existing = await session.scalar(select(NrHold).where(NrHold.hold_id == hold_id))
+        if existing is not None:
+            # A name is held once; placing it again claims nothing more.
+            logger.warning("Hold %s for organization %s was already placed", hold_id, organization_id)
+            return _money(existing.amount) if existing.state == "open" and _utc(existing.expires_at) > now else _ZERO
         # See require_unheld_funds: a hold's charge never draws a lot, so lots never
         # count toward what a hold may claim.
         available = _money(org.balance - await held_amount(session, org.id, now))
         if org.status != "active":
             raise NorthRouterInsufficientFundsError(available, _SUSPENDED_MESSAGE)
-        if available < amount:
+        if free_tier_scope is not None:
+            uncovered = _money(amount - await lot_balance(session, org.id, now, scope=free_tier_scope))
+            amount = _money(min(uncovered, max(available, _ZERO)))
+            if amount <= 0:
+                return _ZERO
+        elif available < amount:
             raise NorthRouterInsufficientFundsError(available)
-        hold = NrHold(org_id=org.id, amount=amount, state="open", created_at=now, expires_at=now + HOLD_TTL)
+        hold = NrHold(
+            org_id=org.id, amount=amount, state="open", created_at=now, expires_at=now + lasts, hold_id=hold_id
+        )
         session.add(hold)
         await session.flush()
         hold.ref = f"hold:{hold.id}"
         await post_ledger(session, org_id=org.id, entry_type="hold", amount=amount, ref=hold.ref)
+        return amount
 
-    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
-        """Release one open hold of ``amount``, preferring one that has not expired.
+    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
+        """Release the open hold named ``hold_id``; one already released or never placed lands nothing.
 
-        The port names a hold by its amount alone. If the sweep already released
-        this caller's expired hold, the release lands on another open hold of the
-        same amount, which ends that hold early; totals stay right, and the TTL is
-        far longer than any call that takes a hold.
+        A hold placed before holds were named is matched by its amount instead,
+        preferring one that has not expired.
         """
         amount = _money(amount)
-        if amount <= 0:
-            return
         session = self._session()
         org = await self._find(organization_id)
         if org is None:
-            logger.warning("No billing organization found for %s when releasing hold of %s", organization_id, amount)
+            logger.warning("No billing organization found for %s when releasing hold %s", organization_id, hold_id)
             return
         now = datetime.now(UTC)
         hold = await session.scalar(
             select(NrHold)
-            .where(NrHold.org_id == org.id, NrHold.amount == amount, NrHold.state == "open")
-            .order_by(case((expired_condition(now), 1), else_=0), NrHold.created_at, NrHold.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
+            .where(NrHold.org_id == org.id, NrHold.hold_id == hold_id, NrHold.state == "open")
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        if hold is None and amount > 0:
+            hold = await session.scalar(
+                select(NrHold)
+                .where(
+                    NrHold.org_id == org.id,
+                    NrHold.hold_id.is_(None),
+                    NrHold.amount == amount,
+                    NrHold.state == "open",
+                )
+                .order_by(case((expired_condition(now), 1), else_=0), NrHold.created_at, NrHold.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
         if hold is None:
-            logger.warning("No open hold matches amount %s for organization %s", amount, organization_id)
+            logger.debug("No open hold %s for organization %s; nothing to release", hold_id, organization_id)
             return
         hold.state = "released"
         hold.released_at = now
-        await post_ledger(session, org_id=org.id, entry_type="release", amount=amount, ref=f"release:{hold.id}")
+        await post_ledger(session, org_id=org.id, entry_type="release", amount=hold.amount, ref=f"release:{hold.id}")
         await session.flush()
 
     async def charge(
@@ -447,6 +506,7 @@ class NorthRouterBillingAdapter(BillingPort):
         description: str | None = None,
         actor_user_id: uuid.UUID | None = None,
         api_key_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         amount = _money(amount)
         if amount < 0:
@@ -456,6 +516,18 @@ class NorthRouterBillingAdapter(BillingPort):
         await lock_org(session, org.id)
         await session.refresh(org)
         now = datetime.now(UTC)
+        if idempotency_key is None:
+            charge_id = uuid.uuid4()
+        else:
+            # A keyed charge always lands its main row, whose (type, ref) is unique, so a replay finds it.
+            charge_id = uuid.uuid5(_CHARGE_KEY_NAMESPACE, f"{org.id}:{idempotency_key}")
+            if await session.scalar(
+                select(NrLedgerEntry.id).where(
+                    NrLedgerEntry.type == "consume", NrLedgerEntry.ref == f"charge:{charge_id}"
+                )
+            ):
+                logger.debug("Charge %s for organization %s already landed", idempotency_key, organization_id)
+                return
         rule = await _model_rule(session, billed)
         scope = rule.free_tier_scope if rule is not None else None
         category = rule.category if rule is not None else "other"
@@ -474,7 +546,6 @@ class NorthRouterBillingAdapter(BillingPort):
                 name: {"calls": usage.calls, "amount": str(_money(usage.amount))} for name, usage in tools.items()
             },
         }
-        charge_id = uuid.uuid4()
         paid = amount
         if scope is not None:
             # Free credit pays for the model's share only; gateway-run tools are paid usage.
@@ -493,7 +564,7 @@ class NorthRouterBillingAdapter(BillingPort):
             )
             paid = _money(tool_share + model_share)
 
-        if paid > 0 or amount == 0:
+        if paid > 0 or amount == 0 or idempotency_key is not None:
             await post_ledger(
                 session,
                 org_id=org.id,

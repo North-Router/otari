@@ -98,6 +98,9 @@ TERMS_NOT_ACCEPTED = "terms_not_accepted"
 REAUTHENTICATION_REQUIRED = "reauthentication_required"
 # The change would leave the account with no way to sign in at all.
 LAST_SIGN_IN_METHOD = "last_sign_in_method"
+DISPOSABLE_EMAIL_ADDRESS = "disposable_email_address"
+# The deployment's signup challenge (a CAPTCHA) did not admit an email signup.
+SIGNUP_VERIFICATION_REQUIRED = "signup_verification_required"
 # An address only another organization recorded, so this one cannot add or invite it until its holder proves it.
 MEMBER_ADDRESS_UNPROVEN = "member_address_unproven"
 # A workspace with web access (fetch or search) turned off refused a request that declared a web tool.

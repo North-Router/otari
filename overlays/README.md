@@ -193,9 +193,10 @@ and whatever neither covers is absorbed: it is recorded as a scoped `consume`
 whose `ref` ends in `:absorbed` and leaves the balance untouched. Gateway-run
 tools (web search, code execution) are paid usage even inside a free-tier
 model's request: they need a funded balance to run and are always charged to
-it. Lots never fund holds, since a held request's charge is never a free-tier
-model's. An organization holding only free credit that calls anything else is
-told that free credit only pays for free-tier models.
+it. A hold never claims lots: a call on a free-tier model holds only the share
+its scope's lots leave uncovered, up to the balance, and a call on anything else
+holds against the balance alone. An organization holding only free credit that
+calls anything else is told that free credit only pays for free-tier models.
 
 Lots stack, each with its own expiry, so milestone credit (signing up, a first
 API key, a first vision call) and any future monthly allotment are all just
@@ -232,6 +233,12 @@ reconciling a scope (grants less `consume` entries carrying a `lot_id`, less
 
 ### Hold sweep
 
-Holds expire after an hour. `POST /holds/sweep` releases up to 500 expired
-holds per call and returns `more: true` while more remain; run it on a
-schedule.
+Each hold carries the name Otari gives it (`hold_id`), and a release ends that
+hold alone; releasing a hold already released or swept writes nothing. A hold
+expires after the time Otari asks for (15 minutes for a pass-through call, a
+day or two for a video or a batch), or after an hour where it asks for none.
+`POST /holds/sweep` releases up to 500 expired holds per call and returns
+`more: true` while more remain; run it on a schedule.
+
+A charge Otari sends with an idempotency key lands once: a replay finds the
+`consume` entry the first one wrote and writes nothing.
