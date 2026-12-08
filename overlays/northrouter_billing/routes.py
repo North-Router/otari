@@ -2,7 +2,6 @@
 
 import base64
 import binascii
-import hashlib
 import json
 import logging
 import re
@@ -38,19 +37,17 @@ from northrouter_billing.adapter import (
     NorthRouterBillingAdapter,
     expired_condition,
     held_amount,
-    insert_if_absent,
     lock_org,
     post_ledger,
     unexpired_lot_condition,
 )
+from northrouter_billing.grants import GrantRejected, _aware, _utc, apply_grant, apply_status, key_digest
 from northrouter_billing.models import (
     NrCreditLot,
-    NrGrantEvent,
     NrHold,
     NrLedgerEntry,
     NrModelRule,
     NrOrg,
-    NrStatusEvent,
     _money,
 )
 from northrouter_billing.settings import CREDIT_CURRENCY, MASTER, BillingSettings, current_settings
@@ -62,8 +59,6 @@ _DECIMAL_AMOUNT = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 _INVALID_AMOUNT = "amount must be a finite non-zero decimal amount of credits (CAD)"
 # How far ahead of this server's clock a status decision may claim to take effect.
 _STATUS_CLOCK_SKEW = timedelta(minutes=5)
-# The shortest life a free-credit grant's explicit expiry may give its lot.
-_MIN_LOT_LIFETIME = timedelta(hours=1)
 SWEEP_BATCH = 500
 _HIDDEN_LEDGER_TYPES = ("hold", "release")
 
@@ -242,81 +237,6 @@ async def require_billing_reader(
     return BillingReader(organization_id=organization_id, internal=auth[1])
 
 
-def _grant_ledger_ref(idempotency_key: str) -> str:
-    return f"grant:{hashlib.sha256(idempotency_key.encode()).hexdigest()}"
-
-
-def _key_digest(idempotency_key: str) -> str:
-    """A short, non-reversible handle on an idempotency key, for logs."""
-    return hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]
-
-
-def _grant_fingerprint(
-    *,
-    organization_id: uuid.UUID,
-    amount: Decimal,
-    reason: str,
-    source_ref: str | None,
-    scope: str = "general",
-    expires_at: datetime | None = None,
-) -> str:
-    payload_values: dict[str, str | None] = {
-        "amount": str(amount),
-        "organization_id": str(organization_id),
-        "reason": reason,
-        "source_ref": source_ref,
-    }
-    if scope != "general":
-        payload_values["expires_at"] = _utc(expires_at).isoformat() if expires_at is not None else None
-        payload_values["scope"] = scope
-    payload = json.dumps(
-        payload_values,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
-
-
-def _grant_result(event: NrGrantEvent, lot_id: uuid.UUID | None = None) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "granted": False,
-        "replayed": True,
-        "amount": str(event.amount),
-        "ledger_entry_id": str(event.ledger_entry_id) if event.ledger_entry_id is not None else None,
-        "balance_after": str(event.balance_after) if event.balance_after is not None else None,
-    }
-    if event.scope != "general":
-        expiry = _aware(event.expires_at)
-        result.update(
-            {
-                "scope": event.scope,
-                "lot_id": str(lot_id) if lot_id is not None else None,
-                "expires_at": expiry.isoformat() if expiry is not None else None,
-            }
-        )
-    return result
-
-
-async def _replayed_grant_result(db: AsyncSession, event: NrGrantEvent) -> dict[str, Any]:
-    """Return a replay response only when a scoped grant's lot and ledger still exist."""
-    if event.scope == "general":
-        return _grant_result(event)
-    lot = await db.scalar(
-        select(NrCreditLot).where(
-            NrCreditLot.org_id == event.org_id,
-            NrCreditLot.source_ref == event.source_ref,
-        )
-    )
-    if lot is None or event.ledger_entry_id is None or await db.get(NrLedgerEntry, event.ledger_entry_id) is None:
-        raise HTTPException(status_code=409, detail="scoped grant records are incomplete")
-    return _grant_result(event, lot.id)
-
-
-def _reject_fingerprint_mismatch(event: NrGrantEvent, fingerprint: str) -> None:
-    if event.payload_fingerprint != fingerprint:
-        raise HTTPException(status_code=409, detail="idempotency_key was already used with a different payload")
-
-
 def _parse_amount(raw: str, settings: BillingSettings) -> Decimal:
     raw_amount = raw.strip()
     if not _DECIMAL_AMOUNT.fullmatch(raw_amount):
@@ -342,163 +262,24 @@ async def grant_funds(
 ) -> dict[str, Any]:
     """Apply one signed credit or reversal, replay-safe by idempotency key."""
     amount = _parse_amount(body.amount, settings)
-    if body.scope == "general" and body.expires_at is not None:
-        raise HTTPException(status_code=422, detail="expires_at is only valid for a scoped grant")
-    if body.scope != "general" and amount < 0:
-        raise HTTPException(status_code=422, detail="scoped grants cannot be negative")
-    if not body.idempotency_key.strip():
-        raise HTTPException(status_code=422, detail="idempotency_key must not be blank")
-    reason = body.reason.strip()
-    if not reason:
-        raise HTTPException(status_code=422, detail="reason must not be blank")
-    source_ref = body.source_ref.strip() if body.source_ref is not None and body.source_ref.strip() else None
-
-    existing = await db.get(NrGrantEvent, body.idempotency_key)
-    # The fingerprint hashes the expiry as sent, never the defaulted one: an omitted
-    # expires_at replays as omitted (409 against an explicit one), and concurrent
-    # retries of one omitted-expiry grant cannot disagree on the fingerprint.
-    intent_expiry = body.expires_at.astimezone(UTC) if body.expires_at is not None else None
-    if body.scope != "general":
-        effective_expiry = intent_expiry or (
-            datetime.now(UTC) + timedelta(days=settings.free_credit_default_expiry_days)
-        )
-    else:
-        effective_expiry = None
-
-    fingerprint = _grant_fingerprint(
-        organization_id=organization_id,
-        amount=amount,
-        reason=reason,
-        source_ref=source_ref,
-        scope=body.scope,
-        expires_at=intent_expiry,
-    )
-    if existing is not None:
-        _reject_fingerprint_mismatch(existing, fingerprint)
-        return await _replayed_grant_result(db, existing)
-    # Judged only for a new grant, so a retry still replays after its expiry passes.
-    if intent_expiry is not None:
-        now = datetime.now(UTC)
-        if intent_expiry < now + _MIN_LOT_LIFETIME:
-            raise HTTPException(status_code=422, detail="expires_at must be at least one hour from now")
-        if intent_expiry > _one_year_after(now):
-            raise HTTPException(status_code=422, detail="expires_at must be at most one year from now")
-
-    org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
-    lot_id: uuid.UUID | None = None
-    lot_source_ref: str | None = None
-    lot_reused = False
-    if body.scope != "general":
-        lot_source_ref = source_ref or body.idempotency_key
-        if len(lot_source_ref) > 255:
-            raise HTTPException(status_code=422, detail="source_ref is too long")
-        await lock_org(db, org.id)
-        existing_lot = await db.scalar(
-            select(NrCreditLot).where(
-                NrCreditLot.org_id == org.id,
-                NrCreditLot.source_ref == lot_source_ref,
-            )
-        )
-        if existing_lot is not None:
-            if existing_lot.scope != body.scope or _money(existing_lot.amount) != amount:
-                raise HTTPException(status_code=409, detail="source_ref was already used for a different credit lot")
-            if intent_expiry is not None and _aware(existing_lot.expires_at) != intent_expiry:
-                raise HTTPException(status_code=409, detail="source_ref was already used for a different credit lot")
-            lot_id = existing_lot.id
-            lot_reused = True
-            effective_expiry = _aware(existing_lot.expires_at)
-        else:
-            lot_id = uuid.uuid4()
-
-    event_values: dict[str, Any] = {
-        "idempotency_key": body.idempotency_key,
-        "payload_fingerprint": fingerprint,
-        "source_ref": lot_source_ref if body.scope != "general" else source_ref,
-        "org_id": org.id,
-        "amount": amount,
-        "reason": reason,
-        "principal": principal,
-        "created_at": datetime.now(UTC),
-        "scope": body.scope,
-        "expires_at": effective_expiry,
-    }
-    if not await insert_if_absent(db, NrGrantEvent, event_values, ["idempotency_key"]):
-        existing = await db.get(NrGrantEvent, body.idempotency_key, populate_existing=True)
-        if existing is None:
-            raise RuntimeError("Grant idempotency record was not visible after a key collision")
-        _reject_fingerprint_mismatch(existing, fingerprint)
-        return await _replayed_grant_result(db, existing)
-
-    ledger_type = "grant" if amount > 0 else "refund"
-    ledger_ref = _grant_ledger_ref(body.idempotency_key)
-    if body.scope == "general":
-        await post_ledger(db, org_id=org.id, entry_type=ledger_type, amount=amount, ref=ledger_ref, description=reason)
-        money_moved = True
-    else:
-        if lot_id is not None and await db.get(NrCreditLot, lot_id) is None:
-            inserted = await insert_if_absent(
-                db,
-                NrCreditLot,
-                {
-                    "id": lot_id,
-                    "org_id": org.id,
-                    "scope": body.scope,
-                    "amount": amount,
-                    "remaining": amount,
-                    "expires_at": effective_expiry,
-                    "source_ref": lot_source_ref,
-                    "created_at": datetime.now(UTC),
-                },
-                ["org_id", "source_ref"],
-                conflict_where=NrCreditLot.source_ref.is_not(None),
-            )
-            if not inserted:
-                existing_lot = await db.scalar(
-                    select(NrCreditLot).where(
-                        NrCreditLot.org_id == org.id,
-                        NrCreditLot.source_ref == lot_source_ref,
-                    )
-                )
-                if existing_lot is None:
-                    raise RuntimeError("Credit lot source reference collision was not visible")
-                if existing_lot.scope != body.scope or _money(existing_lot.amount) != amount:
-                    raise HTTPException(
-                        status_code=409, detail="source_ref was already used for a different credit lot"
-                    )
-                if intent_expiry is not None and _aware(existing_lot.expires_at) != intent_expiry:
-                    raise HTTPException(
-                        status_code=409, detail="source_ref was already used for a different credit lot"
-                    )
-                lot_id = existing_lot.id
-                lot_reused = True
-                effective_expiry = _aware(existing_lot.expires_at)
-        # Keyed on the lot rather than the idempotency key, so the lazy allotment
-        # (apply_due_credit) and a scheduled push for the same month never both
-        # write a grant entry for one lot.
-        scoped_ref = f"grant:lot:{lot_id}"
-        landed = await post_ledger(
+    try:
+        result = await apply_grant(
             db,
-            org_id=org.id,
-            entry_type="grant",
+            organization_id=organization_id,
             amount=amount,
-            ref=scoped_ref,
-            description=reason,
+            idempotency_key=body.idempotency_key,
+            reason=body.reason,
+            principal=principal,
+            settings=settings,
+            source_ref=body.source_ref,
             scope=body.scope,
+            expires_at=body.expires_at,
         )
-        money_moved = landed and not lot_reused
-        ledger_ref = scoped_ref
-    ledger_entry = await db.scalar(
-        select(NrLedgerEntry).where(NrLedgerEntry.type == ledger_type, NrLedgerEntry.ref == ledger_ref)
-    )
-    if ledger_entry is None:
-        raise RuntimeError("Grant ledger entry was not created")
-    await db.refresh(org)
-    event = await db.get(NrGrantEvent, body.idempotency_key)
-    if event is None:
-        raise RuntimeError("Grant idempotency record disappeared during processing")
-    event.ledger_entry_id = ledger_entry.id
-    event.balance_after = org.balance
-    balance_after = org.balance
+    except GrantRejected as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    ledger_type = result.pop("ledger_type", None)
+    if ledger_type is None:
+        return result
     await db.commit()
     logger.info(
         "Billing %s of %s credits applied to organization %s by %s (key %s)",
@@ -506,23 +287,8 @@ async def grant_funds(
         amount,
         organization_id,
         principal,
-        _key_digest(body.idempotency_key),
+        key_digest(body.idempotency_key),
     )
-    result: dict[str, Any] = {
-        "granted": money_moved,
-        "replayed": not money_moved,
-        "amount": str(amount),
-        "ledger_entry_id": str(ledger_entry.id),
-        "balance_after": str(balance_after),
-    }
-    if body.scope != "general":
-        result.update(
-            {
-                "scope": body.scope,
-                "lot_id": str(lot_id) if lot_id is not None else None,
-                "expires_at": effective_expiry.isoformat() if effective_expiry is not None else None,
-            }
-        )
     return result
 
 
@@ -678,23 +444,6 @@ async def expire_lot(
     }
 
 
-def _utc(value: datetime) -> datetime:
-    """``value`` as UTC; SQLite hands a timezone-aware column back without its zone."""
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _aware(value: datetime | None) -> datetime | None:
-    return None if value is None else _utc(value)
-
-
-def _one_year_after(value: datetime) -> datetime:
-    """The same moment a calendar year later, with February 29 landing on February 28."""
-    try:
-        return value.replace(year=value.year + 1)
-    except ValueError:
-        return value.replace(year=value.year + 1, day=28)
-
-
 @billing_router.post("/orgs/{organization_id}/status")
 async def set_organization_status(
     organization_id: uuid.UUID,
@@ -712,26 +461,8 @@ async def set_organization_status(
         raise HTTPException(status_code=422, detail="effective_at must not be in the future")
 
     org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
-    await lock_org(db, org.id)
-    await db.refresh(org)
-    current_effective_at = _aware(org.status_effective_at)
-    applied = current_effective_at is None or effective_at > current_effective_at
-    from_status = org.status
-    if applied:
-        org.status = body.status
-        org.suspend_reason = reason if body.status == "suspended" else None
-        org.status_effective_at = effective_at
-    db.add(
-        NrStatusEvent(
-            org_id=org.id,
-            from_status=from_status,
-            to_status=body.status,
-            reason=reason,
-            effective_at=effective_at,
-            applied=applied,
-            principal=principal,
-            created_at=datetime.now(UTC),
-        )
+    applied, from_status = await apply_status(
+        db, org, status=body.status, reason=reason, effective_at=effective_at, principal=principal
     )
     status = org.status
     in_force_since = _aware(org.status_effective_at)
