@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import gateway
+from gateway.services.mail.templates import MARK_PATH
 
 # Sent to deployment operators only, so they keep upstream's wording.
 _OPERATOR_TEMPLATES = frozenset({"health_alert", "model_unavailable", "mail_test"})
@@ -22,9 +23,42 @@ _OPERATOR_MODULES = frozenset({"services/health_checks/_alerts.py", "api/routes/
 # The licensed typefaces' family and file names are CSS identifiers, not visible text.
 _FONT_NAMES = re.compile(r"Mozilla ?(Text|Headline)(Italic)?( Fallback)?")
 _UPSTREAM_BRAND = re.compile(r"otari|mozilla", re.IGNORECASE)
-_UPSTREAM_ACCENTS = re.compile(r"#(00808a|0098a4|00747e)", re.IGNORECASE)
+# Every teal in upstream's dashboard theme (web/src/styles/globals.css), light and dark.
+_UPSTREAM_ACCENTS = re.compile(
+    r"#(00808a|0098a4|00747e|00848f|00717a|005b63|006d76|005b62|00626a|00acba|00c1d0)",
+    re.IGNORECASE,
+)
 
 _GATEWAY_ROOT = Path(gateway.__file__).parent
+
+# What the scans find today. A sync may add to either set, but one that moves a
+# message out of reach of the scan fails here instead of passing unchecked.
+_KNOWN_TEMPLATES = frozenset(
+    {
+        "_layout",
+        "account_exists",
+        "invitation",
+        "mcp_server_request",
+        "mcp_server_request_decided",
+        "organization_invitation",
+        "password_reset",
+        "password_reset_with_hint",
+        "sign_in_changed",
+        "verify_email",
+    }
+)
+_KNOWN_MODULES = frozenset(
+    {
+        "services/identity/_sign_in_notices.py",
+        "services/mail/mailer.py",
+        "services/mail/templates.py",
+        "services/organizations/_invitation_email.py",
+        "services/tenancy/invitation_email.py",
+        "services/tenancy/password_reset_email.py",
+        "services/tenancy/verification_email.py",
+        "services/tools/_mcp_server_requests.py",
+    }
+)
 
 
 def _customer_templates() -> list[str]:
@@ -63,7 +97,7 @@ def _strings_outside_docstrings(source: str) -> list[tuple[int, str]]:
 
 def test_the_customer_templates_are_all_found() -> None:
     names = {name.rsplit(".", 1)[0] for name in _customer_templates()}
-    assert {"_layout", "invitation", "organization_invitation", "password_reset", "verify_email"} <= names
+    assert names >= _KNOWN_TEMPLATES
 
 
 @pytest.mark.parametrize("name", _customer_templates())
@@ -81,9 +115,7 @@ def test_every_customer_message_is_signed_north_router(name: str) -> None:
 
 
 def test_the_email_modules_are_all_found() -> None:
-    modules = _email_modules()
-    assert "services/tenancy/password_reset_email.py" in modules
-    assert "services/organizations/_invitation_email.py" in modules
+    assert set(_email_modules()) >= _KNOWN_MODULES
 
 
 @pytest.mark.parametrize("module", _email_modules())
@@ -92,6 +124,12 @@ def test_a_customer_email_subject_or_wording_names_no_upstream_brand(module: str
     offending = [
         (line, value)
         for line, value in _strings_outside_docstrings(source)
-        if _UPSTREAM_BRAND.search(_FONT_NAMES.sub("", value))
+        if _UPSTREAM_BRAND.search(_FONT_NAMES.sub("", value)) or _UPSTREAM_ACCENTS.search(value)
     ]
-    assert offending == [], f"{module} still names Otari or Mozilla: {offending}"
+    assert offending == [], f"{module} still names Otari or Mozilla, or uses an Otari accent color: {offending}"
+
+
+def test_the_email_mark_is_north_router_s() -> None:
+    # Upstream's value, pwa/icon-192.png, still exists, so a sync that restores
+    # it would put Otari's icon on every message without failing anything else.
+    assert MARK_PATH == "email-mark.png"
