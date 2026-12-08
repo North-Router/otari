@@ -48,6 +48,7 @@ from gateway.services.tenancy import OrganizationService
 from gateway.services.tenancy.org_provider_key_service import OrgProviderKeyService
 from gateway.types.key_scope import KeyScopeSet
 from northrouter_billing.adapter import NorthRouterBillingAdapter, post_ledger
+from northrouter_billing.grants import grant_ledger_ref as _grant_ledger_ref
 from northrouter_billing.migration_filter import include_object
 from northrouter_billing.models import (
     BillingBase,
@@ -62,7 +63,6 @@ from northrouter_billing.routes import (
     BillingReader,
     GrantRequest,
     StatusRequest,
-    _grant_ledger_ref,
     billing_router,
     get_account,
     get_billing_context,
