@@ -705,7 +705,7 @@ def test_render_wraps_a_body_in_the_shared_layout() -> None:
     assert message.html.startswith("<!doctype html>")
     assert "<title>Otari test message</title>" in message.html
     assert "Your Otari mail settings work" in message.html
-    assert message.text.rstrip().endswith("Otari")
+    assert message.text.rstrip().endswith("North Router")
 
 
 def test_the_mark_and_fonts_load_from_the_asset_root_and_are_left_out_without_one() -> None:

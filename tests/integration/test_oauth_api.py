@@ -1622,7 +1622,7 @@ def test_a_refused_provider_sign_in_keeps_the_access_a_proven_password_opened(
     assert _identity(db_session, "ada@example.com").hashed_password is not None
 
 
-LINKED = "A Google account was linked to your Otari account"
+LINKED = "A Google account was linked to your North Router account"
 
 
 def _verified_member(client: TestClient, master_key_header: dict[str, str], recorded_mail: RecordingTransport) -> None:
@@ -1666,7 +1666,7 @@ def test_linking_a_provider_to_an_account_that_has_a_way_in_mails_its_owner_once
         "IP address: testclient",
         "/account",
         "secure the Google account",
-        "contact your Otari administrator",
+        "contact your North Router administrator",
     ):
         assert fragment in notice.message.text, fragment
     # A proved address keeps its passkeys, so the notice claims no removal.
