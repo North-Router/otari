@@ -79,12 +79,20 @@ async def get_my_billing_config(
 ) -> dict[str, Any]:
     """What the dashboard needs to show billing without hardcoding anything: currency, purchase options, the floor."""
     _org_id, _org, role = await _caller_org(identity, db, manager=False)
-    # Purchases arrive with the Stripe Checkout phase; until then the dashboard shows none.
-    purchases_enabled = False
+    purchases_enabled = settings.purchases_enabled
+    blocked: str | None = None
+    if not purchases_enabled:
+        blocked = "unavailable"
+    elif role not in MANAGEMENT_ROLES:
+        blocked = "not_a_manager"
+    elif identity.email_verified_at is None:
+        blocked = "email_unverified"
     return {
         "currency": CREDIT_CURRENCY,
         "purchases_enabled": purchases_enabled,
-        "can_purchase": purchases_enabled and role in MANAGEMENT_ROLES,
+        "can_purchase": blocked is None,
+        "purchase_blocked_reason": blocked,
+        "automatic_tax": settings.stripe_automatic_tax,
         "presets": [str(_money(value)) for value in settings.purchase_presets],
         "min_purchase": str(_money(settings.purchase_min)),
         "max_purchase": str(_money(settings.purchase_max)),

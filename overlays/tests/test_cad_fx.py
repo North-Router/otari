@@ -524,7 +524,7 @@ def _service_client(db: AsyncSession) -> httpx.AsyncClient:
 
 
 @pytest.mark.asyncio
-async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_yet(db: AsyncSession) -> None:
+async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_by_default(db: AsyncSession) -> None:
     _org_id, member, _workspace, _key = await seed_tenancy_org(db, role="member")
     async with await _signed_in(db, member) as client:
         response = await client.get("/api/v1/nr/billing/me/config")
@@ -533,6 +533,8 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_y
         "currency": "CAD",
         "purchases_enabled": False,
         "can_purchase": False,
+        "purchase_blocked_reason": "unavailable",
+        "automatic_tax": True,
         "presets": ["10.000000", "25.000000", "100.000000"],
         "min_purchase": "5.000000",
         "max_purchase": "500.000000",

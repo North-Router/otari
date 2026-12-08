@@ -5,9 +5,10 @@ deployment-paid requests on it. One credit is one Canadian dollar. Providers
 price calls in the currency they bill (mostly USD); the overlay converts each
 hold and charge into credits at the newest exchange rate it has stored from
 Stripe, and records the rate on the debit (see [Credits and exchange
-rates](#credits-and-exchange-rates)). Funds are credited, reversed, suspended
-and reactivated through the machine API below; Stripe card purchases are
-planned in `docs/stripe-credits-plan.md`.
+rates](#credits-and-exchange-rates)). Organizations buy credits by card through
+Stripe Checkout, and refunds and disputes in Stripe take them back (see [Buying
+credits with Stripe](#buying-credits-with-stripe)). Operators can also credit,
+reverse, suspend and reactivate through the machine API below.
 
 Install the package into the Otari environment:
 
@@ -35,6 +36,8 @@ NORTHROUTER_TOOL_PRICE_CURRENCY=USD
 NORTHROUTER_FX_MARGIN_PERCENT=0
 NORTHROUTER_FX_MAX_AGE_MINUTES=60
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
+NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
+NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
 ```
 
 | Variable | Meaning |
@@ -53,6 +56,11 @@ NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 | `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 60. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
+| `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
+| `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits. Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
+| `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
+| `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
+| `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
 
 `OTARI_DEPLOYMENT_PAID_JOBS=false` is a core setting, not the overlay's. Leave
@@ -138,9 +146,14 @@ capability:
 | `POST /fx/refresh` | Service token or master key |
 | `GET /price-currencies` | Service token or master key |
 | `PUT /price-currencies/{provider}`, `DELETE /price-currencies/{provider}` | Service token or master key |
+| `POST /me/checkout-sessions` | Dashboard session of an owner/admin with a verified address |
+| `GET /me/checkout-sessions/{id}` | Dashboard session of an owner/admin of the organization that started it |
+| `GET /me/purchases?limit=&cursor=` | Dashboard session of an owner/admin |
+| `POST /stripe/webhook` | Stripe's signature over the raw body |
+| `POST /stripe/reconcile` | Service token or master key |
 
 The master key is accepted only in a header. A dashboard session reaches only
-`/me/account`.
+the `/me/` routes.
 
 ### Grants
 
@@ -324,3 +337,85 @@ stored one unless `--rate` is given) as ordinary ledger entries described
 "Balance converted to CAD at 1 USD = x CAD", one transaction per
 organization. It is a dry run without `--yes`, and a second run changes
 nothing.
+
+## Buying credits with Stripe
+
+An owner or admin picks an amount (`/me/config` lists the presets and bounds) and
+the dashboard calls `POST /me/checkout-sessions {"amount_cad": "50",
+"idempotency_key": "..."}`. The overlay finds or creates the organization's
+Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax and an
+invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browser
+there. One credit is bought per Canadian dollar before tax. The dashboard's key
+is forwarded to Stripe as the idempotency key, scoped to the organization and
+person, so a double click opens one session.
+
+Stripe returns the customer to `NORTHROUTER_BILLING_URL?checkout=success&session_id=...`
+and the dashboard calls `GET /me/checkout-sessions/{id}`. The session is read
+from Stripe and credited if it is paid: `{status: paid|processing|open|expired|rejected,
+credits, balance_after}`. The webhook and the reconcile job run the same
+fulfilment, keyed `stripe:cs:{session}`, so a purchase is credited once whichever
+arrives first.
+
+A session is credited only when Stripe says it is complete and paid, in CAD, in
+the key's mode, for the organization named in both its metadata and
+`client_reference_id`, and when the credits recorded at creation equal the
+amount charged before tax. Anything else credits nothing and is logged as an
+error for an operator.
+
+### Webhook
+
+Register `https://api.northrouter.ca/api/v1/nr/billing/stripe/webhook` in the
+Stripe Dashboard, with no Cloudflare Access policy or bot challenge in front of
+it, subscribed to:
+
+- `checkout.session.completed`, `checkout.session.async_payment_succeeded`
+- `refund.created`, `refund.updated`, `refund.failed`, `charge.refunded`
+- `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`
+
+Each event is verified against the signing secret (five-minute tolerance), then
+recorded in `nr_stripe_events` and applied in one transaction. A repeat of an
+event already applied answers `200` and changes nothing. If applying fails, the
+transaction rolls back, the event is recorded `failed`, and the webhook answers
+`500` so Stripe retries it. Handlers read the refund, dispute or session back
+from Stripe rather than trusting the event body, so events may arrive in any order.
+
+| Event | Effect |
+| --- | --- |
+| Session completed | Credits the purchase. |
+| Refund created or updated | Removes the refund's share of the purchase's credits: refund over amount paid, tax included, times credits bought, capped at what is left. The balance may go negative. |
+| Refund failed or cancelled | Restores what that refund removed. |
+| Dispute funds withdrawn | Removes the disputed share and suspends the organization. |
+| Dispute funds reinstated | Restores those credits and lifts the suspension, unless an operator or another dispute has suspended the organization since. |
+
+Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
+in `/me/ledger`. Refunds are made by an operator in the Stripe Dashboard; there
+is no refund route.
+
+### Rotating the webhook secret
+
+Roll the secret in the Stripe Dashboard, set the new one as
+`NORTHROUTER_STRIPE_WEBHOOK_SECRET` and the old one as `..._PREVIOUS`, restart,
+then remove `..._PREVIOUS` once Stripe has stopped signing with the old secret.
+
+### Reconcile
+
+Run `POST /stripe/reconcile` from cron every 15 minutes, next to the hold sweep:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" -d '{}' \
+  https://api.northrouter.ca/api/v1/nr/billing/stripe/reconcile
+```
+
+It reads the last three days of completed sessions and refunds from Stripe
+(`{"since": "..."}` reaches back up to 90 days), credits any purchase and applies
+any refund the webhook missed, and reports `drift`: a paid purchase that was not
+credited, or credits removed that do not match the amount refunded. Drift is also
+logged as an error. `more` is true when the window held more than one pass reads.
+
+### The Stripe key
+
+Use a restricted key with write access to Checkout Sessions and Customers, read
+access to Refunds, Disputes, Charges, PaymentIntents and Invoices, and FX Quotes
+for exchange rates. Stripe calls go over httpx with the version pinned; the
+overlay does not need the Stripe SDK.
