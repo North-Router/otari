@@ -192,14 +192,19 @@ async def confirm_checkout_session(
     return _outcome_view(session_id, outcome, _money(checkout.credits))
 
 
-def _purchase_row(session: Mapping[str, Any]) -> dict[str, Any]:
+def _purchase_row(session: Mapping[str, Any], disputed: bool | None = None) -> dict[str, Any]:
+    """One purchase for ``/me/purchases``. ``disputed`` is our record's flag when the purchase was credited.
+
+    Stripe's ``charge.disputed`` stays true after a dispute is won, so the payment row, which a
+    reinstatement clears, decides; Stripe's flag is used only for a purchase not yet credited.
+    """
     payment_intent = session.get("payment_intent")
     charge = _mapping(_mapping(payment_intent).get("latest_charge"))
     invoice = _mapping(session.get("invoice"))
     totals = _mapping(session.get("total_details"))
     total = _int(session.get("amount_total"))
     refunded = _int(charge.get("amount_refunded"))
-    if charge.get("disputed"):
+    if disputed if disputed is not None else charge.get("disputed"):
         status = "disputed"
     elif total > 0 and refunded >= total:
         status = "refunded"
@@ -265,7 +270,17 @@ async def list_my_purchases(
         logger.error("Stripe could not list purchases: %s", exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
     sessions = [item for item in page.get("data") or [] if isinstance(item, Mapping)]
-    rows = [_purchase_row(item) for item in sessions if is_ours(item)]
+    ours = [item for item in sessions if is_ours(item)]
+    ids = [session_id for item in ours if (session_id := object_id(item)) is not None]
+    flags: dict[str, bool] = {}
+    if ids:
+        found = await db.execute(
+            select(NrStripePayment.checkout_session_id, NrStripePayment.disputed).where(
+                NrStripePayment.checkout_session_id.in_(ids)
+            )
+        )
+        flags = {paid_session: disputed for paid_session, disputed in found.all()}
+    rows = [_purchase_row(item, flags.get(object_id(item) or "")) for item in ours]
     next_cursor = object_id(sessions[-1]) if page.get("has_more") and sessions else None
     return {"data": rows, "next_cursor": next_cursor}
 

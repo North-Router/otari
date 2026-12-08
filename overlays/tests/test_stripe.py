@@ -802,8 +802,12 @@ async def test_a_dispute_removes_the_credits_and_suspends_until_funds_are_reinst
             select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True)
         )
         assert org is not None and org.status == "suspended" and await _balance(db, org_id) == Decimal("0")
+        during = (await client.get(f"{BASE}/me/purchases")).json()["data"][0]["status"]
         await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute, created=int(time.time()) - 59))
         await _deliver(client, fake.event("charge.dispute.funds_reinstated", dispute))
+        # Stripe keeps charge.disputed true after a won dispute; the purchase reads as paid again.
+        after = (await client.get(f"{BASE}/me/purchases")).json()["data"][0]["status"]
+    assert (during, after) == ("disputed", "paid")
     org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True))
     assert org is not None and org.status == "active"
     assert await _balance(db, org_id) == Decimal("30")
