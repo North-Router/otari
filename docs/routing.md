@@ -317,10 +317,14 @@ The harness that asks picks the candidates: Claude Code chooses among
 default, and pi, through [pi-otari](https://github.com/mozilla-ai/pi-otari),
 among the models it sends with the request. It names each one as a request
 would: by its catalog ID (`moonshotai/kimi-k3`), which is what `GET /models`
-lists, or pinned to a provider (`deepinfra:moonshotai/Kimi-K3`). A bare name
-with no vendor is refused, so a model the catalog lists under one is not yet a
-candidate. An outcome on
-a catalog ID is priced at the offering a request by that ID tries first. Either way the
+lists; by a bare name the caller's catalog resolves the way a request's is
+read ([catalog spellings](models.md#catalog-spellings)), which is a model's own
+slug where its vendor is unknown and also a vendored model's bare name
+(`kimi-k3`); or pinned to a provider (`deepinfra:moonshotai/Kimi-K3`). A bare
+name the catalog does not resolve, such as Claude Code's `sonnet`, is refused
+for pi. An outcome on a catalog ID, or on a bare name, is priced at the offering
+a request by that name tries first, and a bare baseline the catalog does not
+resolve is recorded as unresolved, not unpriced. Either way the
 recommendation is billed to the caller, and nothing else is dispatched: the
 harness runs the subagent with its own provider credentials.
 
@@ -363,7 +367,9 @@ manage stored policies through the Routing page or `/api/v1/routing/policies`.
 Stored policies belong to one workspace and can optionally be scoped to one
 user. The operator's list, like `/api/v1/aliases`, shows the stored entries of
 the workspaces in the operator's active organization, and the master key acts in
-the default organization.
+the default organization. A write accepts a `workspace_id` of that organization
+only and answers 404 for another organization's, as do the delete and the
+explain; omitting it writes into the organization's default workspace.
 
 An organization's owners and admins manage their own workspaces' policies and
 aliases through `/api/v1/organizations/me/routing-policies` and

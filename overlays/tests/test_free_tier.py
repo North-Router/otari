@@ -647,6 +647,33 @@ async def test_apply_due_credit_grants_nothing(db: AsyncSession) -> None:
     assert await db.scalar(select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.org_id == org.id)) == 0
 
 
+async def _hold_for(db: AsyncSession, org_id: uuid.UUID, amount: str, billed: BilledModel, hold_id: str) -> Decimal:
+    return await NorthRouterBillingAdapter(db).hold_for_call(
+        organization_id=org_id,
+        amount=Decimal(amount),
+        billed=billed,
+        actor_user_id=None,
+        api_key_id=None,
+        lasts=timedelta(minutes=15),
+        hold_id=hold_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_free_tier_call_holds_only_what_its_credit_leaves_uncovered(db: AsyncSession) -> None:
+    """A free-tier charge draws its lots first and never overdraws, so the lots' share needs no hold."""
+    org_id, org = await _org(db)
+    await _rule(db)
+    await _lot(db, org, "2")
+    assert await _hold_for(db, org_id, "1.5", FREE, "covered") == Decimal("0")
+    # Nothing paid in: the uncovered share is absorbed rather than overdrawn, so nothing is held.
+    assert await _hold_for(db, org_id, "3", FREE, "no-balance") == Decimal("0")
+    await post_ledger(db, org_id=org.id, entry_type="grant", amount=Decimal("10"), ref="hold-for-free")
+    assert await _hold_for(db, org_id, "3", FREE, "partial") == Decimal("1.000000")
+    with pytest.raises(InsufficientFundsError):
+        await _hold_for(db, org_id, "10", PAID, "paid")
+
+
 @pytest.mark.asyncio
 async def test_free_lots_do_not_count_toward_holds(db: AsyncSession) -> None:
     """A hold's charge (billed=None) can never draw a lot, so lots never fund a hold."""
@@ -655,7 +682,7 @@ async def test_free_lots_do_not_count_toward_holds(db: AsyncSession) -> None:
     with pytest.raises(InsufficientFundsError):
         await NorthRouterBillingAdapter(db).require_unheld_funds(organization_id=org_id)
     with pytest.raises(InsufficientFundsError):
-        await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("1"))
+        await NorthRouterBillingAdapter(db).hold(organization_id=org_id, amount=Decimal("1"), hold_id="call-1")
 
 
 @pytest.mark.asyncio

@@ -85,7 +85,7 @@ from gateway.services.inference import (
     with_upstream_user,
 )
 from gateway.services.log_writer import LogWriter
-from gateway.services.mcp_loop import RoundGate, ToolBackend
+from gateway.services.mcp_loop import LoopRounds, RoundGate, ToolBackend
 from gateway.services.mcp_loop_responses import (
     MAX_TOOL_ITERATIONS_CAP,
     responses_tool_loop,
@@ -408,9 +408,12 @@ class _ResponsesAdapter:
         native_tools: frozenset[str] = frozenset(),
         use_budget: ToolUseBudget | None = None,
         round_gate: RoundGate | None = None,
+        rounds: LoopRounds | None = None,
         on_first_response: Callable[[], None] | None = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         extra: dict[str, Any] = {}
+        if rounds is not None:
+            extra["rounds"] = rounds
         if on_first_response is not None:
             extra["on_first_response"] = on_first_response
         if use_budget is not None:
@@ -463,6 +466,11 @@ def _with_upstream_user(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 _ADAPTER = _ResponsesAdapter()
 
+BACKGROUND_REFUSED_DETAIL = (
+    "background is not supported: the gateway cannot read a background response back to bill it. "
+    "Send the request without background, and stream it if it runs long."
+)
+
 
 @router.post("/responses", response_model=None, openapi_extra=key_scope(KeyScope.INFERENCE_RUN))
 async def create_response(
@@ -486,6 +494,10 @@ async def create_response(
     Supports MCP tool-use loops, sandboxed code execution, and SearXNG
     web_search.
     """
+    if getattr(request_body, "background", None):
+        # The provider answers a queued response with no usage and bills the run
+        # later, and nothing here can fetch it back, so no budget or funds see it.
+        raise _ADAPTER.error(400, BACKGROUND_REFUSED_DETAIL, ErrorKind.INVALID_REQUEST)
     report_files = report_unavailable_files(
         raw_request, lambda detail: _ADAPTER.error(400, detail, ErrorKind.INVALID_REQUEST)
     )
@@ -520,6 +532,7 @@ async def create_response(
             workspace_id=target.file_workspace_id,
             upstream_user=target.upstream_user,
             country_gate=target.country_gate,
+            vision_spend=target.vision_spend,
             sandbox_requested=sandbox_requested(
                 request_body.tools,
                 config=config,
