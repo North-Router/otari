@@ -497,16 +497,18 @@ async def create_batch(
         raise hosted_credential_unusable(resolved.instance, exc) from exc
     deployment_charge: DeploymentCharge | None = None
     if served is not None:
+        resolved, provider = served, served.provider
+    # Served on the deployment's credential, or a ``config.yml`` provider marked deployment-paid.
+    if resolved.deployment_paid:
         if not config.deployment_paid_jobs:
             raise deployment_paid_job_refused()
-        resolved, provider = served, served.provider
         try:
             # Gated at creation; the results are charged when they are accounted.
             deployment_charge = await admit_deployment_paid(
                 billing_port_on(raw_request, db),
                 deployment_paid=True,
                 organization_id=organization_id,
-                billed=billed_model(served.provider, served.model),
+                billed=billed_model(resolved.provider, resolved.model),
                 api_key_id=api_key_id,
                 user_id=user_id,
                 request_id=None,

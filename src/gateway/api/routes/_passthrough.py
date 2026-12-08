@@ -688,6 +688,19 @@ async def run_passthrough(
             ) from exc
         if served is None:
             return None
+        return served, await _admit_deployment_paid(served, reservation)
+
+    async def _admit_deployment_paid(
+        served: ResolvedProvider, reservation: ReservationHandle
+    ) -> DeploymentCharge | None:
+        """Admit a deployment-paid dispatch of ``served`` through ``BillingPort``, returning what settles it.
+
+        Shared by the hosted rung and a ``config.yml`` provider marked
+        ``deployment_paid``, so both are gated alike: a job is refused where
+        ``config.deployment_paid_jobs`` is off, and the model is billed as the
+        completion pipeline bills it. Every refusal refunds ``reservation`` and
+        is recorded.
+        """
         if deferred_job and not config.deployment_paid_jobs:
             refused_job = deployment_paid_job_refused()
             raise await _refuse(
@@ -728,7 +741,7 @@ async def run_passthrough(
             raise await _refuse(
                 reservation, served, status.HTTP_503_SERVICE_UNAVAILABLE, FUNDS_CHECK_UNAVAILABLE_DETAIL
             ) from exc
-        return served, charge
+        return charge
 
     def _rate_refusal_detail(selector: str, rate: ModelPricing | None, default: str) -> str:
         """``default``, or the detail naming the unit of ``rate`` where the endpoint says what it bills instead."""
@@ -737,7 +750,7 @@ async def run_passthrough(
         return unbillable_rate_detail(selector, unit=rate.unit or "token", bills=billing.bills)
 
     async def _hosted_rate(resolved: ResolvedProvider) -> ModelPricing | None:
-        """The rate a deployment-hosted dispatch of ``resolved`` settles at, or ``None`` when nothing hosts it.
+        """The rate a deployment-paid dispatch of ``resolved`` settles at, or ``None`` when the deployment does not pay.
 
         Asked before refusing on the rate the organization resolves to, which may
         be its own override under a key it no longer uses, and which prices
@@ -749,13 +762,17 @@ async def run_passthrough(
         """
         if not lookup_pricing:
             return None
-        served = await serve_on_hosted_provider(
-            config,
-            model_provider_port_on(raw_request, db),
-            resolved,
-            organization_id=organization_id,
-            workspace_id=workspace_id,
-            country_gate=country_gate,
+        served = (
+            resolved
+            if resolved.deployment_paid
+            else await serve_on_hosted_provider(
+                config,
+                model_provider_port_on(raw_request, db),
+                resolved,
+                organization_id=organization_id,
+                workspace_id=workspace_id,
+                country_gate=country_gate,
+            )
         )
         if served is None:
             return None
@@ -982,51 +999,52 @@ async def run_passthrough(
     if hosted is not None:
         hosted_instance = resolved.instance
         resolved, deployment_charge = hosted
-        if lookup_pricing:
-            # Settled at the rate a deployment-paid request settles at, which no
-            # organization override reaches.
-            found_pricing = await resolve_model_pricing(
-                db,
-                resolved.instance,
-                resolved.model,
-                use_defaults=pricing_use_defaults,
-                organization_id=organization_id,
-                deployment_paid=True,
+    elif resolved.deployment_paid:
+        # A ``config.yml`` provider the operator marked deployment-paid.
+        deployment_charge = await _admit_deployment_paid(resolved, reservation)
+    if resolved.deployment_paid and lookup_pricing:
+        # Settled at the rate a deployment-paid request settles at, which no
+        # organization override reaches.
+        found_pricing = await resolve_model_pricing(
+            db,
+            resolved.instance,
+            resolved.model,
+            use_defaults=pricing_use_defaults,
+            organization_id=organization_id,
+            deployment_paid=True,
+        )
+        pricing = found_pricing.pricing if found_pricing is not None else None
+        if (
+            enforce_require_pricing
+            and not budget_exempt
+            and config.require_pricing
+            and not _can_price(pricing, billing)
+        ):
+            logger.warning(
+                "Rejected a request for model '%s' with 402: no pricing is configured and require_pricing is on",
+                f"{resolved.instance}:{resolved.model}",
             )
-            pricing = found_pricing.pricing if found_pricing is not None else None
-            if (
-                enforce_require_pricing
-                and not budget_exempt
-                and config.require_pricing
-                and not _can_price(pricing, billing)
-            ):
-                logger.warning(
-                    "Rejected a request for model '%s' with 402: no pricing is configured and require_pricing is on",
-                    f"{resolved.instance}:{resolved.model}",
-                )
-                label = f"{resolved.instance}:{resolved.model}"
-                raise await _refuse(
+            label = f"{resolved.instance}:{resolved.model}"
+            raise await _refuse(
+                reservation,
+                resolved,
+                status.HTTP_402_PAYMENT_REQUIRED,
+                _rate_refusal_detail(label, pricing, no_pricing_error_detail(label)),
+                **error_headers(PRICING_REQUIRED),
+            )
+        if estimate is not None:
+            try:
+                await increase_reservation(
+                    db,
                     reservation,
-                    resolved,
-                    status.HTTP_402_PAYMENT_REQUIRED,
-                    _rate_refusal_detail(label, pricing, no_pricing_error_detail(label)),
-                    **error_headers(PRICING_REQUIRED),
+                    estimate=estimate(pricing),
+                    model=f"{resolved.instance}:{resolved.model}",
+                    strategy=config.budget_strategy,
                 )
-            if estimate is not None:
-                try:
-                    await increase_reservation(
-                        db,
-                        reservation,
-                        estimate=estimate(pricing),
-                        model=f"{resolved.instance}:{resolved.model}",
-                        strategy=config.budget_strategy,
-                    )
-                except HTTPException as exc:
-                    refused = await _refuse(
-                        reservation, resolved, exc.status_code, str(exc.detail), **(exc.headers or {})
-                    )
-                    refused.fields = body_fields_of(exc)
-                    raise refused from exc
+            except HTTPException as exc:
+                refused = await _refuse(reservation, resolved, exc.status_code, str(exc.detail), **(exc.headers or {}))
+                refused.fields = body_fields_of(exc)
+                raise refused from exc
 
     refused_model = refuse_model(resolved) if refuse_model is not None else None
     if refused_model is not None:

@@ -30,7 +30,7 @@ from gateway.api.routes._passthrough import PassthroughOutcome, run_passthrough
 from gateway.core.config import GatewayConfig
 from gateway.models.usage import UsageLog
 from gateway.services.budgets import ZERO, ReservationHandle
-from gateway.services.inference import PassthroughBilling, ReportedUsage
+from gateway.services.inference import PassthroughBilling, ReportedUsage, billed_model
 from gateway.services.provider_kwargs import ResolvedProvider
 from gateway.services.upstream_redaction import PASSTHROUGH_PROVIDER_ERROR_DETAIL
 
@@ -1285,3 +1285,137 @@ async def test_a_recovery_that_fails_writes_a_row_without_the_databases_text(
     expected = ("error", PASSTHROUGH_PROVIDER_ERROR_DETAIL)
     assert [(row.status, row.error_message) for row in rows] == [expected]
     assert secret not in (rows[0].error_message or "")
+
+
+class _ProbePort:
+    """A ``BillingPort`` that funds every call and records what the scaffold asked of it."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.gated: list[object] = []
+        self.charged: list[tuple[Decimal, object, str | None]] = []
+        self.holds: list[tuple[str, Decimal]] = []
+
+    async def apply_due_credit(self, **_kwargs: object) -> None:
+        self.calls.append("apply_due_credit")
+
+    async def require_funds_on_deposit(self, *, billed: object, **_kwargs: object) -> None:
+        self.calls.append("require_funds_on_deposit")
+        self.gated.append(billed)
+
+    async def concurrency_limit(self, **_kwargs: object) -> None:
+        self.calls.append("concurrency_limit")
+
+    async def hold_for_call(self, *, amount: Decimal, **_kwargs: object) -> Decimal:
+        self.calls.append("hold_for_call")
+        self.holds.append(("hold", amount))
+        return amount
+
+    async def release_hold(self, *, amount: Decimal, **_kwargs: object) -> None:
+        self.calls.append("release_hold")
+        self.holds.append(("release", amount))
+
+    async def charge(
+        self, *, amount: Decimal, billed: object, idempotency_key: str | None = None, **_kwargs: object
+    ) -> None:
+        self.calls.append("charge")
+        self.charged.append((amount, billed, idempotency_key))
+
+
+def _config_provider(monkeypatch: pytest.MonkeyPatch, *, deployment_paid: bool) -> _ProbePort:
+    """Resolve the request to a ``config.yml`` provider, carrying the deployment-paid knob or not."""
+    port = _ProbePort()
+    monkeypatch.setattr(
+        f"{_SCAFFOLD}.resolve_provider_selector",
+        lambda *_a, **_k: ResolvedProvider(
+            instance="local_embed",
+            provider=LLMProvider.OPENAI,
+            model="text-embedding-3-small",
+            kwargs={"api_key": "config-key"},
+            deployment_paid=deployment_paid,
+        ),
+    )
+    monkeypatch.setattr(f"{_SCAFFOLD}.billing_port_on", lambda *_a, **_k: port)
+    monkeypatch.setattr(f"{_SCAFFOLD}.log_gateway_rejection", _nothing)
+    return port
+
+
+@pytest.mark.asyncio
+async def test_a_config_provider_marked_deployment_paid_is_gated_held_and_charged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hosted rung serves nothing, so the knob alone admits the call through ``BillingPort``."""
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+    _priced(monkeypatch)
+    port = _config_provider(monkeypatch, deployment_paid=True)
+    rows: list[UsageLog] = []
+
+    async def put(row: object) -> bool:
+        assert isinstance(row, UsageLog)
+        rows.append(row)
+        return True
+
+    outcome = await run_passthrough(**_request_args(_answer, log_writer=SimpleNamespace(put=put)))
+
+    assert outcome.deployment_charge is not None
+    # Billed as the completion pipeline bills a knobbed config candidate: under its instance.
+    billed = billed_model(LLMProvider.OPENAI, "text-embedding-3-small", instance="local_embed")
+    assert port.gated == [billed]
+    assert port.calls[:2] == ["apply_due_credit", "require_funds_on_deposit"]
+    # The estimate is held for the call and given back before the charge lands.
+    assert port.holds == [("hold", _HELD), ("release", _HELD)]
+    ((amount, charged_as, key),) = port.charged
+    assert (amount, charged_as) == (_SETTLED, billed)
+    assert key
+    assert ledger.settled == [_SETTLED]
+    assert [row.deployment_paid for row in rows] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_config_provider_without_the_knob_never_consults_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+    _priced(monkeypatch)
+    port = _config_provider(monkeypatch, deployment_paid=False)
+    rows: list[UsageLog] = []
+
+    async def put(row: object) -> bool:
+        assert isinstance(row, UsageLog)
+        rows.append(row)
+        return True
+
+    outcome = await run_passthrough(**_request_args(_answer, log_writer=SimpleNamespace(put=put)))
+
+    assert outcome.deployment_charge is None
+    assert port.calls == []
+    assert ledger.settled == [_SETTLED]
+    assert [row.deployment_paid for row in rows] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_job_on_a_config_provider_marked_deployment_paid_is_refused_when_jobs_are_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+    port = _config_provider(monkeypatch, deployment_paid=True)
+    called: list[ResolvedProvider] = []
+
+    async def call_provider(resolved: ResolvedProvider) -> object:
+        called.append(resolved)
+        return object()
+
+    args = _request_args(call_provider)
+    args["config"] = GatewayConfig(deployment_paid_jobs=False)
+    args["deferred_job"] = True
+
+    with pytest.raises(HTTPException) as refused:
+        await run_passthrough(**args)
+
+    assert refused.value.status_code == status.HTTP_403_FORBIDDEN
+    assert port.calls == []
+    assert called == []
+    assert ledger.refunded == [_HELD]

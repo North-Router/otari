@@ -1524,12 +1524,55 @@ def _embedding() -> CreateEmbeddingResponse:
     )
 
 
-def _embed(client: TestClient, key: dict[str, Any]) -> tuple[Any, AsyncMock]:
+def _embed(
+    client: TestClient, key: dict[str, Any], model: str = "openai:text-embedding-3-small"
+) -> tuple[Any, AsyncMock]:
     with patch("gateway.api.routes.embeddings.aembedding", new=AsyncMock(return_value=_embedding())) as call:
-        response = client.post(
-            f"{API_ROOT}/embeddings", json={"model": "openai:text-embedding-3-small", "input": "hi"}, headers=_auth(key)
-        )
+        response = client.post(f"{API_ROOT}/embeddings", json={"model": model, "input": "hi"}, headers=_auth(key))
     return response, call
+
+
+def test_embeddings_on_a_config_provider_opted_into_deployment_paid_are_gated_then_charged(
+    billed_config_provider_paid: tuple[TestClient, ModuleType], db_session_factory: Callable[[], Session]
+) -> None:
+    client, probe = billed_config_provider_paid
+    _price(client, "config_openai:text-embedding-3-small")
+    key = _key(client)
+
+    response, call = _embed(client, key, "config_openai:text-embedding-3-small")
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+    assert call.await_args is not None
+    assert call.await_args.kwargs["api_key"] == "config-key"
+    (organization,) = {org for _, org in probe.GATES}
+    assert [gate for gate, _ in probe.GATES] == ["apply_due_credit", "require_funds_on_deposit"]
+    # Billed under the config instance, as a completion on the same provider is.
+    served = BilledModel(
+        provider="openai", model="text-embedding-3-small", open_weights=False, instance="config_openai"
+    )
+    assert probe.BILLED == [("gate", served), ("charge", served)]
+    assert [(entry[0], entry[1], entry[3]) for entry in probe.LEDGER] == [
+        ("charge", organization, "config_openai:text-embedding-3-small")
+    ]
+    assert [entry[0] for entry in probe.HOLDS] == ["hold", "release"]
+    assert probe.HELD["amount"] == 0
+    assert _deployment_paid_flags(db_session_factory) == [True]
+
+
+def test_embeddings_on_a_config_provider_without_the_opt_in_do_not_consult_billing(
+    billed_config_provider_unpaid: tuple[TestClient, ModuleType], db_session_factory: Callable[[], Session]
+) -> None:
+    client, probe = billed_config_provider_unpaid
+    _price(client, "config_openai:text-embedding-3-small")
+    key = _key(client)
+
+    response, _ = _embed(client, key, "config_openai:text-embedding-3-small")
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+    assert probe.GATES == []
+    assert probe.BILLED == []
+    assert probe.LEDGER == []
+    assert _deployment_paid_flags(db_session_factory) == [False]
 
 
 def test_a_pass_through_call_over_its_organizations_concurrency_limit_waits_then_is_refused(
@@ -1601,6 +1644,56 @@ def test_a_video_on_a_deployment_paid_credential_is_refused_when_jobs_are_off(
     with patch("gateway.api.routes.videos.avideo_generation", new=AsyncMock()) as generate:
         response = client.post(
             f"{API_ROOT}/videos", json={"model": "openai:sora-2", "prompt": "a lighthouse"}, headers=_auth(key)
+        )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN, response.text
+    assert response.headers[ERROR_CODE_HEADER] == DEPLOYMENT_PAID_JOB_REFUSED
+    generate.assert_not_called()
+    assert probe.GATES == []
+    assert _user(client)["reserved"] == pytest.approx(0.0)
+
+
+@pytest.fixture
+def billed_config_provider_paid_without_jobs(
+    postgres_url: str, clean_database: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[tuple[TestClient, ModuleType]]:
+    """``billed_config_provider_paid``, on a deployment that runs no deployment-paid batch or video job."""
+    yield from _billed(
+        postgres_url, tmp_path, monkeypatch, config_provider={"deployment_paid": True}, deployment_paid_jobs=False
+    )
+
+
+def test_a_batch_on_a_config_provider_opted_into_deployment_paid_is_refused_when_jobs_are_off(
+    billed_config_provider_paid_without_jobs: tuple[TestClient, ModuleType],
+) -> None:
+    client, probe = billed_config_provider_paid_without_jobs
+    key = _key(client)
+    body = {
+        "model": "config_openai:gpt-4o",
+        "requests": [{"custom_id": "r1", "body": {"messages": [{"role": "user", "content": "Hi"}]}}],
+    }
+
+    with (
+        patch("gateway.api.routes.batches.AnyLLM.get_provider_class", return_value=_SupportsBatch),
+        patch("gateway.api.routes.batches.acreate_batch", new=AsyncMock(spec=Batch)) as create,
+    ):
+        response = client.post(f"{API_ROOT}/batches", json=body, headers=_auth(key))
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN, response.text
+    assert response.headers[ERROR_CODE_HEADER] == DEPLOYMENT_PAID_JOB_REFUSED
+    create.assert_not_called()
+    assert probe.GATES == []
+
+
+def test_a_video_on_a_config_provider_opted_into_deployment_paid_is_refused_when_jobs_are_off(
+    billed_config_provider_paid_without_jobs: tuple[TestClient, ModuleType],
+) -> None:
+    client, probe = billed_config_provider_paid_without_jobs
+    key = _key(client)
+
+    with patch("gateway.api.routes.videos.avideo_generation", new=AsyncMock()) as generate:
+        response = client.post(
+            f"{API_ROOT}/videos", json={"model": "config_openai:sora-2", "prompt": "a lighthouse"}, headers=_auth(key)
         )
 
     assert response.status_code == status.HTTP_403_FORBIDDEN, response.text
