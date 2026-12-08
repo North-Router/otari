@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -30,6 +31,7 @@ LEDGER_TYPES = ("grant", "consume", "hold", "release", "refund", "expire")
 PAID_IN_TYPES = ("grant", "refund")
 ORG_STATUSES = ("active", "suspended")
 MODEL_CATEGORIES = ("text", "vision", "embedding", "audio", "other")
+STRIPE_EVENT_OUTCOMES = ("applied", "ignored", "failed")
 
 
 def _money(value: Any) -> Decimal:
@@ -284,3 +286,88 @@ class NrPriceCurrency(BillingBase):
     provider: Mapped[str] = mapped_column(String(128), primary_key=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class NrStripeCustomer(BillingBase):
+    """The Stripe Customer an organization pays as, one per Stripe mode."""
+
+    __tablename__ = "nr_stripe_customers"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stripe_customer_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (UniqueConstraint("org_id", "livemode", name="uq_nr_stripe_customers_org_mode"),)
+
+
+class NrStripeCheckout(BillingBase):
+    """A Checkout Session the overlay created: who asked, for how much, and whether it has been credited.
+
+    The confirm route checks a session against this row before asking Stripe, and
+    the per-user and per-organization creation limits count these rows.
+    """
+
+    __tablename__ = "nr_stripe_checkouts"
+
+    session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    credits: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
+    amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_nr_stripe_checkouts_org_created", "org_id", "created_at"),
+        Index("ix_nr_stripe_checkouts_user_created", "user_id", "created_at"),
+    )
+
+
+class NrStripeEvent(BillingBase):
+    """Every Stripe webhook event received: dedupe and audit, never the payload itself."""
+
+    __tablename__ = "nr_stripe_events"
+
+    event_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    type: Mapped[str] = mapped_column(String(128), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    object_id: Mapped[str | None] = mapped_column(String(255))
+    detail: Mapped[str | None] = mapped_column(String(500))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (CheckConstraint(_in_list("outcome", STRIPE_EVENT_OUTCOMES), name="ck_nr_stripe_events_outcome"),)
+
+
+class NrStripePayment(BillingBase):
+    """A credited Checkout payment: the pointer refund and dispute arithmetic needs.
+
+    Not a ledger of money. What a customer is shown about a payment is read from
+    Stripe; this row holds what was credited and how much of it has been reversed.
+    """
+
+    __tablename__ = "nr_stripe_payments"
+
+    checkout_session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    payment_intent_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    purchaser_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    credits_granted: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
+    credits_reversed: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False, default=lambda: Decimal("0"))
+    amount_total_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    """What the customer paid, tax included, in the currency's minor unit: the base refunds are prorated on."""
+    amount_subtotal_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    disputed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),)

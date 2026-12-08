@@ -1,0 +1,585 @@
+"""Credit purchases through Stripe Checkout, and what refunds and disputes do to the credits they bought.
+
+Stripe holds the money (payments, tax, refunds, receipts); the overlay holds the
+credits. Every function here works in the caller's transaction and never commits:
+a webhook commits its event record with the effect, so an effect is never half
+applied or applied twice.
+
+Keys, all derived from Stripe object ids so any number of deliveries, confirms
+and reconcile passes, in any order, land once:
+
+- ``stripe:cs:{session}``: the purchase grant.
+- ``stripe:refund:{refund}`` and ``stripe:refund-failed:{refund}``.
+- ``stripe:dispute:{dispute}:withdrawn`` and ``:reinstated``.
+"""
+
+import logging
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
+from northrouter_billing.adapter import NorthRouterBillingAdapter, insert_if_absent, lock_org
+from northrouter_billing.grants import GrantRejected, apply_grant, apply_status
+from northrouter_billing.models import (
+    NrGrantEvent,
+    NrOrg,
+    NrStripeCheckout,
+    NrStripeCustomer,
+    NrStripePayment,
+    _money,
+)
+from northrouter_billing.settings import BillingSettings
+from northrouter_billing.stripe_client import StripeClient, object_id
+
+logger = logging.getLogger(__name__)
+
+PRINCIPAL = "stripe"
+PRODUCT_NAME = "North Router credits"
+PURCHASE_REASON = "Credit purchase (Stripe)"
+REFUND_REASON = "Refund (Stripe)"
+REFUND_FAILED_REASON = "Refund did not go through: credits restored"
+DISPUTE_REASON = "Payment disputed: credits removed"
+DISPUTE_REINSTATED_REASON = "Dispute closed in your favour: credits restored"
+# Stripe requires a Checkout Session to live at least 30 minutes.
+CHECKOUT_LIFETIME = timedelta(minutes=31)
+CHECKOUTS_PER_USER_PER_HOUR = 10
+CHECKOUTS_PER_ORG_PER_HOUR = 30
+_CENT = Decimal("0.01")
+_ZERO = _money(0)
+
+
+class PurchaseRefused(Exception):
+    """A purchase request the overlay will not send to Stripe; ``status_code`` is the HTTP answer."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class FulfilOutcome:
+    """Where a Checkout Session stands after fulfilment was attempted.
+
+    ``status`` is ``paid`` (credited, now or before), ``processing`` (complete,
+    payment not settled), ``open``, ``expired`` or ``rejected`` (not something
+    the overlay will credit; ``detail`` says why).
+    """
+
+    status: str
+    credits: Decimal | None = None
+    balance_after: Decimal | None = None
+    granted: bool = False
+    detail: str | None = None
+
+
+def to_minor(amount: Decimal) -> int:
+    """Credits (CAD) as cents. The caller has already refused anything finer than a cent."""
+    return int((amount / _CENT).to_integral_value())
+
+
+def parse_purchase_amount(raw: str, settings: BillingSettings) -> Decimal:
+    """A purchase amount in CAD as the dashboard sent it, checked against the configured bounds."""
+    try:
+        amount = Decimal(raw.strip())
+    except (InvalidOperation, AttributeError) as exc:
+        raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars") from exc
+    if not amount.is_finite() or amount != amount.quantize(_CENT):
+        raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars, to the cent")
+    if amount < settings.purchase_min or amount > settings.purchase_max:
+        raise PurchaseRefused(
+            422, f"amount_cad must be between {settings.purchase_min:.2f} and {settings.purchase_max:.2f}"
+        )
+    if amount > settings.max_grant:
+        raise PurchaseRefused(422, f"amount_cad must be at most {settings.max_grant:.2f}")
+    return _money(amount)
+
+
+def _with_query(url: str, query: str) -> str:
+    base, hash_mark, fragment = url.partition("#")
+    joined = f"{base}{'&' if '?' in base else '?'}{query}"
+    return f"{joined}{hash_mark}{fragment}"
+
+
+async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, now: datetime) -> None:
+    since = now - timedelta(hours=1)
+    by_user = await db.scalar(
+        select(func.count())
+        .select_from(NrStripeCheckout)
+        .where(NrStripeCheckout.user_id == user_id, NrStripeCheckout.created_at >= since)
+    )
+    by_org = await db.scalar(
+        select(func.count())
+        .select_from(NrStripeCheckout)
+        .where(NrStripeCheckout.org_id == org.id, NrStripeCheckout.created_at >= since)
+    )
+    if (by_user or 0) >= CHECKOUTS_PER_USER_PER_HOUR or (by_org or 0) >= CHECKOUTS_PER_ORG_PER_HOUR:
+        raise PurchaseRefused(429, "Too many purchases started in the last hour. Try again later.")
+
+
+async def customer_for(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    *,
+    org: NrOrg,
+    organization_name: str,
+    email: str | None,
+) -> str:
+    """The organization's Stripe Customer id in the key's mode, created on its first purchase."""
+    livemode = settings.stripe_livemode
+    found = await db.scalar(
+        select(NrStripeCustomer.stripe_customer_id).where(
+            NrStripeCustomer.org_id == org.id, NrStripeCustomer.livemode == livemode
+        )
+    )
+    if found is not None:
+        return found
+    # Stripe replays a keyed create for 24 hours, so two first purchases racing make one customer.
+    created = await client.post(
+        "/v1/customers",
+        {
+            "name": organization_name,
+            "email": email,
+            "metadata": {"organization_id": str(org.otari_org_id)},
+        },
+        idempotency_key=f"nr-customer:{org.id}:{'live' if livemode else 'test'}",
+    )
+    customer_id = object_id(created)
+    if customer_id is None:
+        raise PurchaseRefused(502, "Stripe did not return a customer")
+    await insert_if_absent(
+        db,
+        NrStripeCustomer,
+        {
+            "id": uuid.uuid4(),
+            "org_id": org.id,
+            "livemode": livemode,
+            "stripe_customer_id": customer_id,
+            "created_at": datetime.now(UTC),
+        },
+        ["org_id", "livemode"],
+    )
+    stored = await db.scalar(
+        select(NrStripeCustomer.stripe_customer_id).where(
+            NrStripeCustomer.org_id == org.id, NrStripeCustomer.livemode == livemode
+        )
+    )
+    return stored or customer_id
+
+
+async def create_checkout(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    *,
+    org: NrOrg,
+    organization_name: str,
+    user_id: uuid.UUID,
+    email: str | None,
+    amount: Decimal,
+    client_key: str,
+    billing_url: str,
+) -> dict[str, Any]:
+    """Create a Checkout Session for ``amount`` credits and record it. Returns ``{id, url, expires_at}``."""
+    now = datetime.now(UTC)
+    await check_rate_limits(db, org, user_id, now)
+    customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
+    credits = _money(amount)
+    minor = to_minor(credits)
+    metadata = {
+        "organization_id": str(org.otari_org_id),
+        "user_id": str(user_id),
+        "credits": f"{credits:.2f}",
+    }
+    product: dict[str, Any] = {
+        "name": PRODUCT_NAME,
+        "description": f"{credits:.2f} credits for {organization_name}. One credit is one Canadian dollar.",
+    }
+    if settings.stripe_tax_code is not None:
+        product["tax_code"] = settings.stripe_tax_code
+    expires_at = now + CHECKOUT_LIFETIME
+    params: dict[str, Any] = {
+        "mode": "payment",
+        "customer": customer,
+        "client_reference_id": str(org.otari_org_id),
+        "payment_method_types": ["card"],
+        "line_items": [
+            {
+                "quantity": 1,
+                "price_data": {
+                    "currency": "cad",
+                    "unit_amount": minor,
+                    "tax_behavior": "exclusive",
+                    "product_data": product,
+                },
+            }
+        ],
+        "metadata": metadata,
+        "payment_intent_data": {"metadata": metadata, "description": PRODUCT_NAME},
+        "success_url": _with_query(billing_url, "checkout=success&session_id={CHECKOUT_SESSION_ID}"),
+        "cancel_url": _with_query(billing_url, "checkout=cancelled"),
+        "expires_at": int(expires_at.timestamp()),
+        "billing_address_collection": "required",
+        "customer_update": {"address": "auto", "name": "auto"},
+    }
+    if settings.stripe_automatic_tax:
+        params["automatic_tax"] = {"enabled": True}
+        params["tax_id_collection"] = {"enabled": True}
+    if settings.stripe_invoice_creation:
+        params["invoice_creation"] = {
+            "enabled": True,
+            "invoice_data": {"description": f"{credits:.2f} North Router credits", "metadata": metadata},
+        }
+    session = await client.post(
+        "/v1/checkout/sessions",
+        params,
+        # Scoped to the organization and person, so one caller's key can never replay another's session.
+        idempotency_key=f"nr-checkout:{org.id}:{user_id}:{client_key}",
+    )
+    session_id = object_id(session)
+    url = session.get("url")
+    if session_id is None or not isinstance(url, str):
+        raise PurchaseRefused(502, "Stripe did not return a checkout page")
+    stripe_expiry = session.get("expires_at")
+    expiry = datetime.fromtimestamp(stripe_expiry, UTC) if isinstance(stripe_expiry, int) else expires_at
+    await insert_if_absent(
+        db,
+        NrStripeCheckout,
+        {
+            "session_id": session_id,
+            "org_id": org.id,
+            "user_id": user_id,
+            "credits": credits,
+            "amount_minor": minor,
+            "livemode": settings.stripe_livemode,
+            "created_at": now,
+            "expires_at": expiry,
+        },
+        ["session_id"],
+    )
+    return {"id": session_id, "url": url, "expires_at": expiry.isoformat()}
+
+
+def _credits_from_metadata(metadata: Mapping[str, Any]) -> Decimal | None:
+    raw = metadata.get("credits")
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return _money(value) if value.is_finite() and value > 0 else None
+
+
+def _uuid(value: Any) -> uuid.UUID | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
+
+
+def is_ours(session: Mapping[str, Any]) -> bool:
+    """Whether a Checkout Session was created by this overlay for a credit purchase."""
+    metadata = session.get("metadata") or {}
+    reference = metadata.get("organization_id") if isinstance(metadata, Mapping) else None
+    return isinstance(reference, str) and reference == session.get("client_reference_id")
+
+
+async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: Mapping[str, Any]) -> FulfilOutcome:
+    """Credit a paid Checkout Session once, however often and from wherever it is called.
+
+    ``session`` must come from Stripe's API, not from an event body alone. Anything
+    that does not add up (currency, mode, credits against the amount charged) is
+    refused, credited nothing, and logged for an operator.
+    """
+    session_id = object_id(session)
+    if session_id is None or session.get("mode") != "payment" or not is_ours(session):
+        return FulfilOutcome("rejected", detail="not a North Router credit purchase")
+    if bool(session.get("livemode")) != settings.stripe_livemode:
+        return FulfilOutcome("rejected", detail="livemode does not match the configured key")
+    metadata = session.get("metadata") or {}
+    credits = _credits_from_metadata(metadata)
+    status = session.get("status")
+    if status == "expired":
+        return FulfilOutcome("expired", credits=credits)
+    if status == "open":
+        return FulfilOutcome("open", credits=credits)
+    if status != "complete":
+        return FulfilOutcome("rejected", credits=credits, detail=f"unexpected session status {status!r}")
+    if session.get("payment_status") != "paid":
+        return FulfilOutcome("processing", credits=credits)
+
+    organization_id = _uuid(metadata.get("organization_id"))
+    subtotal = session.get("amount_subtotal")
+    total = session.get("amount_total")
+    payment_intent = object_id(session.get("payment_intent"))
+    problem: str | None = None
+    if str(session.get("currency") or "").lower() != "cad":
+        problem = "session currency is not CAD"
+    elif credits is None or organization_id is None:
+        problem = "session metadata is incomplete"
+    elif not isinstance(subtotal, int) or not isinstance(total, int) or subtotal != to_minor(credits):
+        problem = "credits in metadata do not match the amount charged before tax"
+    elif credits > settings.max_grant:
+        problem = "credits exceed the largest grant allowed"
+    elif payment_intent is None:
+        problem = "paid session has no payment"
+    if problem is not None or credits is None or organization_id is None or payment_intent is None:
+        logger.error("Stripe checkout %s was not credited: %s", session_id, problem)
+        return FulfilOutcome("rejected", credits=credits, detail=problem)
+    assert isinstance(total, int) and isinstance(subtotal, int)
+
+    try:
+        org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
+    except OrganizationNotFoundError:
+        logger.error("Stripe checkout %s names an organization that does not exist", session_id)
+        return FulfilOutcome("rejected", credits=credits, detail="organization does not exist")
+    await lock_org(db, org.id)
+    await insert_if_absent(
+        db,
+        NrStripePayment,
+        {
+            "checkout_session_id": session_id,
+            "payment_intent_id": payment_intent,
+            "org_id": org.id,
+            "purchaser_user_id": _uuid(metadata.get("user_id")),
+            "credits_granted": credits,
+            "credits_reversed": _ZERO,
+            "amount_total_minor": total,
+            "amount_subtotal_minor": subtotal,
+            "currency": "CAD",
+            "livemode": settings.stripe_livemode,
+            "disputed": False,
+            "created_at": datetime.now(UTC),
+            "updated_at": datetime.now(UTC),
+        },
+        ["checkout_session_id"],
+    )
+    try:
+        result = await apply_grant(
+            db,
+            organization_id=organization_id,
+            amount=credits,
+            idempotency_key=f"stripe:cs:{session_id}",
+            reason=PURCHASE_REASON,
+            principal=PRINCIPAL,
+            settings=settings,
+            source_ref=payment_intent,
+        )
+    except GrantRejected as exc:
+        logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
+        return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
+    checkout = await db.get(NrStripeCheckout, session_id)
+    if checkout is not None and checkout.fulfilled_at is None:
+        checkout.fulfilled_at = datetime.now(UTC)
+    await db.refresh(org)
+    if result["granted"]:
+        logger.info("Stripe checkout %s credited %s to organization %s", session_id, credits, organization_id)
+    return FulfilOutcome("paid", credits=credits, balance_after=_money(org.balance), granted=bool(result["granted"]))
+
+
+async def payment_for(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, payment_intent: str
+) -> NrStripePayment | None:
+    """The credited payment behind a PaymentIntent, crediting it first if its completion has not arrived yet."""
+    payment = await db.scalar(select(NrStripePayment).where(NrStripePayment.payment_intent_id == payment_intent))
+    if payment is not None:
+        return payment
+    found = await client.get("/v1/checkout/sessions", {"payment_intent": payment_intent, "limit": 1})
+    sessions = found.get("data") if isinstance(found.get("data"), list) else []
+    if not sessions or not is_ours(sessions[0]):
+        return None
+    outcome = await fulfil_session(db, settings, sessions[0])
+    if outcome.status != "paid":
+        return None
+    return await db.scalar(select(NrStripePayment).where(NrStripePayment.payment_intent_id == payment_intent))
+
+
+def _prorated(payment: NrStripePayment, amount_minor: int) -> Decimal:
+    """The credits ``amount_minor`` of the payment bought: refunds are prorated on the total, tax included."""
+    if payment.amount_total_minor <= 0:
+        return _ZERO
+    share = _money(Decimal(amount_minor) * _money(payment.credits_granted) / Decimal(payment.amount_total_minor))
+    remaining = _money(_money(payment.credits_granted) - _money(payment.credits_reversed))
+    return max(_ZERO, min(share, remaining))
+
+
+async def _locked_payment(db: AsyncSession, payment: NrStripePayment) -> NrOrg:
+    org = await db.get(NrOrg, payment.org_id)
+    if org is None:
+        raise RuntimeError("A credited payment's organization row is missing")
+    await lock_org(db, org.id)
+    await db.refresh(payment)
+    return org
+
+
+async def apply_refund(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, refund: Mapping[str, Any]
+) -> str:
+    """Reverse what a refund takes back, or restore it if the refund failed. Returns what happened, for the record.
+
+    ``refund`` must come from Stripe's API, so its status is current whatever
+    order its events arrived in.
+    """
+    refund_id = object_id(refund)
+    payment_intent = object_id(refund.get("payment_intent"))
+    amount = refund.get("amount")
+    if refund_id is None or payment_intent is None or not isinstance(amount, int):
+        return "refund is not tied to a payment"
+    if bool(refund.get("livemode", settings.stripe_livemode)) != settings.stripe_livemode:
+        return "livemode does not match the configured key"
+    payment = await payment_for(db, client, settings, payment_intent)
+    if payment is None:
+        return "refund is not for a North Router credit purchase"
+    org = await _locked_payment(db, payment)
+    organization_id = org.otari_org_id
+    reversal = await db.get(NrGrantEvent, f"stripe:refund:{refund_id}", populate_existing=True)
+    status = refund.get("status")
+    if status in ("failed", "canceled"):
+        if reversal is None:
+            return f"refund {status} before any credit was removed"
+        restore = -_money(reversal.amount)
+        if restore <= 0:
+            return "nothing to restore"
+        result = await apply_grant(
+            db,
+            organization_id=organization_id,
+            amount=restore,
+            idempotency_key=f"stripe:refund-failed:{refund_id}",
+            reason=REFUND_FAILED_REASON,
+            principal=PRINCIPAL,
+            settings=settings,
+            source_ref=refund_id,
+        )
+        if result["granted"]:
+            payment.credits_reversed = _money(_money(payment.credits_reversed) - restore)
+            logger.info("Stripe refund %s failed; restored %s credits", refund_id, restore)
+            return f"restored {restore} credits"
+        return "already restored"
+    if reversal is not None:
+        return "already reversed"
+    credits = _prorated(payment, amount)
+    if credits <= 0:
+        return "nothing left to reverse"
+    result = await apply_grant(
+        db,
+        organization_id=organization_id,
+        amount=-credits,
+        idempotency_key=f"stripe:refund:{refund_id}",
+        reason=REFUND_REASON,
+        principal=PRINCIPAL,
+        settings=settings,
+        source_ref=refund_id,
+    )
+    if result["granted"]:
+        payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
+        logger.info("Stripe refund %s reversed %s credits from organization %s", refund_id, credits, organization_id)
+        return f"reversed {credits} credits"
+    return "already reversed"
+
+
+def _dispute_status_reason(dispute_id: str) -> str:
+    return f"Payment disputed ({dispute_id})"
+
+
+async def apply_dispute(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    dispute: Mapping[str, Any],
+    *,
+    withdrawn: bool,
+    effective_at: datetime,
+) -> str:
+    """Remove a disputed payment's credits and suspend the organization, or undo both when funds are reinstated."""
+    dispute_id = object_id(dispute)
+    payment_intent = object_id(dispute.get("payment_intent"))
+    amount = dispute.get("amount")
+    if dispute_id is None or payment_intent is None or not isinstance(amount, int):
+        return "dispute is not tied to a payment"
+    payment = await payment_for(db, client, settings, payment_intent)
+    if payment is None:
+        return "dispute is not for a North Router credit purchase"
+    org = await _locked_payment(db, payment)
+    withdrawn_key = f"stripe:dispute:{dispute_id}:withdrawn"
+    status_reason = _dispute_status_reason(dispute_id)
+    taken = await db.get(NrGrantEvent, withdrawn_key, populate_existing=True)
+    if withdrawn and (taken is not None or payment.disputed):
+        return "already removed"
+
+    if withdrawn or taken is None:
+        # A reinstatement that arrives first still records the withdrawal it undoes,
+        # dated when the dispute opened, so the late withdrawal event is a no-op.
+        when = effective_at
+        if not withdrawn:
+            opened = dispute.get("created")
+            when = (
+                datetime.fromtimestamp(opened, UTC) if isinstance(opened, int) else effective_at - timedelta(seconds=1)
+            )
+        if taken is None:
+            credits = _prorated(payment, amount)
+            if credits > 0:
+                result = await apply_grant(
+                    db,
+                    organization_id=org.otari_org_id,
+                    amount=-credits,
+                    idempotency_key=withdrawn_key,
+                    reason=DISPUTE_REASON,
+                    principal=PRINCIPAL,
+                    settings=settings,
+                    source_ref=dispute_id,
+                )
+                if result["granted"]:
+                    payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
+            taken = await db.get(NrGrantEvent, withdrawn_key)
+        payment.disputed = True
+        applied, _ = await apply_status(
+            db, org, status="suspended", reason=status_reason, effective_at=when, principal=PRINCIPAL
+        )
+        logger.error(
+            "Stripe dispute %s on organization %s: credits removed, suspension %s",
+            dispute_id,
+            org.otari_org_id,
+            "applied" if applied else "superseded by a newer decision",
+        )
+        if withdrawn:
+            return "credits removed and organization suspended"
+
+    restore = -_money(taken.amount) if taken is not None else _ZERO
+    if restore > 0:
+        result = await apply_grant(
+            db,
+            organization_id=org.otari_org_id,
+            amount=restore,
+            idempotency_key=f"stripe:dispute:{dispute_id}:reinstated",
+            reason=DISPUTE_REINSTATED_REASON,
+            principal=PRINCIPAL,
+            settings=settings,
+            source_ref=dispute_id,
+        )
+        if result["granted"]:
+            payment.credits_reversed = _money(_money(payment.credits_reversed) - restore)
+    payment.disputed = False
+    await db.refresh(org)
+    # Only lift a suspension this dispute caused; one an operator or another dispute imposed stays.
+    if org.status == "suspended" and org.suspend_reason == status_reason:
+        await apply_status(
+            db,
+            org,
+            status="active",
+            reason=f"Dispute closed ({dispute_id})",
+            effective_at=effective_at,
+            principal=PRINCIPAL,
+        )
+    logger.info("Stripe dispute %s on organization %s: funds reinstated", dispute_id, org.otari_org_id)
+    return "credits restored"
