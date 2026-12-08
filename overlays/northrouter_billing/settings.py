@@ -25,6 +25,9 @@ _CURRENCY = re.compile(r"^[A-Z]{3}$")
 DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("25"), Decimal("100"))
 DEFAULT_PURCHASE_MIN = Decimal("5")
 DEFAULT_PURCHASE_MAX = Decimal("500")
+# The stable Stripe API version every call but FX Quotes pins, so an account
+# upgrade in the Stripe Dashboard never changes a response shape under us.
+DEFAULT_STRIPE_API_VERSION = "2026-06-24.dahlia"
 # Stripe's smallest charge in CAD.
 STRIPE_MIN_CAD = Decimal("0.50")
 # Keeps a defaulted expiry within the one year an explicit one is allowed.
@@ -66,6 +69,24 @@ class BillingSettings:
     """The credit purchases the dashboard offers as one-click amounts, in CAD."""
     purchase_min: Decimal = DEFAULT_PURCHASE_MIN
     purchase_max: Decimal = DEFAULT_PURCHASE_MAX
+    stripe_api_version: str = DEFAULT_STRIPE_API_VERSION
+    stripe_webhook_secrets: tuple[str, ...] = ()
+    """Each accepted webhook signing secret: the current one, then the previous during rotation."""
+    stripe_purchases_switch: bool = False
+    """Whether purchases are switched on; they also need the key and a webhook secret."""
+    stripe_automatic_tax: bool = True
+    stripe_invoice_creation: bool = True
+    stripe_tax_code: str | None = None
+    """The Stripe product tax code for credits, or ``None`` for the account's default."""
+
+    @property
+    def stripe_livemode(self) -> bool:
+        """Whether the key is a live one; every Stripe object the overlay acts on must match."""
+        return self.stripe_secret_key is not None and self.stripe_secret_key.startswith(("sk_live_", "rk_live_"))
+
+    @property
+    def purchases_enabled(self) -> bool:
+        return self.stripe_purchases_switch and self.stripe_secret_key is not None and bool(self.stripe_webhook_secrets)
 
     def __repr__(self) -> str:
         # Never render the tokens or keys, wherever a settings object ends up printed.
@@ -79,7 +100,11 @@ class BillingSettings:
             f"fx_max_age_minutes={self.fx_max_age_minutes}, price_currency_default={self.price_currency_default!r}, "
             f"tool_price_currency={self.tool_price_currency!r}, billing_url={self.billing_url!r}, "
             f"purchase_presets={tuple(str(p) for p in self.purchase_presets)}, purchase_min={self.purchase_min}, "
-            f"purchase_max={self.purchase_max})"
+            f"purchase_max={self.purchase_max}, stripe_api_version={self.stripe_api_version!r}, "
+            f"stripe_webhook_secrets=<{len(self.stripe_webhook_secrets)} hidden>, "
+            f"stripe_purchases_switch={self.stripe_purchases_switch}, "
+            f"stripe_automatic_tax={self.stripe_automatic_tax}, "
+            f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r})"
         )
 
 
@@ -132,6 +157,26 @@ def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: D
     if not presets or any(not minimum <= value <= maximum for value in presets):
         raise ValueError(error)
     return presets
+
+
+def _flag(environ: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
+def _webhook_secret(environ: Mapping[str, str], name: str) -> str | None:
+    value = environ.get(name, "").strip()
+    if not value:
+        return None
+    if not value.startswith("whsec_"):
+        raise ValueError(f"{name} must be a Stripe webhook signing secret (whsec_...)")
+    return value
 
 
 def _token(environ: Mapping[str, str], name: str) -> str | None:
@@ -213,6 +258,23 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         raise ValueError("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be below NORTHROUTER_STRIPE_MIN_PURCHASE_CAD")
     presets = _presets(env, "NORTHROUTER_STRIPE_PRESETS_CAD", purchase_min, purchase_max)
 
+    webhook_secret = _webhook_secret(env, "NORTHROUTER_STRIPE_WEBHOOK_SECRET")
+    previous_webhook_secret = _webhook_secret(env, "NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS")
+    if previous_webhook_secret is not None and webhook_secret is None:
+        raise ValueError("NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS needs NORTHROUTER_STRIPE_WEBHOOK_SECRET")
+    if webhook_secret is not None and stripe_key is None:
+        raise ValueError("NORTHROUTER_STRIPE_WEBHOOK_SECRET needs NORTHROUTER_STRIPE_SECRET_KEY")
+    webhook_secrets = tuple(secret for secret in (webhook_secret, previous_webhook_secret) if secret is not None)
+    purchases_switch = _flag(env, "NORTHROUTER_STRIPE_PURCHASES_ENABLED", False)
+    if purchases_switch and (stripe_key is None or not webhook_secrets):
+        raise ValueError(
+            "NORTHROUTER_STRIPE_PURCHASES_ENABLED needs NORTHROUTER_STRIPE_SECRET_KEY and "
+            "NORTHROUTER_STRIPE_WEBHOOK_SECRET"
+        )
+    tax_code = env.get("NORTHROUTER_STRIPE_TAX_CODE", "").strip() or None
+    if tax_code is not None and not re.fullmatch(r"txcd_\d{8}", tax_code):
+        raise ValueError("NORTHROUTER_STRIPE_TAX_CODE must be a Stripe tax code (txcd_ and eight digits)")
+
     client_id = env.get("NORTHROUTER_BILLING_OAUTH_CLIENT_ID", "").strip() or None
     return BillingSettings(
         service_tokens=tokens,
@@ -231,6 +293,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         purchase_presets=presets,
         purchase_min=purchase_min,
         purchase_max=purchase_max,
+        stripe_api_version=env.get("NORTHROUTER_STRIPE_API_VERSION", "").strip() or DEFAULT_STRIPE_API_VERSION,
+        stripe_webhook_secrets=webhook_secrets,
+        stripe_purchases_switch=purchases_switch,
+        stripe_automatic_tax=_flag(env, "NORTHROUTER_STRIPE_AUTOMATIC_TAX", True),
+        stripe_invoice_creation=_flag(env, "NORTHROUTER_STRIPE_INVOICE_CREATION", True),
+        stripe_tax_code=tax_code,
     )
 
 
