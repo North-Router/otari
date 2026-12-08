@@ -257,8 +257,14 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
    currencies; `/me/ledger`, `/me/spend`, `/me/fx`, `/me/config`
    (reporting `purchases_enabled: false`); `CAD` on `/me/account`; 402 `action_url`;
    the cutover script. Unblocks dashboard M15a.
-2. **Stripe purchases.** `grants.apply_grant` refactor first, then migration, client, checkout, webhook, confirm, purchases,
-   reconcile, refunds and disputes. Deploys dark. Unblocks dashboard M15b.
+2. **Stripe purchases** (#18). `grants.apply_grant` refactor first, then migration, client, checkout, webhook, confirm, purchases,
+   reconcile, refunds and disputes. Deploys dark. Unblocks dashboard M15b. As built, it differs from this plan in four ways:
+   - Stripe is called over httpx with the version pinned (`2026-06-24.dahlia`) rather than through the SDK, so the
+     image needs no new dependency.
+   - Modules are flat (`purchases.py`, `stripe_client.py`, `stripe_routes.py`), not a `stripe/` package.
+   - Purchases need `NORTHROUTER_STRIPE_PURCHASES_ENABLED=true` as well as the key and webhook secret, because phase 1
+     already needs the key for exchange rates.
+   - An `nr_stripe_checkouts` table records each created session, for the confirm ownership check and the rate limits.
 3. **Notifications.** Outbox, sweep, mail bodies, low-balance logic, `/me/settings`.
    Unblocks dashboard M15c.
 
@@ -277,5 +283,6 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 
 - How the overlay is installed into the production image (the repo Dockerfile does
   not install `overlays/`), so the `stripe` dependency lands in the same place.
-- Confirm FX Quotes preview access on the account, the version to pin, and the
-  direction of `base_rate` (CAD per USD) against a live sandbox response.
+- ~~Confirm FX Quotes preview access~~: confirmed 2026-12-07 against the sandbox. `2026-11-18.preview` serves it,
+  and `base_rate` is CAD per USD (1.42649 that day).
+- Stripe Tax on the sandbox is `pending` (no head office); purchases were tested there with automatic tax off.
