@@ -35,6 +35,8 @@ providers:
   #   api_key: ${HOME_LAB_TOKEN}
   #   models: [qwen3-32b]
   #   deployment_paid: true  # Opt this instance into deployment funding gates and charging.
+  #   zero_data_retention: true  # Declare the upstream keeps no prompts or completions.
+  #   data_location: CA  # Where the upstream keeps request data: an ISO 3166-1 alpha-2 country code, EU or GLOBAL.
 
   # Keyless local backends need an entry only for discovery.
   # ollama:

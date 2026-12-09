@@ -119,6 +119,39 @@ def test_validate_accepts_alias_provider_type() -> None:
     config.validate_provider_instances()  # no raise
 
 
+@pytest.mark.parametrize("location", ["CA", "eu", "GLOBAL"])
+def test_validate_accepts_a_data_location(location: str) -> None:
+    # The validator upper-cases, so any casing of a real vocabulary member loads.
+    config = GatewayConfig(providers={"home_lab": {"provider_type": "openai", "data_location": location}})
+    config.validate_provider_instances()  # no raise
+
+
+def test_validate_rejects_a_bogus_data_location() -> None:
+    config = GatewayConfig(providers={"home_lab": {"provider_type": "openai", "data_location": "XX"}})
+    with pytest.raises(ValueError, match=r"providers\.home_lab\.data_location: not a data location"):
+        config.validate_provider_instances()
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_validate_accepts_a_boolean_zero_data_retention(declared: bool) -> None:
+    config = GatewayConfig(providers={"home_lab": {"provider_type": "openai", "zero_data_retention": declared}})
+    config.validate_provider_instances()  # no raise
+
+
+@pytest.mark.parametrize("declared", ["true", "yes", 1, 0, 1.5])
+def test_validate_rejects_a_non_boolean_zero_data_retention(declared: Any) -> None:
+    config = GatewayConfig(providers={"home_lab": {"provider_type": "openai", "zero_data_retention": declared}})
+    with pytest.raises(ValueError, match=r"providers\.home_lab\.zero_data_retention must be a boolean"):
+        config.validate_provider_instances()
+
+
+def test_validate_allows_unset_retention_and_location() -> None:
+    config = GatewayConfig(
+        providers={"home_lab": {"provider_type": "openai", "zero_data_retention": None, "data_location": None}}
+    )
+    config.validate_provider_instances()  # no raise
+
+
 def test_validate_rejects_non_list_models() -> None:
     config = GatewayConfig(providers={"home_lab": {"provider_type": "openai", "models": "deepseek"}})
     with pytest.raises(ValueError, match="must be a list"):
@@ -462,6 +495,26 @@ def test_get_provider_kwargs_strips_instance_metadata() -> None:
     assert "provider_type" not in kwargs
     assert "models" not in kwargs
     assert "deployment_paid" not in kwargs
+    assert kwargs == {"api_base": "http://x/v1", "api_key": "k"}
+
+
+def test_get_provider_kwargs_strips_retention_and_location_declarations() -> None:
+    # The declarations describe the instance to otari and the catalog; any-llm
+    # takes neither, so leaking them into the call kwargs breaks the request.
+    config = GatewayConfig(
+        providers={
+            "home_lab": {
+                "provider_type": "openai",
+                "api_base": "http://x/v1",
+                "api_key": "k",
+                "zero_data_retention": True,
+                "data_location": "CA",
+            }
+        }
+    )
+    kwargs = get_provider_kwargs(config, LLMProvider.OPENAI, instance="home_lab")
+    assert "zero_data_retention" not in kwargs
+    assert "data_location" not in kwargs
     assert kwargs == {"api_base": "http://x/v1", "api_key": "k"}
 
 

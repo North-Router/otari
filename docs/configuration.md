@@ -566,6 +566,8 @@ providers:
 | `max_retries` | This instance's SDK retry count. See [Provider retries](#provider-retries). |
 | `messages_api` | `completions` or `responses`; unset, `responses` for OpenAI's own API and `completions` otherwise. See [Messages through the Responses API](#messages-through-the-responses-api). |
 | `deployment_paid` | Set to `true` to gate requests on deployment funding and charge the deployment; defaults to `false`. |
+| `zero_data_retention` | Set to `true` to declare that this instance's provider keeps no prompt or completion data; defaults to `false`. See [Zero data retention](hosted-providers.md#zero-data-retention). |
+| `data_location` | Where this instance's provider keeps request data: an ISO 3166-1 alpha-2 country code, `EU` or `GLOBAL`. See [Data location](hosted-providers.md#data-location). |
 | `credentials`, `project`, `location` | Vertex AI only: configure its client. |
 | Any other key | Passed to the provider's any-llm call as it is. |
 

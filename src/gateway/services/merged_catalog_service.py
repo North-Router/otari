@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.core.config import GatewayConfig
 from gateway.core.private_inference import PrivateInference
+from gateway.core.settings.inference import data_location
 from gateway.log_config import logger
 from gateway.models.api_keys import APIKey
 from gateway.models.money import as_float
@@ -1218,25 +1219,28 @@ class ZeroDataRetention:
 
     hosted: frozenset[str]
     organization: frozenset[str]
+    deployment: frozenset[str] = frozenset()
+    """By a ``config.yml`` instance's name: the deployment declares through its own entry."""
 
     def declared(self, instance: str, served_on: Literal["deployment", "hosted", "organization"]) -> bool:
         """Whether an offering on ``instance`` is declared, by whoever holds the key it is ``served_on``.
 
-        A ``config.yml`` instance carries no declaration.
+        A ``config.yml`` instance is declared by the deployment's own entry for it.
         """
         if served_on == "hosted":
             return instance in self.hosted
         if served_on == "organization":
             return instance in self.organization
-        return False
+        return instance in self.deployment
 
 
 async def viewer_zero_data_retention(
     hosted_providers: "HostedProviderService",
     org_provider_keys: OrgProviderKeyService,
     organization_id: uuid.UUID | None,
+    config: GatewayConfig,
 ) -> ZeroDataRetention:
-    """What the hosted providers and the viewer's organization have declared zero data retention."""
+    """What the hosted providers, the viewer's organization, and the deployment's own instances have declared."""
     return ZeroDataRetention(
         hosted=await hosted_providers.zero_data_retention_names(organization_id=organization_id),
         organization=(
@@ -1244,17 +1248,24 @@ async def viewer_zero_data_retention(
             if organization_id is not None
             else frozenset()
         ),
+        deployment=frozenset(
+            name
+            for name, entry in config.providers.items()
+            if isinstance(entry, dict) and entry.get("zero_data_retention") is True
+        ),
     )
 
 
 @dataclass(frozen=True)
 class DataLocations:
-    """Where the viewer's hosted providers and their regions keep request data; an undeclared location is left out."""
+    """Where the viewer's offerings keep request data, by whose key serves them; an undeclared location is left out."""
 
     hosted: dict[str, tuple[str, ...]]
     """By a hosted provider's name."""
     regions: dict[str, tuple[str, ...]]
     """By a region's name (``tokenhub@sg``), for an offering pinned to it."""
+    deployment: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """By a ``config.yml`` instance's name: the deployment declares through its own entry."""
 
     def of(self, instance: str, served_on: Literal["deployment", "hosted", "organization"]) -> list[str]:
         """The declared locations of an offering on ``instance``, distinct and sorted.
@@ -1262,30 +1273,51 @@ class DataLocations:
         A ``hosted`` offering is its provider's. An offering on a name that is
         a hosted region's is that region's, whether the catalog labels it
         hosted or organization, because a pinned region is not itself listed as
-        a hosted provider. Nothing else declares one: a ``config.yml`` instance
-        and an organization's own key never take a location, not even from a
-        hosted provider or region of the same name.
+        a hosted provider. A ``config.yml`` instance takes the location its own
+        entry declares. Nothing else declares one: an organization's own key
+        never takes a location, not even from a hosted provider or region of
+        the same name.
         """
         if served_on == "deployment":
-            return []
+            return sorted(set(self.deployment.get(instance, ())))
         if served_on == "hosted" and instance in self.hosted:
             return sorted(set(self.hosted[instance]))
         return sorted(set(self.regions.get(instance, ())))
 
 
 async def viewer_data_locations(
-    hosted_providers: "HostedProviderService", organization_id: uuid.UUID | None, workspace_id: uuid.UUID | None = None
+    hosted_providers: "HostedProviderService",
+    organization_id: uuid.UUID | None,
+    workspace_id: uuid.UUID | None = None,
+    *,
+    config: GatewayConfig,
 ) -> DataLocations:
-    """What the hosted providers serveable to the viewer's organization declare as their data locations.
+    """What the hosted providers serveable to the viewer's organization, and the deployment's own instances, declare.
 
     ``workspace_id`` is the workspace the catalog is narrowed to, if any: only the locations it accepts are kept.
+    A ``config.yml`` instance's own declaration is not narrowed by it: the deployment is the declarer.
     """
     declared = await hosted_providers.data_locations(organization_id=organization_id, workspace_id=workspace_id)
 
     def declared_only(found: dict[str, tuple[str | None, ...]]) -> dict[str, tuple[str, ...]]:
         return {name: tuple(each for each in locations if each is not None) for name, locations in found.items()}
 
-    return DataLocations(hosted=declared_only(declared.providers), regions=declared_only(declared.regions))
+    deployment: dict[str, tuple[str, ...]] = {}
+    for name, entry in config.providers.items():
+        value = entry.get("data_location") if isinstance(entry, dict) else None
+        if value is None:
+            continue
+        try:
+            deployment[name] = (data_location(value),)
+        except ValueError:
+            # Fail closed: a bad declaration is left out of the catalog rather than
+            # sent raw or raised as a 500. Boot validation refuses it first, so
+            # this only meets a config changed after the load.
+            continue
+
+    return DataLocations(
+        hosted=declared_only(declared.providers), regions=declared_only(declared.regions), deployment=deployment
+    )
 
 
 async def apply_organization_pricing(
