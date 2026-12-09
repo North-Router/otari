@@ -67,7 +67,8 @@ Whose declaration counts depends on whose key serves the offering:
 - An offering on the organization's own key counts only while every usable
   key the organization holds for that provider is declared, since any of them
   may serve a request.
-- A `providers:` instance from `config.yml` is never declared.
+- A `providers:` instance from `config.yml` takes the declaration its own
+  entry makes (`zero_data_retention: true`).
 
 ### Terms and privacy links
 
@@ -84,7 +85,10 @@ A hosted provider, and each of its [regions](#regions), can declare where its
 upstream keeps request data (`data_location`): a two-letter country code, `EU`
 or `GLOBAL` (an upstream that may process a request in any region). Otari
 cannot verify this; it records the declaration and shows it on the Hosted
-providers page. Leaving it unset declares nothing.
+providers page. Leaving it unset declares nothing. A `providers:` instance
+from `config.yml` declares one the same way, with `data_location` on its
+entry; the deployment is the declarer, so a workspace's accepted locations
+narrow hosted regions but not that declaration.
 
 A region's location is its own. A new region copies its provider's location
 unless it is given one, and the first region takes the provider's, but a later

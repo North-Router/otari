@@ -536,13 +536,15 @@ async def _group(
         else {}
     )
     configured_types = {models_dev_provider_id(config.provider_instance_type(i)) for i in config.providers}
-    zero_retention = await viewer_zero_data_retention(hosted_providers, org_provider_keys, organization_id)
+    zero_retention = await viewer_zero_data_retention(hosted_providers, org_provider_keys, organization_id, config)
     # The workspace the merged catalog was narrowed to, which is the one whose accepted locations bound
     # where a listed model is served from.
     narrowing_workspace = (
         workspace_id if session_identity is not None else (caller[0].workspace_id if caller and caller[0] else None)
     )
-    hosted_locations = await viewer_data_locations(hosted_providers, organization_id, narrowing_workspace)
+    hosted_locations = await viewer_data_locations(
+        hosted_providers, organization_id, narrowing_workspace, config=config
+    )
     slug_providers = await org_provider_keys.slug_providers(organization_id) if organization_id is not None else {}
     private_allowed = await private_inference_allowed(db, organizations, caller, session_identity, workspace_id)
     seeds: list[OfferingSeed] = []

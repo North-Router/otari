@@ -15,7 +15,7 @@ from any_llm.types.model import Model
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from gateway.core.config import API_KEY_HEADER, API_ROOT
+from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig
 from gateway.models.tenancy import DashboardSession, Organization, OrganizationMember, User
 from gateway.services import model_catalog_service as mcs
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
@@ -332,3 +332,60 @@ def test_a_provider_named_with_the_separator_is_read_by_its_whole_name(legacy_cl
     detail = _get(legacy_client, f"{_CATALOG}/z-ai/glm-5.3", headers=_MASTER)
 
     assert _offering_locations(detail)["legacy@eu:glm-5.3"] == ["DE"]
+
+
+@pytest.fixture
+def declaring_client(postgres_url: str, clean_database: None) -> Generator[TestClient]:
+    """A ``providers:`` instance declaring retention and a location of its own, and nothing else served."""
+    mcs.clear_catalog_cache()
+    config = GatewayConfig(
+        database_url=postgres_url,
+        master_key="test-master-key",
+        host="127.0.0.1",
+        port=8000,
+        auto_migrate=False,
+        require_pricing=False,
+        # Discovery off: the catalog is the priced row, and no provider is dialed.
+        model_discovery=False,
+        providers={
+            "home_lab": {
+                "provider_type": "openai",
+                "api_base": "https://home.example/v1",
+                "api_key": "sk-home",
+                "models": ["glm-5.3"],
+                "zero_data_retention": True,
+                "data_location": "CA",
+            }
+        },
+    )
+    try:
+        for client in build_test_client(config):
+            _price(client, _MASTER, "home_lab:glm-5.3", 0.5, 2.0)
+            yield client
+    finally:
+        mcs.clear_catalog_cache()
+
+
+def test_a_config_instance_declares_retention_and_location_on_its_own_offering(declaring_client: TestClient) -> None:
+    listed = _get(declaring_client, _CATALOG, headers=_MASTER)
+    [model] = listed["models"]
+    assert model["providers"] == ["home_lab"]
+    assert model["zero_data_retention_providers"] == ["home_lab"]
+    assert model["data_locations"] == ["CA"]
+
+    detail = _get(declaring_client, f"{_CATALOG}/{model['id']}", headers=_MASTER)
+    [offering] = detail["offerings"]
+    assert offering["selector"] == "home_lab:glm-5.3"
+    assert offering["zero_data_retention"] is True
+    assert offering["data_locations"] == ["CA"]
+
+
+def test_the_filters_include_a_config_declared_offering_and_exclude_other_locations(
+    declaring_client: TestClient,
+) -> None:
+    def ids(**params: Any) -> list[str]:
+        return [model["id"] for model in _get(declaring_client, _CATALOG, headers=_MASTER, params=params)["models"]]
+
+    assert ids(zero_data_retention="true") == ids()
+    assert ids(data_location=["CA"]) == ids()
+    assert ids(data_location=["US"]) == []

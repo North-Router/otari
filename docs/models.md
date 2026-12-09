@@ -640,8 +640,9 @@ Each model lists in `data_locations` where the hosted providers offering it keep
 request data, and each `hosted` offering lists its own provider's: ISO 3166-1
 alpha-2 country codes, `EU` or `GLOBAL`, distinct and sorted, one for each place the
 provider may serve from, so a provider with several enabled regions gives several
-(see [Data location](hosted-providers.md#data-location)). A provider with no
-declared location, every `providers:` instance and an organization's own key add
+(see [Data location](hosted-providers.md#data-location)). A `providers:` instance
+lists the location its own entry declares, if any. A provider with no declared
+location, a `providers:` instance declaring none and an organization's own key add
 none, so a model offered only by those lists none. Repeat `data_location` to keep
 the models any selected location serves. It matches as a workspace's
 `allowed_data_locations` does: `EU` also matches each EU member state, a country

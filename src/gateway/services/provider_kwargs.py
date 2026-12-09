@@ -81,6 +81,8 @@ _INSTANCE_META_KEYS = (
     "request_fields",
     "sovereignty",
     "deployment_paid",
+    "zero_data_retention",
+    "data_location",
     ENDPOINT_AUTH_HEADERS_KEY,
 )
 

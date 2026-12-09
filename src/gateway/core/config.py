@@ -27,7 +27,7 @@ from gateway.core.settings.budgets import BudgetSettings
 from gateway.core.settings.feedback import FeedbackSettings
 from gateway.core.settings.health_checks import HealthCheckFeatureSettings
 from gateway.core.settings.identity import IdentitySettings
-from gateway.core.settings.inference import InferenceSettings
+from gateway.core.settings.inference import InferenceSettings, data_location
 from gateway.core.settings.mcp_catalog import McpCatalogSettings
 from gateway.core.settings.organizations import OrganizationSettings
 from gateway.core.settings.pricing import PricingSettings
@@ -2090,6 +2090,17 @@ class GatewayConfig(
             if messages_api is not None and messages_api not in MESSAGES_API_VALUES:
                 msg = f"providers.{instance}.messages_api must be one of: {', '.join(MESSAGES_API_VALUES)}."
                 raise ValueError(msg)
+            zero_data_retention = entry.get("zero_data_retention")
+            if zero_data_retention is not None and not isinstance(zero_data_retention, bool):
+                msg = f"providers.{instance}.zero_data_retention must be a boolean."
+                raise ValueError(msg)
+            location = entry.get("data_location")
+            if location is not None:
+                try:
+                    data_location(location)
+                except ValueError as exc:
+                    msg = f"providers.{instance}.data_location: {exc}"
+                    raise ValueError(msg) from exc
             sovereignty = entry.get("sovereignty")
             if sovereignty is not None:
                 self._validate_provider_sovereignty(instance, sovereignty)
