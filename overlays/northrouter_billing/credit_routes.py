@@ -24,7 +24,9 @@ from gateway.models.tenancy import MANAGEMENT_ROLES
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
 from northrouter_billing.fx import currencies_in_use, latest_rate, rate_view, record_rate
-from northrouter_billing.models import NrLedgerEntry, NrOrg, NrPriceCurrency, _money
+from northrouter_billing.grants import LOT_GRANT_REF_PREFIX
+from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrPriceCurrency, _money
+from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX
 from northrouter_billing.routes import (
     _HIDDEN_LEDGER_TYPES,
     SettingsDep,
@@ -154,6 +156,9 @@ async def get_my_ledger(
     ``funding`` (the default) is credits in and out other than spending:
     purchases, refunds, adjustments, free credit and its expiry. ``all`` adds
     every charge, each with the source amount and rate it was converted at.
+    A purchase's row carries its ``purchase_id``, the Checkout Session that
+    ``/me/purchases/{id}/receipt`` and ``/invoice`` open; a free-credit grant's
+    row carries its lot's ``expires_at``. Both are ``null`` on every other row.
     """
     _org_id, org, _role = await _caller_org(identity, db, manager=True)
     if org is None:
@@ -175,10 +180,53 @@ async def get_my_ledger(
         await db.scalars(query.order_by(NrLedgerEntry.created_at.desc(), NrLedgerEntry.id.desc()).limit(limit + 1))
     )
     page, more = entries[:limit], len(entries) > limit
+    purchases = await _purchase_ids(db, page)
+    expiries = await _lot_expiries(db, org.id, page)
     return {
-        "data": [ledger_row(entry, internal=False) for entry in page],
+        "data": [
+            {
+                **ledger_row(entry, internal=False),
+                "purchase_id": purchases.get(entry.id),
+                "expires_at": expiries.get(entry.id),
+            }
+            for entry in page
+        ],
         "next_cursor": _encode_cursor(page[-1]) if more and page else None,
     }
+
+
+async def _lot_expiries(db: AsyncSession, org_id: uuid.UUID, entries: list[NrLedgerEntry]) -> dict[uuid.UUID, str]:
+    """When each free-credit grant's lot expires; a lot with no expiry is left out."""
+    lots: dict[uuid.UUID, uuid.UUID] = {}
+    for entry in entries:
+        if entry.type == "grant" and entry.ref is not None and entry.ref.startswith(LOT_GRANT_REF_PREFIX):
+            try:
+                lots[uuid.UUID(entry.ref.removeprefix(LOT_GRANT_REF_PREFIX))] = entry.id
+            except ValueError:
+                continue
+    if not lots:
+        return {}
+    found = await db.execute(
+        select(NrCreditLot.id, NrCreditLot.expires_at).where(NrCreditLot.org_id == org_id, NrCreditLot.id.in_(lots))
+    )
+    return {lots[lot_id]: _utc_iso(expires_at) for lot_id, expires_at in found.all() if expires_at is not None}
+
+
+def _utc_iso(value: datetime) -> str:
+    return (value if value.tzinfo is not None else value.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+
+
+async def _purchase_ids(db: AsyncSession, entries: list[NrLedgerEntry]) -> dict[uuid.UUID, str]:
+    """The Checkout Session behind each purchase's ledger entry, which names its receipt and invoice."""
+    ids = [entry.id for entry in entries if entry.type == "grant"]
+    if not ids:
+        return {}
+    found = await db.execute(
+        select(NrGrantEvent.ledger_entry_id, NrGrantEvent.idempotency_key).where(
+            NrGrantEvent.ledger_entry_id.in_(ids), NrGrantEvent.idempotency_key.startswith(PURCHASE_GRANT_PREFIX)
+        )
+    )
+    return {entry_id: key.removeprefix(PURCHASE_GRANT_PREFIX) for entry_id, key in found.all() if entry_id is not None}
 
 
 SpendGroup = Literal["model", "provider", "instance", "api_key", "user", "day"]

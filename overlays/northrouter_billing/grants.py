@@ -48,6 +48,10 @@ def _one_year_after(value: datetime) -> datetime:
         return value.replace(year=value.year + 1, day=28)
 
 
+# A free-credit grant's ledger ref: this, then its lot's id. One grant entry per lot.
+LOT_GRANT_REF_PREFIX = "grant:lot:"
+
+
 def grant_ledger_ref(idempotency_key: str) -> str:
     return f"grant:{hashlib.sha256(idempotency_key.encode()).hexdigest()}"
 
@@ -276,7 +280,7 @@ async def apply_grant(
         # Keyed on the lot rather than the idempotency key, so the lazy allotment
         # (apply_due_credit) and a scheduled push for the same month never both
         # write a grant entry for one lot.
-        scoped_ref = f"grant:lot:{lot_id}"
+        scoped_ref = f"{LOT_GRANT_REF_PREFIX}{lot_id}"
         landed = await post_ledger(
             db,
             org_id=org.id,

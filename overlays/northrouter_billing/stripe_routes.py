@@ -13,10 +13,11 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,7 @@ from northrouter_billing.models import (
     _money,
 )
 from northrouter_billing.purchases import (
+    PURCHASE_GRANT_PREFIX,
     FulfilOutcome,
     PurchaseRefused,
     apply_dispute,
@@ -283,6 +285,52 @@ async def list_my_purchases(
     rows = [_purchase_row(item, flags.get(object_id(item) or "")) for item in ours]
     next_cursor = object_id(sessions[-1]) if page.get("has_more") and sessions else None
     return {"data": rows, "next_cursor": next_cursor}
+
+
+PurchaseDocument = Literal["receipt", "invoice"]
+_NO_DOCUMENT = {
+    "receipt": "Stripe has no receipt for this purchase yet. Try again in a few minutes.",
+    "invoice": "No invoice was issued for this purchase. Its receipt is on the Billing page.",
+}
+
+
+def _document_page(status_code: int, message: str) -> Response:
+    # A browser tab opens this route, so a refusal reads as a sentence rather than JSON.
+    return PlainTextResponse(message, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+@stripe_router.get("/me/purchases/{session_id}/{document}", response_model=None)
+async def open_purchase_document(
+    session_id: str,
+    document: PurchaseDocument,
+    identity: Annotated[TenancyUser, Depends(get_current_identity)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    settings: SettingsDep,
+    client: StripeDep,
+) -> Response:
+    """Send the browser to Stripe's receipt or invoice for one of the organization's credited purchases.
+
+    The dashboard links here rather than to Stripe: Stripe's hosted links are
+    read from Stripe when followed, so a link on an old row never goes stale.
+    The invoice is the PDF where Stripe has one, else its hosted page.
+    """
+    stripe = _require_purchases(settings, client)
+    _otari_org_id, org, _role = await _caller_org(identity, db, manager=True)
+    payment = await db.get(NrStripePayment, session_id) if session_id.startswith("cs_") else None
+    if payment is None or org is None or payment.org_id != org.id or payment.livemode != settings.stripe_livemode:
+        return _document_page(404, "This purchase was not found.")
+    try:
+        session = await stripe.get(
+            f"/v1/checkout/sessions/{session_id}", {"expand": ["payment_intent.latest_charge", "invoice"]}
+        )
+    except StripeError as exc:
+        logger.error("Stripe could not return checkout %s for its %s: %s", session_id, document, exc)
+        return _document_page(502, _STRIPE_DOWN)
+    row = _purchase_row(session)
+    url = row["receipt_url"] if document == "receipt" else row["invoice_pdf"] or row["invoice_url"]
+    if not isinstance(url, str) or urlsplit(url).scheme != "https":
+        return _document_page(404, _NO_DOCUMENT[document])
+    return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 # Webhook
@@ -546,7 +594,7 @@ async def reconcile_stripe(
             continue
         session_id = object_id(session) or ""
         try:
-            if await db.get(NrGrantEvent, f"stripe:cs:{session_id}") is None:
+            if await db.get(NrGrantEvent, f"{PURCHASE_GRANT_PREFIX}{session_id}") is None:
                 # The listed copy is a Stripe API read, so it is as good as a re-fetch.
                 outcome = await fulfil_session(db, settings, session)
                 await db.commit()

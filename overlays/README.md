@@ -149,6 +149,7 @@ capability:
 | `POST /me/checkout-sessions` | Dashboard session of an owner/admin with a verified address |
 | `GET /me/checkout-sessions/{id}` | Dashboard session of an owner/admin of the organization that started it |
 | `GET /me/purchases?limit=&cursor=` | Dashboard session of an owner/admin |
+| `GET /me/purchases/{id}/receipt`, `GET /me/purchases/{id}/invoice` | Dashboard session of an owner/admin of the organization that bought it |
 | `POST /stripe/webhook` | Stripe's signature over the raw body |
 | `POST /stripe/reconcile` | Service token or master key |
 
@@ -269,6 +270,14 @@ Lots that expire on their own are not yet written off automatically, so
 reconciling a scope (grants less `consume` entries carrying a `lot_id`, less
 `expire` entries) leaves their remainder unaccounted until a sweep exists.
 
+**Known issue: expired free credit never leaves the ledger.** Customers see the
+same gap. An expired lot stops counting toward `free_credit` in `/me/account`,
+but `/me/ledger` keeps only its original `grant` row (whose `expires_at` is now
+in the past) and never shows an `expire` row for what was left. So the credit
+activity a customer sees does not add up to their free credit. The fix is an
+expiry sweep, like the hold sweep, that writes each lapsed lot's remainder off
+as an `expire` entry. It is not built yet.
+
 ### Hold sweep
 
 Each hold carries the name Otari gives it (`hold_id`), and a release ends that
@@ -388,8 +397,12 @@ from Stripe rather than trusting the event body, so events may arrive in any ord
 | Dispute funds reinstated | Restores those credits and lifts the suspension, unless an operator or another dispute has suspended the organization since. |
 
 Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
-in `/me/ledger`. Refunds are made by an operator in the Stripe Dashboard; there
-is no refund route.
+in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
+Session), and `/me/purchases/{id}/receipt` and `/me/purchases/{id}/invoice`
+redirect the browser to Stripe's current receipt and invoice for it, read from
+Stripe when the link is followed. Stripe's links are never stored. A free-credit
+grant's row carries `expires_at`, when its lot expires. Refunds are made by an
+operator in the Stripe Dashboard; there is no refund route.
 
 ### Rotating the webhook secret
 

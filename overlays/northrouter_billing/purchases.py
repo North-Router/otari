@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 PRINCIPAL = "stripe"
 PRODUCT_NAME = "North Router credits"
 PURCHASE_REASON = "Credit purchase (Stripe)"
+# A purchase's credits land under this grant key followed by its Checkout Session id.
+PURCHASE_GRANT_PREFIX = "stripe:cs:"
 REFUND_REASON = "Refund (Stripe)"
 REFUND_FAILED_REASON = "Refund did not go through: credits restored"
 DISPUTE_REASON = "Payment disputed: credits removed"
@@ -370,7 +372,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
             db,
             organization_id=organization_id,
             amount=credits,
-            idempotency_key=f"stripe:cs:{session_id}",
+            idempotency_key=f"{PURCHASE_GRANT_PREFIX}{session_id}",
             reason=PURCHASE_REASON,
             principal=PRINCIPAL,
             settings=settings,
