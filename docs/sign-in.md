@@ -207,9 +207,12 @@ the proxy's own unless `forwarded_allow_ips` trusts it; see
 Otari links each provider account to one Otari account by the provider's ID for
 the person, not by address:
 
-- An account has one way in, so a second provider is refused rather than linked.
-  A different sign-in method is a different account, and because one address
-  belongs to one account, that second account needs a second address.
+- A second provider is refused rather than linked. A different sign-in method is
+  a different account, and because one address belongs to one account, that
+  second account needs a second address.
+- An account a provider signs in is refused a password:
+  `PUT /api/v1/auth/password` answers `409`. An account that holds both already
+  can still change the password it has.
 - A linked sign-in keeps working after the address changes at the provider.
 - A second account at the same provider is refused, even with the same address.
 - There is no way to remove a link yet, so a person whose provider account was
@@ -218,8 +221,8 @@ the person, not by address:
 
 **First sign-in.** An address is not a way in, so a first sign-in reaches an
 existing account only where this provider is already how that account signs in.
-That is an account nobody has claimed, meaning one an owner or admin added or
-invited that holds no password and no verified address, or an account that names
+That is an account nobody has claimed, meaning one that holds no password and no
+verified address, as an invitee's does until they claim it, or an account that names
 this provider and holds no password, which is how a sign-in made before Otari
 stored the provider's ID left one. Any other account is refused, and the person
 is told which way that is, so most refusals need nobody else. See
@@ -265,9 +268,10 @@ warns the person before they continue.
 
 **Terms.** With `terms_url` set, a sign-in that creates an account, or is the
 first way in to one an organization still wants, needs the person to accept
-the terms. The dashboard asks before sending them to the provider and returns the
-acceptance with the callback (`terms_accepted`). Without it, the sign-in is
-refused with `terms_not_accepted` and nothing is kept (no account,
+the terms. The dashboard shows a notice under the provider buttons that
+continuing accepts them, and returns the acceptance with the callback
+(`terms_accepted`). Without it, the
+sign-in is refused with `terms_not_accepted` and nothing is kept (no account,
 organization, workspace, link or session). Sign-ins to an already claimed
 account, or through an already linked provider account, do not ask.
 
@@ -334,8 +338,7 @@ What an unknown address does depends on `open_signup`:
 
 Signup never sets a password on an already verified address (the state a
 Google or GitHub sign-in leaves). Instead it mails the address a notice saying
-it already has an account and how it signs in. A provider-only person adds a
-password from **Account settings** while signed in.
+it already has an account and how it signs in.
 
 #### Forgot your password?
 
@@ -351,8 +354,9 @@ an invitee with a pending invitation, that nobody has signed in to yet.
 - With `open_signup` disabled, an unverified address gets a link, and the link
   completes, only while it is an active member or has an invitation it can
   accept.
-- Where terms are published and the account accepted none, the reset page asks
-  for them.
+- Where terms are published, the reset page says that setting the password
+  accepts them, and the gateway records that acceptance for an account that
+  accepted none.
 - An address with no password, which signs in through a provider or with
   passkeys, gets a link too: completing it sets a password, which is how an
   account that turned password sign-in off and lost its passkeys gets back in.

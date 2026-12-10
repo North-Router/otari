@@ -57,10 +57,7 @@ _NO_PROVIDER_HINT = (
 
 
 def _provider_hint(provider: str) -> str:
-    return (
-        f"This account signs in with {provider} and has no password. Sign in with {provider}; once signed "
-        "in, you can add a password from Account settings."
-    )
+    return f"This account signs in with {provider} and has no password. Sign in with {provider}."
 
 
 def _either(labels: list[str]) -> str:

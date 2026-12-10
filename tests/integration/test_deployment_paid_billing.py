@@ -65,6 +65,7 @@ from gateway.core.error_codes import (
     DEPLOYMENT_PAID_JOB_REFUSED,
     ERROR_CODE_HEADER,
     INSUFFICIENT_FUNDS,
+    PRICING_REQUIRED,
     RATE_LIMIT_RULE_HEADER,
     RATE_LIMITED,
 )
@@ -327,6 +328,14 @@ def billed_legacy_search(
 
 
 @pytest.fixture
+def billed_strict(
+    postgres_url: str, clean_database: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[tuple[TestClient, ModuleType]]:
+    """``billed``, with ``require_pricing`` on as it is by default."""
+    yield from _billed(postgres_url, tmp_path, monkeypatch, require_pricing=True)
+
+
+@pytest.fixture
 def billed_sandbox(
     postgres_url: str, clean_database: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[tuple[TestClient, ModuleType]]:
@@ -350,7 +359,7 @@ def _billed(
         database_url=postgres_url,
         master_key="test-master-key",
         auto_migrate=False,
-        require_pricing=False,
+        require_pricing=settings.pop("require_pricing", False),
         model_discovery=False,
         # The gateway's own key for one provider, which the fleet must never displace.
         providers={
@@ -1742,6 +1751,61 @@ def test_a_video_gate_is_judged_without_an_instance_because_the_job_settles_late
     assert gates, "the deployment-paid gate never ran"
     assert gates[0].instance is None
     assert gates[0].model == "sora-2"
+
+
+def test_an_unpriced_deployment_paid_batch_is_refused_even_on_a_budget_exempt_key(
+    billed_strict: tuple[TestClient, ModuleType],
+) -> None:
+    """The deployment pays the provider whatever the key's budget says, so its results owe a price."""
+    client, probe = billed_strict
+    key = _key(client, exempt=True)
+
+    response, create = _create_batch(client, key, "batch_unpriced")
+
+    assert response.status_code == status.HTTP_402_PAYMENT_REQUIRED, response.text
+    assert response.headers[ERROR_CODE_HEADER] == PRICING_REQUIRED
+    create.assert_not_called()
+    assert probe.HOLDS == []
+
+
+def test_an_unpriced_deployment_paid_batch_is_refused_for_its_price_before_its_funds(
+    billed_strict: tuple[TestClient, ModuleType],
+) -> None:
+    """Adding funds would not let it through, so the refusal names the price."""
+    client, probe = billed_strict
+    key = _key(client)
+    probe.FUNDS["available"] = Decimal("0")
+
+    response, create = _create_batch(client, key, "batch_unpriced")
+
+    assert response.status_code == status.HTTP_402_PAYMENT_REQUIRED, response.text
+    assert response.headers[ERROR_CODE_HEADER] == PRICING_REQUIRED
+    assert "require_funds_on_deposit" not in [gate for gate, _ in probe.GATES]
+    create.assert_not_called()
+
+
+def test_a_deployment_paid_batch_on_a_per_request_rate_is_refused(billed: tuple[TestClient, ModuleType]) -> None:
+    """Its lines would be settled as tokens at a per-request rate, so it is refused even with require_pricing off."""
+    client, probe = billed
+    priced = client.post(
+        f"{API_ROOT}/pricing",
+        json={
+            "model_key": "openai:gpt-4o",
+            "input_price_per_million": 0.01,
+            "output_price_per_million": 0.0,
+            "unit": "request",
+        },
+        headers=MASTER,
+    )
+    assert priced.status_code == status.HTTP_200_OK, priced.text
+    key = _key(client)
+
+    response, create = _create_batch(client, key, "batch_per_request")
+
+    assert response.status_code == status.HTTP_402_PAYMENT_REQUIRED, response.text
+    assert "is priced per request" in response.json()["detail"]
+    create.assert_not_called()
+    assert probe.HOLDS == []
 
 
 def _batch(

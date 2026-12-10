@@ -335,6 +335,18 @@
       "ActivationApiKeyPublic": {
         "description": "The API key the guide hands out, with its plaintext.\n\nReturned once, on the press that asked for it, and never stored in\nplaintext, like every other key this gateway mints.",
         "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the key stops working, in UTC ISO-8601, or null for never. Where the deployment sets max_api_key_lifetime_days, a new key expires at that limit, the latest it allows.",
+            "title": "Expires At"
+          },
           "key": {
             "title": "Key",
             "type": "string"
@@ -3860,6 +3872,11 @@
             "title": "Has Password",
             "type": "boolean"
           },
+          "signs_in_with_a_provider": {
+            "description": "Whether this identity signs in through Google, GitHub or an organization's own connection. PUT /api/v1/auth/password refuses a first password while this is true, because the account signs in through that provider; a password it already holds can still be replaced. It is the caller's own identity, so this discloses nothing to anyone else.",
+            "title": "Signs In With A Provider",
+            "type": "boolean"
+          },
           "user_id": {
             "format": "uuid",
             "title": "User Id",
@@ -3869,7 +3886,8 @@
         "required": [
           "user_id",
           "has_password",
-          "claims_deployment"
+          "claims_deployment",
+          "signs_in_with_a_provider"
         ],
         "title": "CallerIdentityPublic",
         "type": "object"
@@ -4940,16 +4958,6 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/OfferingSpeedInfo"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "usage_30d": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/OfferingUsage"
               },
               {
                 "type": "null"
@@ -6952,7 +6960,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional expiration timestamp",
+            "description": "Optional expiration timestamp. Where the deployment sets max_api_key_lifetime_days, an expiry is required and can be no later than the key's creation plus that many days; a later one, or none, is refused with 400.",
             "title": "Expires At"
           },
           "is_service_key": {
@@ -7330,7 +7338,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional expiration timestamp",
+            "description": "Optional expiration timestamp. Where the deployment sets max_api_key_lifetime_days, an expiry is required and can be no later than the key's creation plus that many days; a later one, or none, is refused with 400.",
             "title": "Expires At"
           },
           "is_service_key": {
@@ -14571,6 +14579,31 @@
         "title": "KeyLimitPublic",
         "type": "object"
       },
+      "KeyLimitUpdate": {
+        "additionalProperties": false,
+        "description": "The spending limit a key sets on itself.",
+        "properties": {
+          "limit_usd": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 999999999999.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The key's lifetime spending limit in USD. Null asks to remove it, which is refused: only lowering a limit, or setting one where there is none, needs no approval in the browser",
+            "title": "Limit Usd"
+          }
+        },
+        "required": [
+          "limit_usd"
+        ],
+        "title": "KeyLimitUpdate",
+        "type": "object"
+      },
       "KeyScope": {
         "description": "One group of endpoints an API key may be granted, named ``resource:action``.\n\nOrdered by resource, not A-Z: the order is what a stored list is normalized\nto and what the dashboard renders, and the end-user scopes come last because\nonly a service key may hold them.",
         "enum": [
@@ -18657,61 +18690,6 @@
         "title": "OfferingSpeedInfo",
         "type": "object"
       },
-      "OfferingUsage": {
-        "description": "What the viewer's organization actually paid for one offering, last 30 days.\n\nThe listed rate is what a token costs; this is what the tokens cost, which is\nlower wherever prompt caching hit. Absent for a visitor and for an offering\nthe organization never called.",
-        "properties": {
-          "cache_hit_rate": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Cache-read tokens over prompt tokens. Null when no prompt tokens.",
-            "title": "Cache Hit Rate"
-          },
-          "cache_read_tokens": {
-            "title": "Cache Read Tokens",
-            "type": "integer"
-          },
-          "effective_price_per_million": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Spend over every token served, per million. Null when no tokens were served.",
-            "title": "Effective Price Per Million"
-          },
-          "requests": {
-            "title": "Requests",
-            "type": "integer"
-          },
-          "spend_usd": {
-            "title": "Spend Usd",
-            "type": "number"
-          },
-          "total_tokens": {
-            "title": "Total Tokens",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "requests",
-          "total_tokens",
-          "cache_read_tokens",
-          "spend_usd",
-          "cache_hit_rate",
-          "effective_price_per_million"
-        ],
-        "title": "OfferingUsage",
-        "type": "object"
-      },
       "OpenAIFileDeleted": {
         "description": "OpenAI's answer to a delete.",
         "properties": {
@@ -21153,6 +21131,17 @@
             "default": false,
             "title": "Deployment Operator",
             "type": "boolean"
+          },
+          "max_api_key_lifetime_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Api Key Lifetime Days"
           },
           "organization": {
             "$ref": "#/components/schemas/OrganizationPublic"
@@ -30856,6 +30845,7 @@
                 "type": "null"
               }
             ],
+            "description": "New expiration timestamp, or null to clear it. Where the deployment sets max_api_key_lifetime_days, the latest expiry allowed is the key's creation plus that many days, or the expiry it holds where that is later, and a key that has an expiry cannot have it cleared. A key with no expiry may keep none, or be given one at most that many days from now. Anything else is refused with 400. The stored expiry sent back is always accepted.",
             "title": "Expires At"
           },
           "is_active": {
@@ -31040,6 +31030,7 @@
                 "type": "null"
               }
             ],
+            "description": "New expiration timestamp, or null to clear it. Where the deployment sets max_api_key_lifetime_days, the latest expiry allowed is the key's creation plus that many days, or the expiry it holds where that is later, and a key that has an expiry cannot have it cleared. A key with no expiry may keep none, or be given one at most that many days from now. Anything else is refused with 400. The stored expiry sent back is always accepted.",
             "title": "Expires At"
           },
           "is_active": {
@@ -37414,7 +37405,7 @@
     },
     "/api/v1/admin/users/{user_id}/password-link": {
       "post": {
-        "description": "Give an account a single-use link that sets its password, for someone who cannot sign in.\n\nWhere this deployment can mail links, the link goes to the account's address and is not returned, the\nsame as \"Forgot your password?\". Where it cannot, or the send fails, the response carries the link for\nyou to pass on, which is how a member who forgot their password gets back in on a deployment without\nmail. A password chosen through a link that was not mailed leaves the address verified rather\nthan proved. A new link replaces any earlier reset link for the account.\n\nRefused with 409 for a deactivated account, one with no address, one that has no password and signs in\nwith a provider or a passkey (its owner adds a password once signed in), and, where open_signup is\ndisabled, an unverified address no organization still has as a member or invitee. The bootstrap operator's\naccount is refused too unless the request carries the master key.",
+        "description": "Give an account a single-use link that sets its password, for someone who cannot sign in.\n\nWhere this deployment can mail links, the link goes to the account's address and is not returned, the\nsame as \"Forgot your password?\". Where it cannot, or the send fails, the response carries the link for\nyou to pass on, which is how a member who forgot their password gets back in on a deployment without\nmail. A password chosen through a link that was not mailed leaves the address verified rather\nthan proved. A new link replaces any earlier reset link for the account.\n\nRefused with 409 for a deactivated account, one with no address, one with a verified address and no\npassword, and, where open_signup is disabled, an unverified address no organization still has as a\nmember or invitee. The refusal for a missing password names Account settings for an account that can\nset one, and says a password cannot be added to an account a provider signs in. The bootstrap\noperator's account is refused too unless the request carries the master key.",
         "operationId": "admin-issue_password_link",
         "parameters": [
           {
@@ -38710,7 +38701,7 @@
         ]
       },
       "put": {
-        "description": "Set or change the password the caller signs in to the dashboard with.\n\nAlways the caller's own identity. Supply ``email`` when it has no sign-in\naddress yet, which is the state first boot leaves the operator in, and\n``current_password`` when it already has a password and the request is\nauthenticated by the session cookie. The master key in a header is what\nexcuses ``current_password``, which is how a forgotten password is\nrecovered; it does not excuse ``email``, because an identity with no address\nhas nothing to sign in with whoever is asking. The operator setting a password\nfor the first time retires master-key sign-in on this deployment.\n\nWith the master key the caller is the deployment's operator, so an ``email``\nsent then is the operator's own sign-in address: on an unclaimed deployment it\nclaims the deployment with that address. This never sets another account's\npassword; an address another account holds is refused with 409. To help a\nmember who forgot their password, send them a link with\n``POST /api/v1/admin/users/{user_id}/password-link``.\n\nEvery other session this identity holds ends, the caller's own excepted, so\na cookie stolen before the change does not outlive it. The account's owner\nis mailed a notice of the change, with its time and the IP address it came\nfrom, where this deployment can deliver mail; claiming the deployment is\nsetup rather than a change, and sends none.\n\nChecking ``current_password`` is throttled per client IP and per account\n(429), sharing the account's budget with ``POST /reauthenticate``.\n\nSetting a first password from a session needs that session to have been\nstarted or re-proved in the last five minutes (403,\n``reauthentication_required``), except for the unclaimed deployment's first\nclaim.",
+        "description": "Set or change the password the caller signs in to the dashboard with.\n\nAlways the caller's own identity. Supply ``email`` when it has no sign-in\naddress yet, which is the state first boot leaves the operator in, and\n``current_password`` when it already has a password and the request is\nauthenticated by the session cookie. The master key in a header is what\nexcuses ``current_password``, which is how a forgotten password is\nrecovered; it does not excuse ``email``, because an identity with no address\nhas nothing to sign in with whoever is asking. The operator setting a password\nfor the first time retires master-key sign-in on this deployment.\n\nWith the master key the caller is the deployment's operator, so an ``email``\nsent then is the operator's own sign-in address: on an unclaimed deployment it\nclaims the deployment with that address. This never sets another account's\npassword; an address another account holds is refused with 409. To help a\nmember who forgot their password, send them a link with\n``POST /api/v1/admin/users/{user_id}/password-link``.\n\nRefused with 409 for an account that signs in through a provider and holds no\npassword: the provider it names is how that account signs in, so this route\ndoes not give it a password as well. An account that holds both already can\nstill change the password it has.\n\nEvery other session this identity holds ends, the caller's own excepted, so\na cookie stolen before the change does not outlive it. The account's owner\nis mailed a notice of the change, with its time and the IP address it came\nfrom, where this deployment can deliver mail; claiming the deployment is\nsetup rather than a change, and sends none.\n\nChecking ``current_password`` is throttled per client IP and per account\n(429), sharing the account's budget with ``POST /reauthenticate``.\n\nSetting a first password from a session needs that session to have been\nstarted or re-proved in the last five minutes (403,\n``reauthentication_required``), except for the unclaimed deployment's first\nclaim.",
         "operationId": "auth-set_dashboard_password",
         "requestBody": {
           "content": {
@@ -39792,7 +39783,7 @@
     },
     "/api/v1/batches": {
       "get": {
-        "description": "List batches for a provider.\n\nNon-master keys only see batches they own in their own workspace (plus\nlegacy batches without an ownership marker, or without a recorded\nworkspace); the page is filtered after the provider call, so a page may\ncontain fewer than ``limit`` items.",
+        "description": "List batches for a provider.\n\nA non-master key sees the batches it owns, decided by which ownership\nanchor the batch has: a batch with a stored record needs the same user and\nthe same recorded workspace, so a record with no workspace (one predating\nthe column, or its workspace since deleted) is listed for the master key\nonly; a batch with no stored record (created before the table existed)\nneeds a matching ``otari_user_id`` owner marker in the provider's\nmetadata, which names no workspace to match. The master key sees every\nbatch. The page is filtered after the provider call, so a page may contain\nfewer than ``limit`` items.\n\nUp to five provider pages are read while every page so far is entirely\nhidden. ``last_id`` is the cursor to pass as ``after`` on the next call; it\nmay name a batch that is not in ``data`` when the walk stopped with nothing\nvisible. It is null when the provider returned an empty page or cannot\ncontinue from this response, and a non-null value does not guarantee there\nare more batches.",
         "operationId": "batches-list_batches",
         "parameters": [
           {
@@ -39827,6 +39818,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 100,
+                  "minimum": 1,
                   "type": "integer"
                 },
                 {
@@ -40934,7 +40927,7 @@
     },
     "/api/v1/catalog/models/{model_id}": {
       "get": {
-        "description": "One model and every offering of it this caller may use.\n\nThe whole merged catalog is built and grouped to answer for one model. That\nis deliberate: the identity a model is found by is a property of the group,\nso narrowing the build to one model would need the grouping done first. The\nquery count is constant; the cost is CPU per page view, growing with the\nsize of the catalog rather than with the number of readers.\n\nA model the caller may not see answers 404, the same as one that does not\nexist, so the route cannot be used to probe the catalog behind an allow-list.\nA signed-in caller's offerings also carry their organization's own usage of\neach over the last 30 days, and how fast each answered it over the last 7, and\nso do an API key's when it holds ``usage:read``.",
+        "description": "One model and every offering of it this caller may use.\n\nThe whole merged catalog is built and grouped to answer for one model. That\nis deliberate: the identity a model is found by is a property of the group,\nso narrowing the build to one model would need the grouping done first. The\nquery count is constant; the cost is CPU per page view, growing with the\nsize of the catalog rather than with the number of readers.\n\nA model the caller may not see answers 404, the same as one that does not\nexist, so the route cannot be used to probe the catalog behind an allow-list.\nWith ``include_speed``, a signed-in caller's offerings also carry how fast\neach answered their organization over the last 7 days, and so do an API\nkey's when it holds ``usage:read``. It is opt-in because it is read from the\norganization's usage rows, which costs a busy organization seconds.",
         "operationId": "catalog-get_catalog_model",
         "parameters": [
           {
@@ -40963,6 +40956,18 @@
               ],
               "description": "For a signed-in caller, only the offerings a request billed to this workspace may call.",
               "title": "Workspace Id"
+            }
+          },
+          {
+            "description": "Fill each offering's `speed_7d`, for a caller that reads usage.",
+            "in": "query",
+            "name": "include_speed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Fill each offering's `speed_7d`, for a caller that reads usage.",
+              "title": "Include Speed",
+              "type": "boolean"
             }
           }
         ],
@@ -45020,6 +45025,59 @@
         ]
       }
     },
+    "/api/v1/key/budget/limit": {
+      "put": {
+        "description": "Lower the calling key's own lifetime spending limit, or set one where it has none.\n\nA key may only tighten itself: a limit that would be higher than the key's current one, or no limit at all\n(``limit_usd`` null), is refused with 403 ``key_limit_needs_approval``. That change is its holder's, made\nin a browser with ``otari limit <usd>``, so a key that leaks, or an agent that holds one, cannot widen\nwhat it may spend. When the key's limit is a budget shared with other keys or members, the lower is refused\nwith 409 ``key_limit_shared`` and nothing changes: only an admin changes a shared budget, in the dashboard.\nAnswers with what ``GET /key/budget`` then reports.",
+        "operationId": "key-put_key_budget_limit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeyLimitUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyBudgetPublic"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "XApiKeyAuth": []
+          }
+        ],
+        "summary": "Put Key Budget Limit",
+        "tags": [
+          "key"
+        ],
+        "x-otari-key-scopes": [
+          "usage:write"
+        ]
+      }
+    },
     "/api/v1/key/usage/series": {
       "get": {
         "description": "The calling key's own requests over time, split by one dimension.\n\nThe same series as ``GET /api/v1/usage/series``, over the rows this key wrote\nalone, kept in lockstep with the summary above.",
@@ -45836,7 +45894,7 @@
         ]
       },
       "post": {
-        "description": "Create a new API key in the caller's organization.\n\nRequires master key authentication.\n\nIf user_id is provided, the key will be associated with that user (creates user if it doesn't exist).\nIf user_id is not provided, the key is associated with the shared \"default\" user, which is created\non first use. Keys without an explicit owner therefore share one identity, and so share budget,\nusage, and files.\n\n``workspace_id`` names a workspace in the caller's organization, and omitting\nit mints into that organization's default workspace. A key resolves that\norganization's provider credentials and bills there, so minting into another\norganization's workspace would spend its budget on its credentials.",
+        "description": "Create a new API key in the caller's organization.\n\nRequires master key authentication.\n\nIf user_id is provided, the key will be associated with that user (creates user if it doesn't exist).\nIf user_id is not provided, the key is associated with the shared \"default\" user, which is created\non first use. Keys without an explicit owner therefore share one identity, and so share budget,\nusage, and files.\n\nWhere the deployment sets ``max_api_key_lifetime_days``, the key needs an expiry no later\nthan its creation plus that many days, and a later one, or none, is refused with 400.\n\n``workspace_id`` names a workspace in the caller's organization, and omitting\nit mints into that organization's default workspace. A key resolves that\norganization's provider credentials and bills there, so minting into another\norganization's workspace would spend its budget on its credentials.",
         "operationId": "keys-create_key",
         "requestBody": {
           "content": {
@@ -45977,7 +46035,7 @@
         ]
       },
       "patch": {
-        "description": "Update an API key in the caller's organization.\n\nRequires master key authentication.",
+        "description": "Update an API key in the caller's organization.\n\nRequires master key authentication. Where the deployment sets\n``max_api_key_lifetime_days``, an ``expires_at`` later than the key's creation plus that\nmany days, and later than the expiry it holds, is refused with 400, as is clearing an\nexpiry the key has. A key with no expiry may be given one at most that many days from now.",
         "operationId": "keys-update_key",
         "parameters": [
           {
@@ -47933,7 +47991,7 @@
     },
     "/api/v1/models/discoverable": {
       "get": {
-        "description": "List every model the configured provider credentials can reach.\n\nOperator-facing counterpart to GET /api/v1/models, which serves a curated catalog\nto API callers. This reports each provider separately and keeps its error, so\na provider with a bad key is distinguishable from one with no models. It is\noperator-gated because a provider error message describes the gateway's own\nconfiguration.\n\nCovers the configured provider instances and every hosted provider switched\non, whatever organization it is restricted to. A hosted provider that a\nconfigured instance of the same name shadows is not listed.\n\nAnswers from the discovery cache, which a background refresher keeps warm, so\nthe call does not wait on a slow or unreachable provider. Each provider\ncarries the ``checked_at`` its result was produced at; a null one has not been\ndialed yet. Pass ``refresh=true`` to force a live re-dial of every provider.",
+        "description": "List every model the configured provider credentials can reach.\n\nOperator-facing counterpart to GET /api/v1/models, which serves a curated catalog\nto API callers. This reports each provider separately and keeps its error, so\na provider with a bad key is distinguishable from one with no models. It is\noperator-gated because a provider error message describes the gateway's own\nconfiguration.\n\nCovers the configured provider instances and every hosted provider switched\non, whatever organization it is restricted to. A hosted provider that a\nconfigured instance of the same name shadows is not listed.\n\nAnswers from the discovery cache, which a background refresher keeps warm, so\nthe call does not wait on a slow or unreachable provider. Each provider\ncarries the ``checked_at`` its result was produced at; a null one has not been\ndialed yet. Pass ``refresh=true`` to force a live re-dial of every provider.\nAn access token may not: it is refused on ``refresh=true``, on a configuration\nthat dials on every read (``model_cache_ttl_seconds`` 0 or ``model_discovery``\noff), and on a provider the cache holds nothing for yet, since reading the\ncache never covers the cost of those.",
         "operationId": "models-list_discoverable_models",
         "parameters": [
           {
@@ -50340,7 +50398,7 @@
         ]
       },
       "post": {
-        "description": "Create an API key owned by the caller, in a workspace they may see.\n\nThe member-scoped counterpart of ``POST /api/v1/keys``: the owner is always the\ncaller's own attribution user, the key is always budget-enforced, and the\nworkspace must be visible to the caller (a member of it, or an organization\nowner/admin, who see every workspace). A viewer of the workspace is refused\nwith 403. The secret is returned once.\n\nA service key is the organization's rather than the caller's: only an\norganization owner or admin may create one, its end-user budgets must be\nthis organization's, and it is owned by a user minted for it alone.",
+        "description": "Create an API key owned by the caller, in a workspace they may see.\n\nThe member-scoped counterpart of ``POST /api/v1/keys``: the owner is always the\ncaller's own attribution user, the key is always budget-enforced, and the\nworkspace must be visible to the caller (a member of it, or an organization\nowner/admin, who see every workspace). A viewer of the workspace is refused\nwith 403. The secret is returned once. Where the deployment sets\n``max_api_key_lifetime_days``, the key needs an expiry no later than its creation plus\nthat many days, and a later one, or none, is refused with 400.\n\nA service key is the organization's rather than the caller's: only an\norganization owner or admin may create one, its end-user budgets must be\nthis organization's, and it is owned by a user minted for it alone.",
         "operationId": "organization-keys-create_own_key",
         "requestBody": {
           "content": {
@@ -50432,7 +50490,7 @@
         ]
       },
       "patch": {
-        "description": "Update one of the caller's own API keys, or one of the organization's service keys for an owner or admin.",
+        "description": "Update one of the caller's own API keys, or one of the organization's service keys for an owner or admin.\n\nWhere the deployment sets ``max_api_key_lifetime_days``, an ``expires_at`` later than\nthe key's creation plus that many days, and later than the expiry it holds, is refused\nwith 400, as is clearing an expiry the key has. A key with no expiry may be given one at\nmost that many days from now.",
         "operationId": "organization-keys-update_own_key",
         "parameters": [
           {
@@ -52179,7 +52237,7 @@
         ]
       },
       "patch": {
-        "description": "Change a member's role or status. Organization owners and admins only.\n\nOn a deployment with ``open_signup`` on, only a deployment operator may make\nactive a member who never accepted an invitation (403 for anyone else).",
+        "description": "Change a member's role or status. Organization owners and admins only.\n\nSetting ``status`` to ``active`` is refused with 409 for an invited\nmembership, whose holder accepts the invitation themselves, and for a\nsuspended membership unless an owner or admin removed it and its holder has\nnot refused an offer since.",
         "operationId": "organizations-update_active_organization_member",
         "parameters": [
           {
@@ -60577,7 +60635,7 @@
     },
     "/api/v1/providers/health": {
       "get": {
-        "description": "Report every configured provider's reachability, with a last-checked time.\n\nCovers the configured provider instances and every hosted provider switched\non, each hosted provider under its provider name. A hosted provider that a\nconfigured instance of the same name shadows is not reported. One whose\nstored key cannot be decrypted with the configured `OTARI_SECRET_KEY` is\nreported unreachable with that reason.\n\nReuses the per-provider model-discovery test path, so a provider is healthy\nwhen its credentials can list models. Results are served from the discovery\ncache (cheap enough to poll), so ``checked_at`` reflects when each provider\nwas actually dialed. Pass ``refresh=true`` to force a live re-dial of every\nprovider.\n\nA provider whose backend serves no model-listing endpoint cannot be verified\nthis way, but it is not unreachable either: it is reported with\n``discovery_unsupported`` and counted under ``degraded`` rather than as a\nreachability failure.",
+        "description": "Report every configured provider's reachability, with a last-checked time.\n\nCovers the configured provider instances and every hosted provider switched\non, each hosted provider under its provider name. A hosted provider that a\nconfigured instance of the same name shadows is not reported. One whose\nstored key cannot be decrypted with the configured `OTARI_SECRET_KEY` is\nreported unreachable with that reason.\n\nReuses the per-provider model-discovery test path, so a provider is healthy\nwhen its credentials can list models. Results are served from the discovery\ncache (cheap enough to poll), so ``checked_at`` reflects when each provider\nwas actually dialed. Pass ``refresh=true`` to force a live re-dial of every\nprovider. An access token may not: it is refused on ``refresh=true``, on a\nconfiguration that dials on every read (``model_cache_ttl_seconds`` 0 or\n``model_discovery`` off), and on a provider the cache holds nothing for yet,\nsince reading the cache never covers the cost of those.\n\nA provider whose backend serves no model-listing endpoint cannot be verified\nthis way, but it is not unreachable either: it is reported with\n``discovery_unsupported`` and counted under ``degraded`` rather than as a\nreachability failure.",
         "operationId": "providers-provider_health",
         "parameters": [
           {
