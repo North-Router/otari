@@ -36,6 +36,7 @@ from gateway.models.tenancy import User as TenancyUser
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
 from northrouter_billing.adapter import post_ledger
 from northrouter_billing.credit_routes import credit_router
+from northrouter_billing.grants import apply_grant
 from northrouter_billing.models import (
     NrGrantEvent,
     NrLedgerEntry,
@@ -706,6 +707,38 @@ async def test_a_session_that_does_not_add_up_credits_nothing(
     outcome = await fulfil_session(db, current_settings(), session)
     assert outcome.status == "rejected" and problem in (outcome.detail or "")
     assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_grant_records_no_payment_for_a_refund_to_reverse(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        session_id = (await _buy(client))["id"]
+        fake.pay(session_id)
+        # The purchase's grant key already holds something else, so its grant is refused.
+        await apply_grant(
+            db,
+            organization_id=org_id,
+            amount=Decimal("1"),
+            idempotency_key=f"stripe:cs:{session_id}",
+            reason="Something else",
+            principal="test",
+            settings=current_settings(),
+        )
+        await db.commit()
+        delivered = await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+        assert delivered.json()["outcome"] == "ignored"
+        assert await db.get(NrStripePayment, session_id, populate_existing=True) is None
+        checkout = await db.get(NrStripeCheckout, session_id, populate_existing=True)
+        assert checkout is not None and checkout.fulfilled_at is None
+
+        refund_event = fake.event("refund.created", fake.refund(session_id, 2500))
+        assert (await _deliver(client, refund_event)).status_code == 200
+    recorded = await db.get(NrStripeEvent, refund_event["id"], populate_existing=True)
+    assert recorded is not None and recorded.detail == "refund is not for a North Router credit purchase"
+    assert await _balance(db, org_id) == Decimal("1"), "the refund takes back nothing that was never granted"
 
 
 # Webhook
