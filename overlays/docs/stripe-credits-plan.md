@@ -81,7 +81,7 @@ overlay suite proves nothing moved before any Stripe code arrives.
 | `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | Price currency of a provider instance with no row in `nr_price_currencies`. `USD`. |
 | `NORTHROUTER_TOOL_PRICE_CURRENCY` | Price currency of gateway-run tools. `USD`. |
 | `NORTHROUTER_FX_MARGIN_PERCENT` | Added to Stripe's base rate, shown to customers when non-zero. `0`. |
-| `NORTHROUTER_FX_MAX_AGE_MINUTES` | Past this, the newest rate is still used but flagged stale and alerted. `60`. |
+| `NORTHROUTER_FX_MAX_AGE_MINUTES` | Past this, the newest rate is still used but flagged stale and alerted. `90`: two missed 30-minute refreshes in a row. |
 | `NORTHROUTER_FX_STRIPE_API_VERSION` | The preview `Stripe-Version` the FX call pins. |
 | `NORTHROUTER_MIN_AVAILABLE`, `NORTHROUTER_MAX_GRANT` | Renamed from the `_USD` names, which stay accepted as aliases. Now CAD credits. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. Default `config.ui_link("/billing")`. |
@@ -108,7 +108,7 @@ Source: `POST https://api.stripe.com/v1/fx_quotes` with `to_currency=cad`,
 `from_currencies[]` for each non-CAD currency in use, `lock_duration=none` (free),
 over the gateway's HTTP client with the pinned preview version. **A preview API:**
 the response shape is pinned by a contract test and nothing outside `fx_source.py`
-knows the source. `POST /fx/refresh` (service token, cron every minute) calls it.
+knows the source. `POST /fx/refresh` (service token, cron every 30 minutes) calls it.
 
 Applying: `hold`, `release_hold` and `charge` read the newest stored rate per
 currency; no network on the request path. `charge` converts the tool share at the
@@ -273,8 +273,9 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
 - Stripe Dashboard: restricted key; webhook endpoint subscribed to exactly the
   handled events; customer emails and branding; Tax registrations.
 - Cloudflare: the webhook path must pass with no Access policy and no bot challenge.
-- R640 cron, next to the hold sweep: FX refresh every minute, reconcile every 15
-  minutes, notification sweep every minute.
+- R640 cron, next to the hold sweep: FX refresh every 30 minutes (rates don't move
+  enough in half an hour to matter), reconcile every 15 minutes, notification sweep
+  every minute.
 - README: new settings, routes, rotation steps for the webhook secret, and a
   replacement for the opening paragraph, which still says payment intake lives in a
   separate web service.
