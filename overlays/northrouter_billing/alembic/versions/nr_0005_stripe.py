@@ -35,14 +35,17 @@ def upgrade() -> None:
         sa.Column("session_id", sa.String(length=255), nullable=False),
         sa.Column("org_id", sa.Uuid(), nullable=False),
         sa.Column("user_id", sa.Uuid(), nullable=False),
+        sa.Column("client_key", sa.String(length=128), nullable=False),
         sa.Column("credits", _MONEY, nullable=False),
         sa.Column("amount_minor", sa.BigInteger(), nullable=False),
         sa.Column("livemode", sa.Boolean(), nullable=False),
+        sa.Column("url", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("fulfilled_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(["org_id"], ["nr_orgs.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("session_id"),
+        sa.UniqueConstraint("org_id", "user_id", "client_key", name="uq_nr_stripe_checkouts_client_key"),
     )
     op.create_index("ix_nr_stripe_checkouts_org_created", "nr_stripe_checkouts", ["org_id", "created_at"])
     op.create_index("ix_nr_stripe_checkouts_user_created", "nr_stripe_checkouts", ["user_id", "created_at"])

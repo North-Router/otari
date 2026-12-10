@@ -355,9 +355,15 @@ the dashboard calls `POST /me/checkout-sessions {"amount_cad": "50",
 "idempotency_key": "..."}`. The overlay finds or creates the organization's
 Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax and an
 invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browser
-there. One credit is bought per Canadian dollar before tax. The dashboard's key
-is forwarded to Stripe as the idempotency key, scoped to the organization and
-person, so a double click opens one session.
+there. One credit is bought per Canadian dollar before tax.
+
+The dashboard's key is stored with the session, scoped to the organization and
+person, so a double click or a retry opens one session. A repeat under the key
+returns the stored session without calling Stripe again, however much later it
+comes. It answers `409` instead when the amount differs, when the session is
+already paid, or when it expires within two minutes; the dashboard then starts
+over with a new key. The key is also Stripe's idempotency key, which covers two
+requests racing before either is recorded.
 
 Stripe returns the customer to `NORTHROUTER_BILLING_URL?checkout=success&session_id=...`
 and the dashboard calls `GET /me/checkout-sessions/{id}`. The session is read

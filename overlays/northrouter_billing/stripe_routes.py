@@ -158,10 +158,6 @@ async def create_checkout_session(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except StripeError as exc:
         await db.rollback()
-        if exc.is_idempotency_conflict:
-            raise HTTPException(
-                status_code=409, detail="This purchase was already started with a different amount."
-            ) from exc
         logger.error("Stripe refused a checkout for organization %s: %s", otari_org_id, exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
     await db.commit()

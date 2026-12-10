@@ -25,7 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
-from northrouter_billing.adapter import NorthRouterBillingAdapter, insert_if_absent, lock_org
+from northrouter_billing.adapter import NorthRouterBillingAdapter, _utc, insert_if_absent, lock_org
 from northrouter_billing.grants import GrantRejected, apply_grant, apply_status
 from northrouter_billing.models import (
     NrGrantEvent,
@@ -36,7 +36,7 @@ from northrouter_billing.models import (
     _money,
 )
 from northrouter_billing.settings import BillingSettings
-from northrouter_billing.stripe_client import StripeClient, object_id
+from northrouter_billing.stripe_client import StripeClient, StripeError, object_id
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,12 @@ DISPUTE_REASON = "Payment disputed: credits removed"
 DISPUTE_REINSTATED_REASON = "Dispute closed in your favour: credits restored"
 # Stripe requires a Checkout Session to live at least 30 minutes.
 CHECKOUT_LIFETIME = timedelta(minutes=31)
+# A repeat request is not handed a session about to expire under the customer.
+CHECKOUT_REUSE_MARGIN = timedelta(minutes=2)
+CHECKOUT_DIFFERENT_AMOUNT = "This purchase was already started with a different amount. Start a new purchase."
+CHECKOUT_ALREADY_PAID = "This purchase is already paid. Start a new purchase to buy more credits."
+CHECKOUT_EXPIRED = "This checkout has expired. Start a new purchase."
+CHECKOUT_IN_PROGRESS = "This purchase is already being started. Try again in a moment."
 CHECKOUTS_PER_USER_PER_HOUR = 10
 CHECKOUTS_PER_ORG_PER_HOUR = 30
 _CENT = Decimal("0.01")
@@ -190,12 +196,26 @@ async def create_checkout(
     client_key: str,
     billing_url: str,
 ) -> dict[str, Any]:
-    """Create a Checkout Session for ``amount`` credits and record it. Returns ``{id, url, expires_at}``."""
+    """Create a Checkout Session for ``amount`` credits and record it. Returns ``{id, url, expires_at}``.
+
+    A repeat under the same ``client_key`` gets the session it already made, without
+    asking Stripe again: the parameters include an expiry time, so Stripe would refuse
+    the key once the clock has moved on.
+    """
     now = datetime.now(UTC)
-    await check_rate_limits(db, org, user_id, now)
-    customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     credits = _money(amount)
     minor = to_minor(credits)
+    existing = await db.scalar(
+        select(NrStripeCheckout).where(
+            NrStripeCheckout.org_id == org.id,
+            NrStripeCheckout.user_id == user_id,
+            NrStripeCheckout.client_key == client_key,
+        )
+    )
+    if existing is not None:
+        return _reuse_checkout(existing, minor, now)
+    await check_rate_limits(db, org, user_id, now)
+    customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),
         "user_id": str(user_id),
@@ -240,12 +260,18 @@ async def create_checkout(
             "enabled": True,
             "invoice_data": {"description": f"{credits:.2f} North Router credits", "metadata": metadata},
         }
-    session = await client.post(
-        "/v1/checkout/sessions",
-        params,
-        # Scoped to the organization and person, so one caller's key can never replay another's session.
-        idempotency_key=f"nr-checkout:{org.id}:{user_id}:{client_key}",
-    )
+    try:
+        session = await client.post(
+            "/v1/checkout/sessions",
+            params,
+            # Scoped to the organization and person, so one caller's key can never replay another's session.
+            idempotency_key=f"nr-checkout:{org.id}:{user_id}:{client_key}",
+        )
+    except StripeError as exc:
+        if exc.is_idempotency_conflict:
+            # Only a request under the same key still in flight, not yet recorded, gets here.
+            raise PurchaseRefused(409, CHECKOUT_IN_PROGRESS) from exc
+        raise
     session_id = object_id(session)
     url = session.get("url")
     if session_id is None or not isinstance(url, str):
@@ -259,15 +285,29 @@ async def create_checkout(
             "session_id": session_id,
             "org_id": org.id,
             "user_id": user_id,
+            "client_key": client_key,
             "credits": credits,
             "amount_minor": minor,
             "livemode": settings.stripe_livemode,
+            "url": url,
             "created_at": now,
             "expires_at": expiry,
         },
         ["session_id"],
     )
     return {"id": session_id, "url": url, "expires_at": expiry.isoformat()}
+
+
+def _reuse_checkout(checkout: NrStripeCheckout, minor: int, now: datetime) -> dict[str, Any]:
+    """The session a repeated key already made, if it is for the same amount and can still be paid."""
+    if checkout.amount_minor != minor:
+        raise PurchaseRefused(409, CHECKOUT_DIFFERENT_AMOUNT)
+    if checkout.fulfilled_at is not None:
+        raise PurchaseRefused(409, CHECKOUT_ALREADY_PAID)
+    expiry = _utc(checkout.expires_at)
+    if expiry <= now + CHECKOUT_REUSE_MARGIN:
+        raise PurchaseRefused(409, CHECKOUT_EXPIRED)
+    return {"id": checkout.session_id, "url": checkout.url, "expires_at": expiry.isoformat()}
 
 
 def _credits_from_metadata(metadata: Mapping[str, Any]) -> Decimal | None:
