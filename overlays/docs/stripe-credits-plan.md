@@ -144,12 +144,12 @@ fulfil(db, session):                       # session re-fetched from Stripe, nev
     require session.currency == "cad" and session.livemode == configured mode
     org      = metadata.organization_id    # cross-checked with client_reference_id
     credits  = metadata.credits            # cross-checked: amount_subtotal * rate
-    insert nr_stripe_payments if absent
     apply_grant(org, +credits,
                 idempotency_key = "stripe:cs:" + session.id,
                 reason          = "Credit purchase (Stripe)",
                 source_ref      = session.payment_intent,
                 principal       = "stripe")
+    insert nr_stripe_payments if absent    # only after the grant: a refused grant leaves nothing to reverse
     enqueue notification "credits_added" (dedupe on session.id)
     commit                                 # event row, payment row, ledger, outbox: one transaction
 ```
@@ -198,9 +198,12 @@ Session routes (`get_current_identity`, active organization, owner/admin unless 
   credits spent per group from `consume` rows, with the summed source amount per
   source currency and the average applied rate.
 - `POST /me/checkout-sessions {amount_cad, idempotency_key}` → `{id, url, expires_at}`.
-  Requires a verified email. Rate-limited per user and per organization. The
-  client's key is forwarded as Stripe's `Idempotency-Key`, so a double click yields
-  one session.
+  Requires an owner or admin with a verified email, in an organization that is not
+  suspended. Rate-limited per user and per organization. The client's key is stored
+  with the session (scoped to organization and person), so a double click or a
+  later retry gets the same session back without calling Stripe again; a different
+  amount, a paid session or an expired one under the key is a `409`. The key is
+  also sent as Stripe's `Idempotency-Key`, for two requests racing.
 - `GET /me/checkout-sessions/{id}` → `{status: paid|processing|expired|cancelled,
   credits, balance_after}`.
 - `GET /me/purchases?limit&cursor`: live Stripe list for the organization's
