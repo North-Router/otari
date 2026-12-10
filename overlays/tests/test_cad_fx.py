@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -27,7 +27,10 @@ from northrouter_billing.adapter import NorthRouterBillingAdapter, post_ledger
 from northrouter_billing.credit_routes import credit_router
 from northrouter_billing.fx import (
     RATE_ROW_INTERVAL,
+    FxRateRejectedError,
+    FxRateTooOldError,
     FxRateUnavailableError,
+    RateBook,
     applied_rate,
     convert,
     is_stale,
@@ -66,6 +69,21 @@ STRIPE_QUOTE = {
     },
     "usage": {"type": "payment"},
 }
+
+# The shape the Bank of Canada's Valet API answers with (checked against the live API on 2026-12-10).
+BANK_OF_CANADA_BODY = {
+    "terms": {"url": "https://www.bankofcanada.ca/terms/"},
+    "seriesDetail": {
+        "FXUSDCAD": {
+            "label": "USD/CAD",
+            "description": "Daily average exchange rate of the US dollar in Canadian dollars.",
+            "dimension": {"key": "d", "name": "Date"},
+        }
+    },
+    "observations": [{"d": "2026-12-10", "FXUSDCAD": {"v": "1.3790"}}],
+}
+# conftest replaces the fetch so no test reaches the network; the tests of the fetch itself use this.
+_FETCH_BANK_OF_CANADA = fx_source.fetch_bank_of_canada_rates
 
 
 @pytest.fixture
@@ -137,6 +155,8 @@ def test_settings_default_to_usd_prices_and_the_agreed_purchase_options() -> Non
     assert settings.purchase_presets == (Decimal("10.000000"), Decimal("25.000000"), Decimal("100.000000"))
     assert (settings.purchase_min, settings.purchase_max) == (Decimal("5.000000"), Decimal("500.000000"))
     assert settings.fx_margin_percent == Decimal("0") and settings.fx_max_age_minutes == 90
+    assert (settings.fx_refuse_after_hours, settings.fx_max_change_percent) == (24, Decimal("5"))
+    assert settings.fx_fallback == "bank_of_canada"
     assert settings.stripe_secret_key is None and settings.billing_url is None
 
 
@@ -148,6 +168,11 @@ def test_settings_default_to_usd_prices_and_the_agreed_purchase_options() -> Non
         ({"NORTHROUTER_FX_MARGIN_PERCENT": "-1"}, "NORTHROUTER_FX_MARGIN_PERCENT"),
         ({"NORTHROUTER_FX_MARGIN_PERCENT": "11"}, "NORTHROUTER_FX_MARGIN_PERCENT"),
         ({"NORTHROUTER_FX_MAX_AGE_MINUTES": "0"}, "NORTHROUTER_FX_MAX_AGE_MINUTES"),
+        ({"NORTHROUTER_FX_REFUSE_AFTER_HOURS": "0"}, "NORTHROUTER_FX_REFUSE_AFTER_HOURS"),
+        ({"NORTHROUTER_FX_REFUSE_AFTER_HOURS": "1"}, "NORTHROUTER_FX_REFUSE_AFTER_HOURS"),
+        ({"NORTHROUTER_FX_MAX_CHANGE_PERCENT": "0"}, "NORTHROUTER_FX_MAX_CHANGE_PERCENT"),
+        ({"NORTHROUTER_FX_MAX_CHANGE_PERCENT": "51"}, "NORTHROUTER_FX_MAX_CHANGE_PERCENT"),
+        ({"NORTHROUTER_FX_FALLBACK": "ecb"}, "NORTHROUTER_FX_FALLBACK"),
         ({"NORTHROUTER_STRIPE_SECRET_KEY": "pk_test_123"}, "NORTHROUTER_STRIPE_SECRET_KEY"),
         ({"NORTHROUTER_BILLING_URL": "http://example.com/billing"}, "NORTHROUTER_BILLING_URL"),
         ({"NORTHROUTER_STRIPE_MIN_PURCHASE_CAD": "0.25"}, "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD"),
@@ -241,6 +266,61 @@ async def test_a_stripe_refusal_is_reported_without_the_key() -> None:
     assert "rk_test_real_key" not in str(raised.value)
 
 
+# The Bank of Canada fallback
+
+
+def test_a_bank_of_canada_observation_parses_to_an_exact_decimal() -> None:
+    quote = fx_source.parse_bank_of_canada(BANK_OF_CANADA_BODY, currency="USD", today=date(2026, 12, 10))
+    assert (quote.from_currency, quote.to_currency, quote.base_rate) == ("USD", "CAD", Decimal("1.3790"))
+    assert (quote.source, quote.quote_id) == ("bank_of_canada", "FXUSDCAD:2026-12-10")
+    assert quote.reference_rate is None and quote.exchange_rate is None
+
+
+@pytest.mark.parametrize(
+    ("body", "today", "problem"),
+    [
+        (BANK_OF_CANADA_BODY, date(2026, 12, 18), "too old"),
+        ({**BANK_OF_CANADA_BODY, "observations": []}, date(2026, 12, 10), "no FXUSDCAD observation"),
+        ({**BANK_OF_CANADA_BODY, "observations": [{"d": "2026-12-10"}]}, date(2026, 12, 10), "FXUSDCAD.v"),
+        (
+            {**BANK_OF_CANADA_BODY, "observations": [{"d": "2026-12-10", "FXUSDCAD": {"v": "0"}}]},
+            date(2026, 12, 10),
+            "positive",
+        ),
+        (
+            {**BANK_OF_CANADA_BODY, "observations": [{"d": "", "FXUSDCAD": {"v": "1.379"}}]},
+            date(2026, 12, 10),
+            "no date",
+        ),
+    ],
+)
+def test_an_unusable_or_old_bank_of_canada_rate_is_refused(body: Any, today: date, problem: str) -> None:
+    with pytest.raises(fx_source.FxSourceError, match=problem):
+        fx_source.parse_bank_of_canada(body, currency="USD", today=today)
+
+
+@pytest.mark.asyncio
+async def test_the_bank_of_canada_is_asked_for_each_currencys_newest_daily_rate() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/FXUSDCAD/json"):
+            body = json.loads(json.dumps(BANK_OF_CANADA_BODY))
+            body["observations"][0]["d"] = datetime.now(UTC).date().isoformat()
+            return httpx.Response(200, json=body)
+        return httpx.Response(404, text="Series not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        [quote] = await _FETCH_BANK_OF_CANADA(to_currency="CAD", from_currencies=["usd"], client=client)
+        with pytest.raises(fx_source.FxSourceError, match="no XYZ rate"):
+            await _FETCH_BANK_OF_CANADA(to_currency="CAD", from_currencies=["XYZ"], client=client)
+        with pytest.raises(fx_source.FxSourceError, match="into CAD only"):
+            await _FETCH_BANK_OF_CANADA(to_currency="USD", from_currencies=["EUR"], client=client)
+    assert quote.base_rate == Decimal("1.3790")
+    assert str(seen[0].url) == "https://www.bankofcanada.ca/valet/observations/FXUSDCAD/json?recent=1"
+
+
 # Storing rates
 
 
@@ -269,6 +349,83 @@ async def test_a_rate_past_its_max_age_is_stale_but_still_applied(db: AsyncSessi
     assert is_stale(row, datetime.now(UTC), current_settings())
     conversion = await convert(db, Decimal("2"), "USD")
     assert conversion.credits == Decimal("2.742400") and conversion.rate_id == row.id
+
+
+@pytest.mark.asyncio
+async def test_a_rate_that_moves_more_than_the_limit_is_not_stored(db: AsyncSession) -> None:
+    start = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    inverted = Decimal("0.7293")
+    # The first rate for a currency has nothing to compare with.
+    first = await _store_rate(db, at=start)
+    limit = Decimal("5")
+    with pytest.raises(FxRateRejectedError) as raised:
+        await record_rate(
+            db,
+            from_currency="USD",
+            base_rate=inverted,
+            reference_rate=None,
+            reference_provider=None,
+            source="stripe",
+            source_ref=None,
+            margin_percent=Decimal("0"),
+            now=start + timedelta(minutes=30),
+            max_change_percent=limit,
+        )
+    assert raised.value.previous == Decimal("1.3712") and raised.value.change_percent > Decimal("46")
+    await db.rollback()
+    latest = await latest_rate(db, "USD")
+    assert latest is not None and latest.id == first.id
+
+    # A move inside the limit is stored; so is a big one when the limit is waived.
+    for rate, at in ((Decimal("1.4300"), 60), (inverted, 90)):
+        await record_rate(
+            db,
+            from_currency="USD",
+            base_rate=rate,
+            reference_rate=None,
+            reference_provider=None,
+            source="stripe",
+            source_ref=None,
+            margin_percent=Decimal("1"),
+            now=start + timedelta(minutes=at),
+            max_change_percent=limit if rate != inverted else None,
+        )
+        await db.commit()
+        latest = await latest_rate(db, "USD")
+        assert latest is not None and latest.base_rate == rate
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_past_the_age_limit_new_calls_are_refused_but_a_served_call_is_still_charged(
+    db: AsyncSession,
+) -> None:
+    org_id, org = await _funded_org(db)
+    adapter = NorthRouterBillingAdapter(db)
+    billed = BilledModel(provider="openai", model="gpt-x", open_weights=False, instance="openai")
+    rate = await _store_rate(db, at=datetime.now(UTC) - timedelta(hours=23))
+    await adapter.require_funds_on_deposit(organization_id=org_id, billed=billed, tools=frozenset(), actor_user_id=None)
+    rate.confirmed_at = datetime.now(UTC) - timedelta(hours=24, minutes=1)
+    await db.commit()
+
+    with pytest.raises(Exception, match="temporarily unavailable"):
+        await adapter.require_funds_on_deposit(
+            organization_id=org_id, billed=billed, tools=frozenset(), actor_user_id=None
+        )
+    assert not await adapter.has_funds_on_deposit(
+        organization_id=org_id, billed=billed, tools=frozenset(), actor_user_id=None
+    )
+    with pytest.raises(Exception, match="temporarily unavailable"):
+        await adapter.require_unheld_funds(organization_id=org_id)
+    with pytest.raises(Exception, match="temporarily unavailable"):
+        await adapter.hold(organization_id=org_id, amount=Decimal("1"), hold_id="too-old")
+    with pytest.raises(FxRateTooOldError):
+        await RateBook(db, refuse_older_than=timedelta(hours=24)).convert(Decimal("1"), "USD")
+
+    await adapter.charge(organization_id=org_id, amount=Decimal("1"), billed=billed, tools=NO_TOOLS)
+    await db.commit()
+    [row] = await _consume_rows(db, org)
+    assert (row.amount, row.fx_rate_id) == (Decimal("1.371200"), rate.id)
 
 
 @pytest.mark.asyncio
@@ -697,6 +854,101 @@ async def test_refresh_stores_stripes_rate_and_reports_a_failure_as_bad_gateway(
     latest = await latest_rate(db, "USD")
     assert latest is not None and latest.rate == Decimal("1.3849120000")
     assert (latest.reference_rate, latest.reference_provider) == (Decimal("1.3709400000"), "ecb")
+
+
+def _bank_of_canada(monkeypatch: pytest.MonkeyPatch, rate: str | None) -> list[dict[str, Any]]:
+    """Put a Bank of Canada in place that answers ``rate``, or fails when ``rate`` is None; returns its calls."""
+    asked: list[dict[str, Any]] = []
+
+    async def fetch(**kwargs: Any) -> list[fx_source.FxQuote]:
+        asked.append(kwargs)
+        if rate is None:
+            raise fx_source.FxSourceError("The Bank of Canada could not be reached")
+        body = json.loads(json.dumps(BANK_OF_CANADA_BODY))
+        body["observations"][0]["FXUSDCAD"]["v"] = rate
+        return [fx_source.parse_bank_of_canada(body, currency="USD", today=date(2026, 12, 10))]
+
+    monkeypatch.setattr(fx_source, "fetch_bank_of_canada_rates", fetch)
+    return asked
+
+
+def _stripe(monkeypatch: pytest.MonkeyPatch, base_rate: Decimal | None) -> None:
+    """Put a Stripe in place that quotes ``base_rate``, or fails when it is None."""
+
+    async def fetch(**_kwargs: Any) -> list[fx_source.FxQuote]:
+        if base_rate is None:
+            raise fx_source.FxSourceError("Stripe refused the FX quote request with HTTP 500")
+        body = json.loads(json.dumps(STRIPE_QUOTE), parse_float=Decimal)
+        body["rates"]["usd"]["rate_details"]["base_rate"] = base_rate
+        return fx_source.parse_quote(body, to_currency="CAD", from_currencies=["USD"])
+
+    monkeypatch.setattr(fx_source, "fetch_stripe_rates", fetch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_refresh_falls_back_to_the_bank_of_canada_when_stripe_fails_or_is_out_of_line(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", "rk_test_refresh")
+    configure_from_environment()
+    await _store_rate(db)
+    async with _service_client(db) as client:
+        _stripe(monkeypatch, None)
+        asked = _bank_of_canada(monkeypatch, "1.3790")
+        failed_over = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+        assert failed_over.status_code == 200
+        assert failed_over.json()["source"] == "bank_of_canada" and asked[0]["from_currencies"] == ["USD"]
+        assert [failure["source"] for failure in failed_over.json()["failures"]] == ["stripe"]
+
+        # An inverted quote from Stripe is refused, and the Bank of Canada's rate stored in its place.
+        _stripe(monkeypatch, Decimal("0.7252"))
+        _bank_of_canada(monkeypatch, "1.3800")
+        replaced = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+        assert replaced.status_code == 200 and replaced.json()["source"] == "bank_of_canada"
+        assert "moved" in replaced.json()["failures"][0]["error"]
+    latest = await latest_rate(db, "USD")
+    assert latest is not None and (latest.base_rate, latest.source) == (Decimal("1.3800"), "bank_of_canada")
+    assert latest.source_ref == "FXUSDCAD:2026-12-10"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_a_big_move_both_sources_agree_on_is_stored_only_when_an_operator_accepts_it(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", "rk_test_refresh")
+    configure_from_environment()
+    stored = await _store_rate(db)
+    _stripe(monkeypatch, Decimal("1.4500"))
+    _bank_of_canada(monkeypatch, "1.4490")
+    async with _service_client(db) as client:
+        refused = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+        assert refused.status_code == 502
+        assert "stripe:" in refused.json()["detail"] and "bank_of_canada:" in refused.json()["detail"]
+        latest = await latest_rate(db, "USD")
+        assert latest is not None and latest.id == stored.id
+
+        accepted = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE, json={"accept_change": True})
+    assert accepted.status_code == 200 and accepted.json()["source"] == "stripe"
+    latest = await latest_rate(db, "USD")
+    assert latest is not None and latest.base_rate == Decimal("1.4500")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_with_the_fallback_off_a_stripe_failure_is_a_bad_gateway(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", "rk_test_refresh")
+    monkeypatch.setenv("NORTHROUTER_FX_FALLBACK", "none")
+    configure_from_environment()
+    _stripe(monkeypatch, None)
+    asked = _bank_of_canada(monkeypatch, "1.3790")
+    async with _service_client(db) as client:
+        failed = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+    assert failed.status_code == 502 and not asked
+    assert await latest_rate(db, "USD") is None
 
 
 @pytest.mark.asyncio

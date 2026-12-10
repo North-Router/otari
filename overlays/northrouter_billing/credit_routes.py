@@ -23,7 +23,7 @@ from gateway.exceptions.organizations_exceptions import NotAuthorizedError
 from gateway.models.tenancy import MANAGEMENT_ROLES
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
-from northrouter_billing.fx import currencies_in_use, latest_rate, rate_view, record_rate
+from northrouter_billing.fx import FxRateRejectedError, currencies_in_use, latest_rate, rate_view, record_rate
 from northrouter_billing.grants import LOT_GRANT_REF_PREFIX
 from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrPriceCurrency, _money
 from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX
@@ -35,7 +35,7 @@ from northrouter_billing.routes import (
     ledger_row,
     require_billing_service,
 )
-from northrouter_billing.settings import CREDIT_CURRENCY, BillingSettings
+from northrouter_billing.settings import CREDIT_CURRENCY, FX_FALLBACK_BANK_OF_CANADA, BillingSettings
 
 credit_router = APIRouter(prefix="/nr/billing", tags=["NorthRouter billing"])
 logger = logging.getLogger(__name__)
@@ -46,6 +46,14 @@ MAX_SPEND_RANGE = timedelta(days=366)
 DEFAULT_SPEND_RANGE = timedelta(days=30)
 _CURRENCY_PATTERN = r"^[A-Z]{3}$"
 _ZERO = _money(0)
+
+
+class FxRefreshRequest(BaseModel):
+    """An operator's refresh: ``accept_change`` stores a rate even if it moved more than the change limit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accept_change: bool = False
 
 
 class PriceCurrencyRequest(BaseModel):
@@ -351,45 +359,75 @@ async def refresh_exchange_rates(
     db: Annotated[AsyncSession, Depends(get_db)],
     _principal: Annotated[str, Depends(require_billing_service)],
     settings: SettingsDep,
+    body: FxRefreshRequest | None = None,
 ) -> dict[str, Any]:
-    """Fetch the rate from every currency calls are priced in into credits, from Stripe. Run from cron.
+    """Fetch the rate from every currency calls are priced in into credits. Run from cron.
 
-    Answers ``503`` when Stripe is not configured and ``502`` when Stripe
-    cannot be reached or refuses; the rates already stored keep being applied.
+    Stripe is asked first. If it fails, or its rate moved more than
+    ``NORTHROUTER_FX_MAX_CHANGE_PERCENT`` from the stored one, the Bank of Canada
+    is asked instead (unless ``NORTHROUTER_FX_FALLBACK=none``), its rate held to
+    the same limit. Answers ``503`` when Stripe is not configured and ``502`` when
+    no source gave a rate that could be stored; the rates already stored keep being
+    applied. After checking a real move, an operator stores it with
+    ``{"accept_change": true}``.
     """
     if settings.stripe_secret_key is None:
         raise HTTPException(status_code=503, detail="Stripe is not configured; set NORTHROUTER_STRIPE_SECRET_KEY")
+    stripe_key = settings.stripe_secret_key
     configured = await db.scalars(select(NrPriceCurrency.currency).distinct())
     currencies = currencies_in_use((settings.price_currency_default, settings.tool_price_currency), configured)
     if not currencies:
         return {"rates": []}
-    try:
-        quotes = await fx_source.fetch_stripe_rates(
-            secret_key=settings.stripe_secret_key,
+    accept_change = body is not None and body.accept_change
+
+    async def from_stripe() -> list[fx_source.FxQuote]:
+        return await fx_source.fetch_stripe_rates(
+            secret_key=stripe_key,
             api_version=settings.fx_stripe_api_version,
             to_currency=CREDIT_CURRENCY,
             from_currencies=currencies,
         )
-    except fx_source.FxSourceError as exc:
-        logger.error("Exchange-rate refresh failed; the stored rates stay in use: %s", exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    now = datetime.now(UTC)
-    refreshed: list[dict[str, Any]] = []
-    for quote in quotes:
-        row, written = await record_rate(
-            db,
-            from_currency=quote.from_currency,
-            base_rate=quote.base_rate,
-            reference_rate=quote.reference_rate,
-            reference_provider=quote.reference_provider,
-            source=fx_source.SOURCE,
-            source_ref=quote.quote_id,
-            margin_percent=settings.fx_margin_percent,
-            now=now,
-        )
-        refreshed.append({**rate_view(row, now, settings), "written": written})
-    await db.commit()
-    return {"rates": refreshed}
+
+    async def from_bank_of_canada() -> list[fx_source.FxQuote]:
+        return await fx_source.fetch_bank_of_canada_rates(to_currency=CREDIT_CURRENCY, from_currencies=currencies)
+
+    sources = [(fx_source.SOURCE, from_stripe)]
+    if settings.fx_fallback == FX_FALLBACK_BANK_OF_CANADA:
+        sources.append((fx_source.BANK_OF_CANADA_SOURCE, from_bank_of_canada))
+    failures: list[dict[str, str]] = []
+    for source, fetch in sources:
+        now = datetime.now(UTC)
+        refreshed: list[dict[str, Any]] = []
+        try:
+            for quote in await fetch():
+                row, written = await record_rate(
+                    db,
+                    from_currency=quote.from_currency,
+                    base_rate=quote.base_rate,
+                    reference_rate=quote.reference_rate,
+                    reference_provider=quote.reference_provider,
+                    source=quote.source,
+                    source_ref=quote.quote_id,
+                    margin_percent=settings.fx_margin_percent,
+                    now=now,
+                    max_change_percent=None if accept_change else settings.fx_max_change_percent,
+                )
+                refreshed.append({**rate_view(row, now, settings), "written": written})
+        except (fx_source.FxSourceError, FxRateRejectedError) as exc:
+            # Nothing from a source is stored unless every one of its rates is.
+            await db.rollback()
+            logger.error("Exchange-rate refresh from %s failed: %s", source, exc)
+            failures.append({"source": source, "error": str(exc)})
+            continue
+        await db.commit()
+        if failures:
+            logger.warning("Exchange rates refreshed from the fallback %s", source)
+        return {"rates": refreshed, "source": source, "failures": failures}
+    logger.error("Exchange-rate refresh failed from every source; the stored rates stay in use")
+    raise HTTPException(
+        status_code=502,
+        detail="; ".join(f"{failure['source']}: {failure['error']}" for failure in failures),
+    )
 
 
 @credit_router.get("/price-currencies")
