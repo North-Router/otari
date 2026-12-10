@@ -26,6 +26,7 @@ from gateway.api.deps import get_config, get_current_identity, get_db
 from gateway.core.config import GatewayConfig
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
+from northrouter_billing import notifications
 from northrouter_billing.adapter import NorthRouterBillingAdapter, insert_if_absent
 from northrouter_billing.credit_routes import _caller_org
 from northrouter_billing.models import (
@@ -646,6 +647,31 @@ async def reconcile_stripe(
             )
     for item in drift:
         logger.error("Stripe reconcile drift: %s", item)
+        await notifications.alert_operator(
+            db,
+            key=f"drift:{item.get('checkout_session')}:{item.get('problem')}",
+            title="Credits and Stripe disagree",
+            lines=[
+                *(f"{name}: {value}" for name, value in item.items()),
+                "",
+                "Found by POST /stripe/reconcile. Check the payment in the Stripe Dashboard and the",
+                "organization's credit activity, then grant or reverse the difference by hand.",
+            ],
+        )
+    today = now.date().isoformat()
+    for failure in failures:
+        await notifications.alert_operator(
+            db,
+            key=f"reconcile-failure:{failure['object']}:{today}",
+            title="Reconcile could not apply a Stripe object",
+            lines=[
+                f"Object: {failure['object']}",
+                f"Error: {failure['error']}",
+                "",
+                "The next reconcile run tries again; the logs have the traceback.",
+            ],
+        )
+    await db.commit()
     return {
         "since": since.isoformat(),
         "checked_sessions": len(sessions),

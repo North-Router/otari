@@ -1,0 +1,7 @@
+{{HEADLINE}}
+
+A North Router billing check needs an operator to look.
+
+{{DETAILS}}
+
+You get this because your address is in NORTHROUTER_OPERATOR_ALERT_EMAILS on this deployment.

@@ -41,6 +41,8 @@ NORTHROUTER_FX_FALLBACK=bank_of_canada
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
 NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
+NORTHROUTER_LOW_BALANCE_DEFAULT=5.00
+NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 ```
 
 | Variable | Meaning |
@@ -64,6 +66,8 @@ NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases de
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits. Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
+| `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
 | `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
 | `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
@@ -158,6 +162,9 @@ capability:
 | `GET /me/purchases/{id}/receipt`, `GET /me/purchases/{id}/invoice` | Dashboard session of an owner/admin of the organization that bought it |
 | `POST /stripe/webhook` | Stripe's signature over the raw body |
 | `POST /stripe/reconcile` | Service token or master key |
+| `GET /me/notifications` | Dashboard session of any active member |
+| `PUT /me/notifications` | Dashboard session of any active member; the threshold, an owner/admin |
+| `POST /notifications/sweep` | Service token or master key |
 
 The master key is accepted only in a header. A dashboard session reaches only
 the `/me/` routes.
@@ -476,19 +483,10 @@ any refund the webhook missed, and reports `drift`: a paid purchase that was not
 credited, or credits removed that do not match the amount refunded. Drift is also
 logged as an error. `more` is true when the window held more than one pass reads.
 
-**No alerts for drift yet.** Until the notifications phase adds operator alert
-mail, drift appears only in the response and as an ERROR log line
-(`Stripe reconcile drift: ...`). A run that finds drift still answers `200`, so
-`curl -f` does not fail on it. Have the cron entry check the response, for
-example:
-
-```bash
-curl -fsS -X POST ... | jq -e '(.drift | length) == 0 and (.failures | length) == 0' >/dev/null \
-  || echo "Stripe reconcile found drift or failures" | mail -s "North Router reconcile" ops@...
-```
-
-or watch Otari's log for those lines. Otherwise a paid purchase that was never
-credited surfaces only when the customer asks.
+Each drift item, and each object reconcile could not apply, also owes an
+[operator alert](#billing-mail), once per item (a failure once a day). A run
+that finds drift still answers `200`; the alert is how you hear of it, so set
+`NORTHROUTER_OPERATOR_ALERT_EMAILS`.
 
 ### The Stripe key
 
@@ -496,3 +494,42 @@ Use a restricted key with write access to Checkout Sessions and Customers, read
 access to Refunds, Disputes, Charges, PaymentIntents and Invoices, and FX Quotes
 for exchange rates. Stripe calls go over httpx with the version pinned; the
 overlay does not need the Stripe SDK.
+
+## Billing mail
+
+The overlay mails customers and the operator through core's mail service
+(`MAIL_*`, the same transport as sign-in mail). A cause writes one row to
+`nr_notifications`, keyed so it lands once however often the cause runs; nothing
+on a request path waits for a mail server. `POST /notifications/sweep` sends
+what is pending. Run it from cron every minute:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  https://api.northrouter.ca/api/v1/nr/billing/notifications/sweep
+```
+
+It sends up to 50 mails, committing each, and returns
+`{"sent", "skipped", "failed", "retrying", "more"}`; `more` is true when untried
+mail remains. A mail every send of which failed is tried on the next run, and
+marked `failed` after five tries. A mail that reached any recipient is not sent
+again.
+
+| Mail | Cause | Goes to |
+| --- | --- | --- |
+| Credits added | A Stripe purchase credited | Owners and admins |
+| Low balance | A charge takes the balance to or below the organization's threshold | Owners and admins |
+| Credits exhausted | A charge takes the balance below `NORTHROUTER_MIN_AVAILABLE`, where calls are refused | Owners and admins |
+| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
+
+Customer mail goes to the organization's active owners and admins with a
+verified address, read when the mail is sent, less anyone who turned that kind
+off in Account settings (`PUT /me/notifications`). Members get none. Each
+crossing mails once: the balance must rise back above the line before the next
+crossing mails again, and a charge that crosses both lines sends only the
+exhausted mail. A low-balance or exhausted mail whose organization topped up
+before the sweep ran is skipped. Without mail configured, rows are marked
+`skipped` rather than kept, so turning mail on later does not send a backlog.
+
+The threshold is per organization: owners and admins set it in Account settings,
+and `NORTHROUTER_LOW_BALANCE_DEFAULT` applies until they do. `GET /me/account`
+reports it as `low_balance_threshold` for the dashboard's low-balance banner.

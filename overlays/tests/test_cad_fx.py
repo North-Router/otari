@@ -37,7 +37,16 @@ from northrouter_billing.fx import (
     latest_rate,
     record_rate,
 )
-from northrouter_billing.models import NrCreditLot, NrFxRate, NrHold, NrLedgerEntry, NrModelRule, NrOrg, NrPriceCurrency
+from northrouter_billing.models import (
+    NrCreditLot,
+    NrFxRate,
+    NrHold,
+    NrLedgerEntry,
+    NrModelRule,
+    NrNotification,
+    NrOrg,
+    NrPriceCurrency,
+)
 from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
 from northrouter_billing.settings import current_settings, load_settings
 
@@ -933,6 +942,30 @@ async def test_a_big_move_both_sources_agree_on_is_stored_only_when_an_operator_
     assert accepted.status_code == 200 and accepted.json()["source"] == "stripe"
     latest = await latest_rate(db, "USD")
     assert latest is not None and latest.base_rate == Decimal("1.4500")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_a_stale_rate_no_source_can_refresh_alerts_the_operator_once(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", "rk_test_refresh")
+    configure_from_environment()
+    fresh = await _store_rate(db)
+    _stripe(monkeypatch, None)
+    _bank_of_canada(monkeypatch, None)
+    async with _service_client(db) as client:
+        assert (await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)).status_code == 502
+        assert not (await db.scalars(select(NrNotification))).all(), "a fresh rate failing one refresh is not news"
+        fresh.confirmed_at = datetime.now(UTC) - timedelta(minutes=91)
+        await db.commit()
+        for _ in range(2):
+            assert (await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)).status_code == 502
+    [alert] = (await db.scalars(select(NrNotification))).all()
+    assert alert.kind == "operator_alert" and alert.dedupe_key.startswith(f"operator:fx-stale:USD:{fresh.id}:")
+    payload = json.loads(alert.payload_json)
+    assert payload["title"] == "The USD exchange rate cannot be refreshed"
+    assert any(line.startswith("stripe: ") for line in payload["lines"])
 
 
 @pytest.mark.asyncio

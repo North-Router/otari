@@ -23,7 +23,7 @@ where = ["."]
 include = ["northrouter_billing*"]
 
 [tool.setuptools.package-data]
-northrouter_billing = ["alembic.ini", "alembic/env.py", "alembic/versions/*.py"]
+northrouter_billing = ["alembic.ini", "alembic/env.py", "alembic/versions/*.py", "mail_templates/*.html", "mail_templates/*.txt"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

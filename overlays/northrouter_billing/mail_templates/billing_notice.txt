@@ -1,0 +1,10 @@
+{{HEADLINE}}
+
+{{INTRO}}
+
+{{ACTION_LABEL}}:
+{{ACTION_LINK}}
+
+You get this because you're an owner or admin of {{ORGANIZATION}}.
+Choose which billing emails you get in Account settings:
+{{SETTINGS_LINK}}
