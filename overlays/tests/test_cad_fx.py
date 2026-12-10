@@ -136,7 +136,7 @@ def test_settings_default_to_usd_prices_and_the_agreed_purchase_options() -> Non
     assert (settings.price_currency_default, settings.tool_price_currency) == ("USD", "USD")
     assert settings.purchase_presets == (Decimal("10.000000"), Decimal("25.000000"), Decimal("100.000000"))
     assert (settings.purchase_min, settings.purchase_max) == (Decimal("5.000000"), Decimal("500.000000"))
-    assert settings.fx_margin_percent == Decimal("0") and settings.fx_max_age_minutes == 60
+    assert settings.fx_margin_percent == Decimal("0") and settings.fx_max_age_minutes == 90
     assert settings.stripe_secret_key is None and settings.billing_url is None
 
 
@@ -265,7 +265,7 @@ async def test_an_unchanged_rate_is_confirmed_in_place_until_an_hour_passes(db: 
 
 @pytest.mark.asyncio
 async def test_a_rate_past_its_max_age_is_stale_but_still_applied(db: AsyncSession) -> None:
-    row = await _store_rate(db, at=datetime.now(UTC) - timedelta(minutes=61))
+    row = await _store_rate(db, at=datetime.now(UTC) - timedelta(minutes=91))
     assert is_stale(row, datetime.now(UTC), current_settings())
     conversion = await convert(db, Decimal("2"), "USD")
     assert conversion.credits == Decimal("2.742400") and conversion.rate_id == row.id
