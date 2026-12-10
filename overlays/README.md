@@ -357,6 +357,13 @@ Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax and an
 invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browser
 there. One credit is bought per Canadian dollar before tax.
 
+Only an owner or admin with a verified email address, in an organization that
+is not suspended, can buy. `/me/config` says why the button is off in
+`purchase_blocked_reason`: `unavailable`, `not_a_manager`, `suspended` or
+`email_unverified`, in that order. A suspended organization is refused with
+`403`, so it can neither buy credits it could not spend nor buy its way around
+a dispute's suspension. A purchase already paid is still credited.
+
 The dashboard's key is stored with the session, scoped to the organization and
 person, so a double click or a retry opens one session. A repeat under the key
 returns the stored session without calling Stripe again, however much later it

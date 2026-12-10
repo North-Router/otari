@@ -80,13 +80,15 @@ async def get_my_billing_config(
     settings: SettingsDep,
 ) -> dict[str, Any]:
     """What the dashboard needs to show billing without hardcoding anything: currency, purchase options, the floor."""
-    _org_id, _org, role = await _caller_org(identity, db, manager=False)
+    _org_id, org, role = await _caller_org(identity, db, manager=False)
     purchases_enabled = settings.purchases_enabled
     blocked: str | None = None
     if not purchases_enabled:
         blocked = "unavailable"
     elif role not in MANAGEMENT_ROLES:
         blocked = "not_a_manager"
+    elif org is not None and org.status == "suspended":
+        blocked = "suspended"
     elif identity.email_verified_at is None:
         blocked = "email_unverified"
     return {

@@ -34,7 +34,7 @@ from gateway.exceptions import TenancyError
 from gateway.models.tenancy import DashboardSession
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
-from northrouter_billing.adapter import post_ledger
+from northrouter_billing.adapter import NorthRouterBillingAdapter, post_ledger
 from northrouter_billing.credit_routes import credit_router
 from northrouter_billing.grants import apply_grant
 from northrouter_billing.models import (
@@ -632,6 +632,29 @@ async def test_members_and_unverified_addresses_cannot_buy(stripe_on: None, db: 
         )
         assert refused.status_code == 403
     assert not fake.posts("/v1/checkout/sessions")
+
+
+@pytest.mark.asyncio
+async def test_a_suspended_organization_cannot_buy_until_it_is_active_again(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    org = await NorthRouterBillingAdapter(db, current_settings()).ensure_org(org_id)
+    org.status = "suspended"
+    await db.commit()
+    async with await _signed_in(db, owner, fake) as client:
+        config = (await client.get(f"{BASE}/me/config")).json()
+        assert config["can_purchase"] is False and config["purchase_blocked_reason"] == "suspended"
+        refused = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "k" * 16}
+        )
+        assert refused.status_code == 403 and "suspended" in refused.json()["detail"]
+        assert not fake.posts("/v1/checkout/sessions")
+
+        org.status = "active"
+        await db.commit()
+        assert (await client.get(f"{BASE}/me/config")).json()["can_purchase"] is True
+        await _buy(client, "10", key="k" * 16)
 
 
 @pytest.mark.asyncio
