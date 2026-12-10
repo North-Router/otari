@@ -23,7 +23,16 @@ from gateway.exceptions.organizations_exceptions import NotAuthorizedError
 from gateway.models.tenancy import MANAGEMENT_ROLES
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
-from northrouter_billing.fx import FxRateRejectedError, currencies_in_use, latest_rate, rate_view, record_rate
+from northrouter_billing import notifications
+from northrouter_billing.fx import (
+    FxRateRejectedError,
+    _utc,
+    currencies_in_use,
+    is_stale,
+    latest_rate,
+    rate_view,
+    record_rate,
+)
 from northrouter_billing.grants import LOT_GRANT_REF_PREFIX
 from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrPriceCurrency, _money
 from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX
@@ -424,10 +433,51 @@ async def refresh_exchange_rates(
             logger.warning("Exchange rates refreshed from the fallback %s", source)
         return {"rates": refreshed, "source": source, "failures": failures}
     logger.error("Exchange-rate refresh failed from every source; the stored rates stay in use")
+    await _alert_rates_failing(db, currencies, failures, settings)
     raise HTTPException(
         status_code=502,
         detail="; ".join(f"{failure['source']}: {failure['error']}" for failure in failures),
     )
+
+
+async def _alert_rates_failing(
+    db: AsyncSession, currencies: list[str], failures: list[dict[str, str]], settings: BillingSettings
+) -> None:
+    """Tell the operator once a currency's rate is stale or missing and no source can refresh it.
+
+    Keyed by the rate row and when it was last confirmed, so a run of failed
+    refreshes alerts once per stale rate, not every 30 minutes.
+    """
+    now = datetime.now(UTC)
+    errors = [f"{failure['source']}: {failure['error']}" for failure in failures]
+    for currency in currencies:
+        rate = await latest_rate(db, currency)
+        if rate is None:
+            key, state = f"fx-missing:{currency}:{now.date().isoformat()}", "No rate is stored"
+        elif is_stale(rate, now, settings):
+            confirmed = _utc(rate.confirmed_at)
+            key, state = (
+                f"fx-stale:{currency}:{rate.id}:{confirmed.isoformat()}",
+                f"Last confirmed {confirmed.isoformat()}",
+            )
+        else:
+            continue
+        await notifications.alert_operator(
+            db,
+            key=key,
+            title=f"The {currency} exchange rate cannot be refreshed",
+            lines=[
+                state,
+                f"New calls priced in {currency} are refused {settings.fx_refuse_after_hours} hours after",
+                "the last confirmation.",
+                "",
+                *errors,
+                "",
+                "If the rate really moved more than the change limit, store it with",
+                'POST /fx/refresh {"accept_change": true}.',
+            ],
+        )
+    await db.commit()
 
 
 @credit_router.get("/price-currencies")

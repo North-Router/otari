@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
+from northrouter_billing import notifications
 from northrouter_billing.adapter import NorthRouterBillingAdapter, _utc, insert_if_absent, lock_org
 from northrouter_billing.grants import GrantRejected, apply_grant, apply_status
 from northrouter_billing.models import (
@@ -378,6 +379,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         problem = "paid session has no payment"
     if problem is not None or credits is None or organization_id is None or payment_intent is None:
         logger.error("Stripe checkout %s was not credited: %s", session_id, problem)
+        await _alert_not_credited(db, session, problem or "the session does not add up")
         return FulfilOutcome("rejected", credits=credits, detail=problem)
     assert isinstance(total, int) and isinstance(subtotal, int)
 
@@ -385,6 +387,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
     except OrganizationNotFoundError:
         logger.error("Stripe checkout %s names an organization that does not exist", session_id)
+        await _alert_not_credited(db, session, "organization does not exist")
         return FulfilOutcome("rejected", credits=credits, detail="organization does not exist")
     await lock_org(db, org.id)
     try:
@@ -400,6 +403,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         )
     except GrantRejected as exc:
         logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
+        await _alert_not_credited(db, session, exc.detail)
         return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
     # Recorded only once the credits are in, so a refund or dispute never reverses credits never granted.
     await insert_if_absent(
@@ -428,7 +432,35 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     await db.refresh(org)
     if result["granted"]:
         logger.info("Stripe checkout %s credited %s to organization %s", session_id, credits, organization_id)
+        await notifications.enqueue(
+            db,
+            kind=notifications.CREDITS_ADDED,
+            dedupe_key=f"{notifications.CREDITS_ADDED}:{session_id}",
+            org_id=org.id,
+            payload={"credits": str(credits), "balance": str(_money(org.balance)), "checkout_session": session_id},
+        )
     return FulfilOutcome("paid", credits=credits, balance_after=_money(org.balance), granted=bool(result["granted"]))
+
+
+async def _alert_not_credited(db: AsyncSession, session: Mapping[str, Any], problem: str) -> None:
+    """Tell the operator a customer paid and got no credits: Stripe is answered 200 and never retries."""
+    session_id = object_id(session) or "unknown"
+    metadata = session.get("metadata") or {}
+    await notifications.alert_operator(
+        db,
+        key=f"not-credited:{session_id}",
+        title="A paid purchase was not credited",
+        lines=[
+            f"Checkout Session: {session_id}",
+            f"PaymentIntent: {object_id(session.get('payment_intent')) or 'none'}",
+            f"Organization: {metadata.get('organization_id') if isinstance(metadata, Mapping) else 'unknown'}",
+            f"Amount before tax: {session.get('amount_subtotal')} {str(session.get('currency') or '').upper()}",
+            f"Why: {problem}",
+            "",
+            "The customer was charged. Find the payment in the Stripe Dashboard, then grant the credits",
+            "with POST /orgs/{organization_id}/grants or refund it in Stripe.",
+        ],
+    )
 
 
 async def payment_for(
@@ -589,6 +621,24 @@ async def apply_dispute(
         applied, _ = await apply_status(
             db, org, status="suspended", reason=status_reason, effective_at=when, principal=PRINCIPAL
         )
+        if withdrawn:
+            await notifications.alert_operator(
+                db,
+                key=f"dispute:{dispute_id}:withdrawn",
+                title="A purchase was disputed",
+                lines=[
+                    f"Dispute: {dispute_id}",
+                    f"PaymentIntent: {payment_intent}",
+                    f"Organization: {org.otari_org_id}",
+                    f"Disputed amount: {amount} (minor units)",
+                    f"Credits removed: {-_money(taken.amount) if taken is not None else 0}",
+                    f"Organization suspended: {'yes' if applied else 'no, a newer status decision stands'}",
+                    "",
+                    "Respond to the dispute in the Stripe Dashboard. If it is won, the credits are restored and",
+                    "the suspension lifted automatically. If it is lost, the organization stays suspended until",
+                    "an operator reactivates it.",
+                ],
+            )
         logger.error(
             "Stripe dispute %s on organization %s: credits removed, suspension %s",
             dispute_id,

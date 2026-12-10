@@ -12,12 +12,14 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
     Uuid,
     text,
+    true,
 )
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -33,6 +35,12 @@ PAID_IN_TYPES = ("grant", "refund")
 ORG_STATUSES = ("active", "suspended")
 MODEL_CATEGORIES = ("text", "vision", "embedding", "audio", "other")
 STRIPE_EVENT_OUTCOMES = ("applied", "ignored", "failed")
+# Mail owners and admins of an organization get, each of which a person may opt out of.
+CUSTOMER_NOTIFICATION_KINDS = ("credits_added", "low_balance", "credits_exhausted")
+# Mail to the addresses in NORTHROUTER_OPERATOR_ALERT_EMAILS.
+OPERATOR_NOTIFICATION_KIND = "operator_alert"
+NOTIFICATION_KINDS = (*CUSTOMER_NOTIFICATION_KINDS, OPERATOR_NOTIFICATION_KIND)
+NOTIFICATION_STATES = ("pending", "sent", "skipped", "failed")
 
 
 def _money(value: Any) -> Decimal:
@@ -107,6 +115,11 @@ class NrOrg(BillingBase):
     )
     ever_paid_model_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     categories_used: Mapped[str] = mapped_column(String(128), nullable=False, server_default=text("'[]'"))
+    low_balance_threshold: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    """Credits at or below which owners and admins are told the balance is low; ``None`` for the default."""
+    # Each mail goes out once per crossing: sending disarms it, and the balance rising back above re-arms it.
+    low_balance_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    exhausted_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
 
     __table_args__ = (CheckConstraint(_in_list("status", ORG_STATUSES), name="ck_nr_orgs_status"),)
 
@@ -386,3 +399,46 @@ class NrStripePayment(BillingBase):
     )
 
     __table_args__ = (Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),)
+
+
+class NrNotification(BillingBase):
+    """One mail owed, written in the transaction that caused it and sent later by the sweep.
+
+    ``dedupe_key`` makes a cause write its row once however often it runs: a
+    purchase's confirmation is keyed by its Checkout Session, a crossing by the
+    ledger entry that crossed. Recipients are worked out when the mail is sent,
+    so someone who opted out or left meanwhile is not written to.
+    """
+
+    __tablename__ = "nr_notifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", NOTIFICATION_KINDS), name="ck_nr_notifications_kind"),
+        CheckConstraint(_in_list("state", NOTIFICATION_STATES), name="ck_nr_notifications_state"),
+        Index("ix_nr_notifications_state_created", "state", "created_at"),
+    )
+
+
+class NrNotificationOptOut(BillingBase):
+    """A person who does not want one kind of billing mail, for every organization they manage."""
+
+    __tablename__ = "nr_notification_opt_outs"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", CUSTOMER_NOTIFICATION_KINDS), name="ck_nr_notification_opt_outs_kind"),
+    )

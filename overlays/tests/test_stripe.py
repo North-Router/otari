@@ -40,6 +40,7 @@ from northrouter_billing.grants import apply_grant
 from northrouter_billing.models import (
     NrGrantEvent,
     NrLedgerEntry,
+    NrNotification,
     NrOrg,
     NrStripeCheckout,
     NrStripeEvent,
@@ -695,6 +696,13 @@ async def test_returning_from_a_paid_checkout_credits_once_and_never_the_tax(
     assert len(grants) == 1 and grants[0].description == "Credit purchase (Stripe)"
     payment = await db.get(NrStripePayment, session_id)
     assert payment is not None and payment.amount_total_minor == 5650 and payment.credits_granted == Decimal("50")
+    [added] = (await db.scalars(select(NrNotification).where(NrNotification.kind == "credits_added"))).all()
+    assert added.dedupe_key == f"credits_added:{session_id}"
+    assert json.loads(added.payload_json) == {
+        "credits": "50.000000",
+        "balance": "50.000000",
+        "checkout_session": session_id,
+    }
 
 
 @pytest.mark.asyncio
@@ -759,6 +767,10 @@ async def test_a_rejected_grant_records_no_payment_for_a_refund_to_reverse(
 
         refund_event = fake.event("refund.created", fake.refund(session_id, 2500))
         assert (await _deliver(client, refund_event)).status_code == 200
+    alert = await db.scalar(
+        select(NrNotification).where(NrNotification.dedupe_key == f"operator:not-credited:{session_id}")
+    )
+    assert alert is not None and json.loads(alert.payload_json)["title"] == "A paid purchase was not credited"
     recorded = await db.get(NrStripeEvent, refund_event["id"], populate_existing=True)
     assert recorded is not None and recorded.detail == "refund is not for a North Router credit purchase"
     assert await _balance(db, org_id) == Decimal("1"), "the refund takes back nothing that was never granted"
@@ -943,6 +955,9 @@ async def test_a_dispute_removes_the_credits_and_suspends_until_funds_are_reinst
     assert await _balance(db, org_id) == Decimal("30")
     payment = await db.get(NrStripePayment, session_id, populate_existing=True)
     assert payment is not None and not payment.disputed and payment.credits_reversed == Decimal("0")
+    [alert] = (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+    assert alert.dedupe_key == f"operator:dispute:{dispute['id']}:withdrawn"
+    assert "Credits removed: 30.000000" in json.loads(alert.payload_json)["lines"]
 
 
 @pytest.mark.asyncio
@@ -1074,6 +1089,15 @@ async def test_reconcile_credits_what_the_webhook_missed_and_reports_drift(
         }
     ]
     assert refund["id"] in {entry.source_ref for entry in (await db.scalars(select(NrGrantEvent))).all()}
+    alert = await db.scalar(
+        select(NrNotification).where(NrNotification.dedupe_key.startswith(f"operator:drift:{missed}:"))
+    )
+    assert alert is not None and json.loads(alert.payload_json)["title"] == "Credits and Stripe disagree"
+    # Drift found again on the next run is the same alert, not a new one.
+    assert (
+        await db.scalar(select(func.count()).select_from(NrNotification).where(NrNotification.kind == "operator_alert"))
+        == 1
+    )
 
 
 # PostgreSQL

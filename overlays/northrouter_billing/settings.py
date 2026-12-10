@@ -26,6 +26,10 @@ DEFAULT_FX_MAX_CHANGE_PERCENT = Decimal("5")
 MAX_FX_MAX_CHANGE_PERCENT = Decimal("50")
 FX_FALLBACK_BANK_OF_CANADA = "bank_of_canada"
 FX_FALLBACKS = (FX_FALLBACK_BANK_OF_CANADA, "none")
+# Credits at or below which owners and admins are told the balance is low, unless their organization sets its own.
+DEFAULT_LOW_BALANCE_THRESHOLD = Decimal("5")
+MAX_OPERATOR_ALERT_EMAILS = 10
+_EMAIL = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
 # The Stripe API version the FX Quotes call pins. FX Quotes is a preview API, so
 # only a preview version serves it; confirm the current one before changing this.
 DEFAULT_FX_STRIPE_API_VERSION = "2026-11-18.preview"
@@ -92,6 +96,10 @@ class BillingSettings:
     stripe_invoice_creation: bool = True
     stripe_tax_code: str | None = None
     """The Stripe product tax code for credits, or ``None`` for the account's default."""
+    low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
+    """The low-balance threshold, in credits, of an organization that has not set its own."""
+    operator_alert_emails: tuple[str, ...] = ()
+    """Where billing alerts for the operator go: payments not credited, disputes, drift, rates gone stale."""
 
     @property
     def stripe_livemode(self) -> bool:
@@ -120,7 +128,9 @@ class BillingSettings:
             f"stripe_webhook_secrets=<{len(self.stripe_webhook_secrets)} hidden>, "
             f"stripe_purchases_switch={self.stripe_purchases_switch}, "
             f"stripe_automatic_tax={self.stripe_automatic_tax}, "
-            f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r})"
+            f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r}, "
+            f"low_balance_default={self.low_balance_default}, "
+            f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>)"
         )
 
 
@@ -304,6 +314,22 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     if tax_code is not None and not re.fullmatch(r"txcd_\d{8}", tax_code):
         raise ValueError("NORTHROUTER_STRIPE_TAX_CODE must be a Stripe tax code (txcd_ and eight digits)")
 
+    low_balance_default = _decimal(env, "NORTHROUTER_LOW_BALANCE_DEFAULT", DEFAULT_LOW_BALANCE_THRESHOLD)
+    if low_balance_default < 0 or low_balance_default > MONEY_MAX:
+        raise ValueError("NORTHROUTER_LOW_BALANCE_DEFAULT must not be negative")
+    alert_emails = tuple(
+        dict.fromkeys(
+            address.strip().lower()
+            for address in env.get("NORTHROUTER_OPERATOR_ALERT_EMAILS", "").split(",")
+            if address.strip()
+        )
+    )
+    if len(alert_emails) > MAX_OPERATOR_ALERT_EMAILS or not all(_EMAIL.match(address) for address in alert_emails):
+        raise ValueError(
+            f"NORTHROUTER_OPERATOR_ALERT_EMAILS must be up to {MAX_OPERATOR_ALERT_EMAILS} "
+            "comma-separated email addresses"
+        )
+
     client_id = env.get("NORTHROUTER_BILLING_OAUTH_CLIENT_ID", "").strip() or None
     return BillingSettings(
         service_tokens=tokens,
@@ -331,6 +357,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         stripe_automatic_tax=_flag(env, "NORTHROUTER_STRIPE_AUTOMATIC_TAX", True),
         stripe_invoice_creation=_flag(env, "NORTHROUTER_STRIPE_INVOICE_CREATION", True),
         stripe_tax_code=tax_code,
+        low_balance_default=low_balance_default,
+        operator_alert_emails=alert_emails,
     )
 
 

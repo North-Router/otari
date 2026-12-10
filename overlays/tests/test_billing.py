@@ -961,6 +961,7 @@ async def test_me_account_reports_balance_and_held_for_owner_and_admin(db: Async
         "held": "12.500000",
         "available": "87.500000",
         "currency": "CAD",
+        "low_balance_threshold": "5.000000",
     }
     assert await get_my_account(owner, db) == expected
     assert await get_my_account(admin, db) == expected

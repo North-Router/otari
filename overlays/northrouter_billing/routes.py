@@ -50,6 +50,7 @@ from northrouter_billing.models import (
     NrOrg,
     _money,
 )
+from northrouter_billing.notifications import threshold_for
 from northrouter_billing.settings import CREDIT_CURRENCY, MASTER, BillingSettings, current_settings
 
 billing_router = APIRouter(prefix="/nr/billing", tags=["NorthRouter billing"])
@@ -564,6 +565,8 @@ async def get_my_account(
         "held": str(held),
         "available": str(_money(balance - held)),
         "currency": CREDIT_CURRENCY,
+        # For the dashboard's low-balance banner: the same line the low-balance mail uses.
+        "low_balance_threshold": str(threshold_for(org, current_settings())),
     }
     credit = await _free_credit(db, org.id, datetime.now(UTC))
     if _money(credit["balance"]) > 0:

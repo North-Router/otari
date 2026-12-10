@@ -220,6 +220,13 @@ async def post_ledger(
         org_in_session = await session.get(NrOrg, org_id)
         if org_in_session is not None:
             await session.refresh(org_in_session)
+            # Imported here: notifications builds on this module's helpers.
+            from northrouter_billing.notifications import balance_changed
+
+            after = _money(org_in_session.balance)
+            await balance_changed(
+                session, org_id=org_id, before=_money(after - delta), after=after, cause=f"{entry_type}:{ref}"
+            )
     return True
 
 
