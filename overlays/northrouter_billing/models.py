@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     text,
@@ -316,6 +317,8 @@ class NrStripeCheckout(BillingBase):
 
     The confirm route checks a session against this row before asking Stripe, and
     the per-user and per-organization creation limits count these rows.
+    ``client_key`` is the dashboard's key for the attempt: a retry under it gets
+    this session back without asking Stripe again.
     """
 
     __tablename__ = "nr_stripe_checkouts"
@@ -323,14 +326,17 @@ class NrStripeCheckout(BillingBase):
     session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    client_key: Mapped[str] = mapped_column(String(128), nullable=False)
     credits: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
     amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
+        UniqueConstraint("org_id", "user_id", "client_key", name="uq_nr_stripe_checkouts_client_key"),
         Index("ix_nr_stripe_checkouts_org_created", "org_id", "created_at"),
         Index("ix_nr_stripe_checkouts_user_created", "user_id", "created_at"),
     )

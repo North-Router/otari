@@ -21,9 +21,10 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+import northrouter_billing.purchases as purchases_module
 import northrouter_billing.stripe_client as stripe_client_module
 from conftest import SERVICE_TOKEN, configure_from_environment, seed_tenancy_org
 from gateway.api.deps import get_config, get_db
@@ -522,9 +523,81 @@ async def test_a_double_click_makes_one_session_and_a_second_purchase_reuses_the
         second = await _buy(client, "100")
     assert first["id"] == again["id"]
     assert different.status_code == 409
+    assert "different amount" in different.json()["detail"]
     assert second["id"] != first["id"]
     assert len(fake.customers) == 1
     assert len((await db.scalars(select(NrStripeCheckout))).all()) == 2
+
+
+class _Later(datetime):
+    """``datetime`` with the clock moved on, as a retry seconds or minutes later sees it."""
+
+    shift = timedelta(0)
+
+    @classmethod
+    def now(cls, tz: Any = None) -> "_Later":
+        return super().now(tz) + cls.shift
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_delay_gets_the_same_session_without_asking_stripe_again(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _org_id, owner = await _owner(db)
+    monkeypatch.setattr(purchases_module, "datetime", _Later)
+    async with await _signed_in(db, owner, fake) as client:
+        first = await _buy(client, "10", key="retry-key-123")
+        # Stripe would refuse the key now: the request's expiry time has moved on with the clock.
+        monkeypatch.setattr(_Later, "shift", timedelta(seconds=5))
+        again = await _buy(client, "10", key="retry-key-123")
+        monkeypatch.setattr(_Later, "shift", timedelta(minutes=20))
+        later = await _buy(client, "10", key="retry-key-123")
+    assert first == again == later
+    assert len(fake.posts("/v1/checkout/sessions")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_key_is_refused_once_its_session_has_expired_or_been_paid(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        expiring = await _buy(client, "10", key="expiring-key-1")
+        row = await db.get(NrStripeCheckout, expiring["id"])
+        assert row is not None
+        row.expires_at = datetime.now(UTC) + timedelta(minutes=1)
+        await db.commit()
+        expired = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "expiring-key-1"}
+        )
+
+        paid = await _buy(client, "10", key="paid-key-0001")
+        fake.pay(paid["id"])
+        assert (await client.get(f"{BASE}/me/checkout-sessions/{paid['id']}")).json()["status"] == "paid"
+        repeat = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "paid-key-0001"}
+        )
+    assert expired.status_code == 409 and "expired" in expired.json()["detail"]
+    assert repeat.status_code == 409 and "already paid" in repeat.json()["detail"]
+    assert len(fake.posts("/v1/checkout/sessions")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_key_stripe_still_holds_for_a_request_in_flight_is_a_409(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        # The first request under this key reached Stripe but has not recorded its session yet.
+        await _buy(client, "10", key="in-flight-key")
+        await db.execute(delete(NrStripeCheckout))
+        await db.commit()
+        fake.idempotent = {key: ({}, body) for key, (_form, body) in fake.idempotent.items()}
+        response = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "in-flight-key"}
+        )
+    assert response.status_code == 409
+    assert "already being started" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
