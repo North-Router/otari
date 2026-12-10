@@ -82,6 +82,9 @@ overlay suite proves nothing moved before any Stripe code arrives.
 | `NORTHROUTER_TOOL_PRICE_CURRENCY` | Price currency of gateway-run tools. `USD`. |
 | `NORTHROUTER_FX_MARGIN_PERCENT` | Added to Stripe's base rate, shown to customers when non-zero. `0`. |
 | `NORTHROUTER_FX_MAX_AGE_MINUTES` | Past this, the newest rate is still used but flagged stale and alerted. `90`: two missed 30-minute refreshes in a row. |
+| `NORTHROUTER_FX_REFUSE_AFTER_HOURS` | Past this, the newest rate is no longer applied to new calls; they are refused until a refresh lands. A served call is still charged. `24`. |
+| `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves further than this from the stored one is not stored without `accept_change`. `5`. |
+| `NORTHROUTER_FX_FALLBACK` | `bank_of_canada` (default) or `none`: where a refresh turns when Stripe fails or its rate is refused. |
 | `NORTHROUTER_FX_STRIPE_API_VERSION` | The preview `Stripe-Version` the FX call pins. |
 | `NORTHROUTER_MIN_AVAILABLE`, `NORTHROUTER_MAX_GRANT` | Renamed from the `_USD` names, which stay accepted as aliases. Now CAD credits. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. Default `config.ui_link("/billing")`. |
@@ -109,6 +112,10 @@ Source: `POST https://api.stripe.com/v1/fx_quotes` with `to_currency=cad`,
 over the gateway's HTTP client with the pinned preview version. **A preview API:**
 the response shape is pinned by a contract test and nothing outside `fx_source.py`
 knows the source. `POST /fx/refresh` (service token, cron every 30 minutes) calls it.
+If Stripe fails, or its base rate moved more than `NORTHROUTER_FX_MAX_CHANGE_PERCENT`
+from the stored one, the refresh falls back to the Bank of Canada's daily
+`FX{currency}CAD` (Valet API, no key), held to the same limit. An operator stores a
+real move with `{"accept_change": true}`.
 
 Applying: `hold`, `release_hold` and `charge` read the newest stored rate per
 currency; no network on the request path. `charge` converts the tool share at the
@@ -116,7 +123,9 @@ tool currency and the model share at the provider's. Amounts are quantized to si
 places, half up. A CAD-priced provider converts at exactly 1 with no rate row.
 
 Failure: a stale rate is still applied, flagged in `/me/fx` and alerted. With no rate
-at all for a currency, `require_funds_on_deposit` and `hold` refuse calls priced in it.
+at all for a currency, or one older than `NORTHROUTER_FX_REFUSE_AFTER_HOURS`,
+`require_funds_on_deposit` and `hold` refuse calls priced in it; `charge` still converts
+a served call at the newest rate.
 
 Cutover: `scripts/convert_balances_to_cad.py` grants each organization
 `balance × (rate − 1)` under `fx-cutover:{org}` and scales live free-credit lots,
