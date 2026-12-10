@@ -60,6 +60,7 @@ RECONCILE_MAX_WINDOW = timedelta(days=90)
 RECONCILE_PAGES = 5
 PURCHASES_PAGE_MAX = 50
 _STRIPE_DOWN = "Stripe could not be reached. Try again in a moment."
+SUSPENDED_NO_PURCHASE = "This organization is suspended, so it cannot buy credits. Contact North Router support."
 _MINOR = Decimal("100")
 
 
@@ -133,7 +134,10 @@ async def create_checkout_session(
 ) -> dict[str, Any]:
     """Start a credit purchase on Stripe Checkout; the dashboard sends the browser to the returned ``url``."""
     stripe = _require_purchases(settings, client)
-    otari_org_id, _org, _role = await _caller_org(identity, db, manager=True)
+    otari_org_id, existing_org, _role = await _caller_org(identity, db, manager=True)
+    # It could not spend the credits, and a dispute's suspension must not be bought around.
+    if existing_org is not None and existing_org.status == "suspended":
+        raise HTTPException(status_code=403, detail=SUSPENDED_NO_PURCHASE)
     if identity.email_verified_at is None:
         raise HTTPException(status_code=403, detail="Verify your email address before buying credits.")
     billing_url = _billing_url(settings, config)
