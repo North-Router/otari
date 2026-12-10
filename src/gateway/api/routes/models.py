@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from gateway.api.deps import (
     get_config,
     get_db,
     get_session_identity,
+    refuse_access_tokens,
     require_deployment_operator,
     verify_catalog_reader,
 )
@@ -63,6 +64,7 @@ from gateway.services.model_catalog_service import (
 from gateway.services.model_discovery_service import (
     background_discovery_enabled,
     discover_models_with_status,
+    discovery_would_dial,
     get_model_cache,
 )
 from gateway.services.pricing_service import latest_price_version
@@ -390,6 +392,7 @@ async def _free_tier_only(
 # that is accepted, and such a model is still listed by GET /api/v1/models.
 @operator_router.get("/models/discoverable")
 async def list_discoverable_models(
+    request: Request,
     config: Annotated[GatewayConfig, Depends(get_config)],
     hosted: HostedProviderServiceDep,
     refresh: Annotated[
@@ -413,8 +416,14 @@ async def list_discoverable_models(
     the call does not wait on a slow or unreachable provider. Each provider
     carries the ``checked_at`` its result was produced at; a null one has not been
     dialed yet. Pass ``refresh=true`` to force a live re-dial of every provider.
+    An access token may not: it is refused on ``refresh=true``, on a configuration
+    that dials on every read (``model_cache_ttl_seconds`` 0 or ``model_discovery``
+    off), and on a provider the cache holds nothing for yet, since reading the
+    cache never covers the cost of those.
     """
     serve_stale = background_discovery_enabled(config) and not refresh
+    if await discovery_would_dial(config, hosted=hosted.discovery_dials, refresh=refresh):
+        refuse_access_tokens(request)
     discoveries = await discover_models_with_status(
         config, hosted=hosted.discovery_dials, serve_stale=serve_stale, force=refresh
     )

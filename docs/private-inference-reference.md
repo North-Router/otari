@@ -3,7 +3,7 @@
 The rules of Otari's Tinfoil relay: its endpoints, the headers it reads, how a
 request is held and charged, the attestation it records, and what each refusal
 means. [Private inference with Tinfoil](private-inference-with-tinfoil.md) sets
-it up, and [Private Inference](privacy/private-inference.md) explains what it
+it up, and [Private inference](privacy/private-inference.md) explains what it
 protects.
 
 ## Endpoints
@@ -130,7 +130,11 @@ fails the check is not sent.
 `GET /api/v1/usage` returns the attestation as `enclave_attestation`, on each
 request whose answer came back encrypted to the client, since only that proves
 the enclave received an encrypted request. **Activity** marks those requests
-**TEE**.
+**TEE**. In **Traces**, a session's tree marks them **TEE** too, **At a glance**
+counts them, and the sessions list marks a session that has one. A session
+detail reads at most its earliest 5,000 spans and says when it was cut, so a
+private request past that point is marked in the sessions list but not in the
+tree or **At a glance**.
 
 | Field | Meaning |
 | --- | --- |

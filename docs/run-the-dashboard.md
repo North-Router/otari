@@ -139,12 +139,15 @@ someone else:
 
 1. Make sure their account is active, has a password and an email address it
    verified by email (not one an organization supplied through a passed-on link), and is not
-   blocked.
+   blocked. A candidate with no password sets one in **Account settings** first,
+   unless they sign in through Google, GitHub or an organization's own
+   connection, which cannot be given a password; pick someone else in that case.
+   An account that signs in through a provider and already holds a password can
+   take the role.
 2. On **Accounts**, choose **Make operator** from the menu on their row if they
    are not an operator yet.
 3. Signed in as the bootstrap operator, click **Make bootstrap operator** on
-   their row, enter your current password, and confirm. An account with no
-   password sets one in **Account settings** first, or uses the command below.
+   their row, enter your current password, and confirm.
 
    Or, wherever the master key is at hand, run:
 
@@ -208,7 +211,7 @@ You can add several; one serves at a time. The first one added serves, and the
 **Serving** switch moves it. With no router serving, no model is picked. See
 [Subagent routers](routing.md#subagent-routers).
 
-### Web search and Code execution pricing
+### Web search and code execution pricing
 
 **Web search** lists the search tools and the fetch tools (`builtin_fetch`
 first), each with its key's last four characters and its price per call. Each
@@ -275,6 +278,11 @@ their account, switches their key off. A key that is switched off or has
 expired stays that way: asked again, the page issues a new one. No key is
 issued to someone whose user an operator deleted.
 
+Where the deployment sets `max_api_key_lifetime_days` (see
+[Configuration](configuration.md)), the key expires at that limit, the latest
+date it allows, and the page says when. Asking again for a key that still works
+gives it a new secret and keeps its expiry.
+
 **I'll do this later** retires the page for that workspace (for a member, for
 that member) and lands on the dashboard; it does not come back. Reloading in
 the middle resumes where the server and the browser know the place: at the
@@ -296,11 +304,14 @@ the gateway refuses both. The signup form also needs [mail](configuration.md#mai
 to send a verification link; Google and GitHub sign-in do not. Setup for each
 sign-in method is in [Sign-in and accounts](sign-in.md).
 
-With `terms_url` set, the signup page asks the person to accept the terms
-first, and so does the invitation page before "Accept and sign in with a
-provider instead". With `privacy_url` set too, the box links the privacy policy
-beside the terms. A provider sign-in that would create an account without
-them stops on the return page, asks for the terms, and starts the sign-in again.
+With `terms_url` set, the signup page, the sign-in page's provider buttons and
+the invitation page carry a notice under the button that pressing it accepts
+the terms, with a link to them. On the invitation page it belongs to the form
+that sets a first password: an existing account accepting an invitation just
+signs in, so that page shows none. With `privacy_url` set too, the notice links
+the privacy policy beside the terms. A provider sign-in that would create an
+account without them stops on the return page, which shows the notice beside a
+button that starts the sign-in again.
 
 Mail is optional: when an invitation email does not go out, the inviter gets
 the accept link to share. See [Mail](configuration.md#mail).
