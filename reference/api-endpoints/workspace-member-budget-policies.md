@@ -1,0 +1,17 @@
+# Workspace member budget policies
+
+{% openapi-operation spec="otari-openapi-spec-preview" path="/api/v1/workspaces/{workspace_id}/member-budget-policies" method="get" %}
+[OpenAPI otari-openapi-spec-preview](https://raw.githubusercontent.com/North-Router/otari/gitbook-docs-preview/api/openapi.json)
+{% endopenapi-operation %}
+
+{% openapi-operation spec="otari-openapi-spec-preview" path="/api/v1/workspaces/{workspace_id}/member-budget-policies" method="post" %}
+[OpenAPI otari-openapi-spec-preview](https://raw.githubusercontent.com/North-Router/otari/gitbook-docs-preview/api/openapi.json)
+{% endopenapi-operation %}
+
+{% openapi-operation spec="otari-openapi-spec-preview" path="/api/v1/workspaces/{workspace_id}/member-budget-policies/{default_id}" method="patch" %}
+[OpenAPI otari-openapi-spec-preview](https://raw.githubusercontent.com/North-Router/otari/gitbook-docs-preview/api/openapi.json)
+{% endopenapi-operation %}
+
+{% openapi-operation spec="otari-openapi-spec-preview" path="/api/v1/workspaces/{workspace_id}/member-budget-policies/{default_id}" method="delete" %}
+[OpenAPI otari-openapi-spec-preview](https://raw.githubusercontent.com/North-Router/otari/gitbook-docs-preview/api/openapi.json)
+{% endopenapi-operation %}
