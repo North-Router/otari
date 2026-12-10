@@ -563,6 +563,27 @@ async def test_exchange_rates_show_source_age_and_provider_currencies(db: AsyncS
 
 
 @pytest.mark.asyncio
+async def test_a_free_credit_grant_in_my_ledger_says_when_its_lot_expires(db: AsyncSession) -> None:
+    org_id, owner, _workspace, _key = await seed_tenancy_org(db, role="owner")
+    expires = (datetime.now(UTC) + timedelta(days=90)).replace(microsecond=0)
+    for key, scope, expires_at in (("paid", "general", None), ("welcome", "starter", expires)):
+        await grant_funds(
+            org_id,
+            GrantRequest(amount="5", idempotency_key=key, reason=key, scope=scope, expires_at=expires_at),
+            db,
+            "service",
+            current_settings(),
+        )
+    await db.commit()
+    async with await _signed_in(db, owner) as client:
+        rows = (await client.get("/api/v1/nr/billing/me/ledger")).json()["data"]
+    assert {row["description"]: row["expires_at"] for row in rows} == {
+        "paid": None,
+        "welcome": expires.isoformat(),
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("usd_pricing")
 async def test_my_ledger_is_for_managers_and_funding_leaves_out_spending(db: AsyncSession) -> None:
     await _store_rate(db)

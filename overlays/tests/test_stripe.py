@@ -44,7 +44,7 @@ from northrouter_billing.models import (
     NrStripePayment,
 )
 from northrouter_billing.purchases import fulfil_session
-from northrouter_billing.routes import billing_router
+from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
 from northrouter_billing.settings import current_settings, load_settings
 from northrouter_billing.stripe_client import StripeClient, StripeError, encode_form
 from northrouter_billing.stripe_routes import SignatureError, stripe_client, stripe_router, verify_signature
@@ -141,13 +141,14 @@ class FakeStripe:
 
     def _view_session(self, session: dict[str, Any], query: dict[str, str]) -> dict[str, Any]:
         view = dict(session)
-        expands = {value for name, value in query.items() if name.startswith("expand[")}
-        if "data.payment_intent.latest_charge" in expands and view["payment_intent"]:
+        # A list expands ``data.x`` where a retrieve expands ``x``.
+        expands = {value.removeprefix("data.") for name, value in query.items() if name.startswith("expand[")}
+        if "payment_intent.latest_charge" in expands and view["payment_intent"]:
             charge = next(
                 (row for row in self.charges.values() if row["payment_intent"] == view["payment_intent"]), None
             )
             view["payment_intent"] = {"id": view["payment_intent"], "latest_charge": charge}
-        if "data.invoice" in expands and view.get("invoice"):
+        if "invoice" in expands and view.get("invoice"):
             view["invoice"] = {
                 "id": view["invoice"],
                 "number": "NR-0001",
@@ -873,6 +874,46 @@ async def test_purchases_are_read_from_stripe_with_receipt_invoice_and_refund_st
     assert row["credits"] == "50.00" and row["currency"] == "CAD"
     assert row["receipt_url"].startswith("https://pay.stripe.test/receipts/")
     assert row["invoice_pdf"].endswith(".pdf") and row["invoice_number"] == "NR-0001"
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_in_credit_activity_opens_its_receipt_and_invoice_from_stripe(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, _owner_user, client, session_id = await _paid_purchase(db, fake, amount="50")
+    await grant_funds(
+        org_id,
+        GrantRequest(amount="5", idempotency_key="goodwill", reason="Goodwill"),
+        db,
+        "service",
+        current_settings(),
+    )
+    await db.commit()
+    async with aclosing(client):
+        rows = (await client.get(f"{BASE}/me/ledger")).json()["data"]
+        assert {row["description"]: row["purchase_id"] for row in rows} == {
+            "Credit purchase (Stripe)": session_id,
+            "Goodwill": None,
+        }
+        receipt = await client.get(f"{BASE}/me/purchases/{session_id}/receipt")
+        invoice = await client.get(f"{BASE}/me/purchases/{session_id}/invoice")
+        assert receipt.status_code == 302 and receipt.headers["location"] == fake.charge_for(session_id)["receipt_url"]
+        assert invoice.status_code == 302 and invoice.headers["location"].endswith(".pdf")
+        assert receipt.headers["cache-control"] == "no-store"
+
+        fake.sessions[session_id]["invoice"] = None
+        missing = await client.get(f"{BASE}/me/purchases/{session_id}/invoice")
+        assert missing.status_code == 404 and missing.text.startswith("No invoice was issued")
+        fake.fail_next.append(400)
+        down = await client.get(f"{BASE}/me/purchases/{session_id}/receipt")
+        assert down.status_code == 502 and "Stripe could not be reached" in down.text
+        assert (await client.get(f"{BASE}/me/purchases/cs_test_unknown/receipt")).status_code == 404
+        assert (await client.get(f"{BASE}/me/purchases/{session_id}/statement")).status_code == 422
+
+    _other_org, stranger = await _owner(db)
+    async with aclosing(await _signed_in(db, stranger, fake)) as other:
+        refused = await other.get(f"{BASE}/me/purchases/{session_id}/receipt")
+    assert refused.status_code == 404 and refused.text == "This purchase was not found."
 
 
 @pytest.mark.asyncio
