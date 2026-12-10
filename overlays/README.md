@@ -427,6 +427,20 @@ any refund the webhook missed, and reports `drift`: a paid purchase that was not
 credited, or credits removed that do not match the amount refunded. Drift is also
 logged as an error. `more` is true when the window held more than one pass reads.
 
+**No alerts for drift yet.** Until the notifications phase adds operator alert
+mail, drift appears only in the response and as an ERROR log line
+(`Stripe reconcile drift: ...`). A run that finds drift still answers `200`, so
+`curl -f` does not fail on it. Have the cron entry check the response, for
+example:
+
+```bash
+curl -fsS -X POST ... | jq -e '(.drift | length) == 0 and (.failures | length) == 0' >/dev/null \
+  || echo "Stripe reconcile found drift or failures" | mail -s "North Router reconcile" ops@...
+```
+
+or watch Otari's log for those lines. Otherwise a paid purchase that was never
+credited surfaces only when the customer asks.
+
 ### The Stripe key
 
 Use a restricted key with write access to Checkout Sessions and Customers, read
