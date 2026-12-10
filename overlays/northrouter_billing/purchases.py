@@ -387,6 +387,21 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         logger.error("Stripe checkout %s names an organization that does not exist", session_id)
         return FulfilOutcome("rejected", credits=credits, detail="organization does not exist")
     await lock_org(db, org.id)
+    try:
+        result = await apply_grant(
+            db,
+            organization_id=organization_id,
+            amount=credits,
+            idempotency_key=f"{PURCHASE_GRANT_PREFIX}{session_id}",
+            reason=PURCHASE_REASON,
+            principal=PRINCIPAL,
+            settings=settings,
+            source_ref=payment_intent,
+        )
+    except GrantRejected as exc:
+        logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
+        return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
+    # Recorded only once the credits are in, so a refund or dispute never reverses credits never granted.
     await insert_if_absent(
         db,
         NrStripePayment,
@@ -407,20 +422,6 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         },
         ["checkout_session_id"],
     )
-    try:
-        result = await apply_grant(
-            db,
-            organization_id=organization_id,
-            amount=credits,
-            idempotency_key=f"{PURCHASE_GRANT_PREFIX}{session_id}",
-            reason=PURCHASE_REASON,
-            principal=PRINCIPAL,
-            settings=settings,
-            source_ref=payment_intent,
-        )
-    except GrantRejected as exc:
-        logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
-        return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
     checkout = await db.get(NrStripeCheckout, session_id)
     if checkout is not None and checkout.fulfilled_at is None:
         checkout.fulfilled_at = datetime.now(UTC)
