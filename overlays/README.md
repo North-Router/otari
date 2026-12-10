@@ -34,7 +34,7 @@ NORTHROUTER_STRIPE_SECRET_KEY=rk_live_...       # needed to refresh exchange rat
 NORTHROUTER_PRICE_CURRENCY_DEFAULT=USD
 NORTHROUTER_TOOL_PRICE_CURRENCY=USD
 NORTHROUTER_FX_MARGIN_PERCENT=0
-NORTHROUTER_FX_MAX_AGE_MINUTES=60
+NORTHROUTER_FX_MAX_AGE_MINUTES=90
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
 NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
@@ -53,7 +53,7 @@ NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases de
 | `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | The currency a provider instance's prices are in unless `PUT /price-currencies/{provider}` says otherwise. Defaults to `USD`. |
 | `NORTHROUTER_TOOL_PRICE_CURRENCY` | The currency gateway-run tools (web search) are priced in. Defaults to `USD`. |
 | `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of Stripe's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
-| `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 60. |
+| `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 90: with the refresh every 30 minutes, two runs in a row have failed. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
@@ -324,9 +324,10 @@ the overlay converts each hold and each charge:
 `lock_duration=none`, which Stripe does not charge for) for every currency in
 use into CAD. It stores Stripe's `base_rate` (before Stripe's own FX fee) plus
 `NORTHROUTER_FX_MARGIN_PERCENT`. An unchanged rate only reconfirms the newest
-row, and a new row is written at least hourly. Run it every minute from cron,
-next to the hold sweep. Stripe failing answers `502` and the stored rates stay
-in use.
+row, and a new row is written at least hourly. Run it every 30 minutes from
+cron: the rate only feeds price estimates and the conversion of each call, and
+exchange rates don't move enough in half an hour to matter. Stripe failing
+answers `502` and the stored rates stay in use.
 
 FX Quotes is a Stripe preview API. Confirm the account can call it and which
 preview version to pin before relying on it.

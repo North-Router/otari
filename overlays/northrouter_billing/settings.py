@@ -16,7 +16,7 @@ DEFAULT_FREE_CREDIT_EXPIRY_DAYS = 365
 # What the balance and every ledger amount are counted in: 1 credit is one Canadian dollar.
 CREDIT_CURRENCY = "CAD"
 DEFAULT_PRICE_CURRENCY = "USD"
-DEFAULT_FX_MAX_AGE_MINUTES = 60
+DEFAULT_FX_MAX_AGE_MINUTES = 90
 MAX_FX_MARGIN_PERCENT = Decimal("10")
 # The Stripe API version the FX Quotes call pins. FX Quotes is a preview API, so
 # only a preview version serves it; confirm the current one before changing this.
