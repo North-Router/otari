@@ -92,12 +92,33 @@ def default_billing_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide valid overlay settings unless a test overrides them."""
     monkeypatch.setenv("NORTHROUTER_BILLING_OAUTH_CLIENT_ID", OAUTH_CLIENT_ID)
     monkeypatch.setenv("NORTHROUTER_BILLING_SERVICE_TOKEN", SERVICE_TOKEN)
+    # Price in credits' own currency unless a test says otherwise, so amounts pass
+    # through 1:1 and the tests that predate CAD credits need no exchange rate.
+    monkeypatch.setenv("NORTHROUTER_PRICE_CURRENCY_DEFAULT", "CAD")
+    monkeypatch.setenv("NORTHROUTER_TOOL_PRICE_CURRENCY", "CAD")
     for name in (
         "NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS",
         "NORTHROUTER_ORG_CONCURRENCY_LIMIT",
+        "NORTHROUTER_MIN_AVAILABLE",
         "NORTHROUTER_MIN_AVAILABLE_USD",
+        "NORTHROUTER_MAX_GRANT",
         "NORTHROUTER_MAX_GRANT_USD",
         "NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS",
+        "NORTHROUTER_STRIPE_SECRET_KEY",
+        "NORTHROUTER_FX_STRIPE_API_VERSION",
+        "NORTHROUTER_FX_MARGIN_PERCENT",
+        "NORTHROUTER_FX_MAX_AGE_MINUTES",
+        "NORTHROUTER_BILLING_URL",
+        "NORTHROUTER_STRIPE_API_VERSION",
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET",
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS",
+        "NORTHROUTER_STRIPE_PURCHASES_ENABLED",
+        "NORTHROUTER_STRIPE_AUTOMATIC_TAX",
+        "NORTHROUTER_STRIPE_INVOICE_CREATION",
+        "NORTHROUTER_STRIPE_TAX_CODE",
+        "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD",
+        "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD",
+        "NORTHROUTER_STRIPE_PRESETS_CAD",
         "OTARI_DEPLOYMENT_PAID_JOBS",
     ):
         monkeypatch.delenv(name, raising=False)

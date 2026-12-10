@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -22,12 +23,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 MONEY_SCALE = Decimal("0.000001")
+# Exchange rates keep more places than money, so a rate applied to a large amount stays exact to the cent.
+RATE_SCALE = Decimal("0.0000000001")
 # The largest magnitude ``Numeric(18, 6)`` holds.
 MONEY_MAX = Decimal("999999999999.999999")
 LEDGER_TYPES = ("grant", "consume", "hold", "release", "refund", "expire")
 PAID_IN_TYPES = ("grant", "refund")
 ORG_STATUSES = ("active", "suspended")
 MODEL_CATEGORIES = ("text", "vision", "embedding", "audio", "other")
+STRIPE_EVENT_OUTCOMES = ("applied", "ignored", "failed")
 
 
 def _money(value: Any) -> Decimal:
@@ -39,6 +43,15 @@ def _money(value: Any) -> Decimal:
     return amount.quantize(MONEY_SCALE, rounding=ROUND_HALF_UP)
 
 
+def _rate(value: Any) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, Decimal | int | str):
+        raise TypeError("Exchange rates must be Decimal, int, or decimal text")
+    rate = Decimal(value)
+    if not rate.is_finite() or rate <= 0:
+        raise ValueError("Exchange rates must be finite and positive")
+    return rate.quantize(RATE_SCALE, rounding=ROUND_HALF_UP)
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -48,13 +61,27 @@ def _in_list(column: str, values: tuple[str, ...]) -> str:
 
 
 class UsdAmount(TypeDecorator[Decimal]):
-    """Store USD as a fixed-scale NUMERIC and reject binary floating-point input."""
+    """Store money as a fixed-scale NUMERIC and reject binary floating-point input.
+
+    The name predates CAD credits: balances and ledger amounts are now CAD, and a
+    debit's provider-currency amount sits beside it in ``source_amount``.
+    """
 
     impl = Numeric(18, 6)
     cache_ok = True
 
     def process_bind_param(self, value: Any, dialect: Dialect) -> Decimal | None:
         return None if value is None else _money(value)
+
+
+class RateAmount(TypeDecorator[Decimal]):
+    """Store an exchange rate as a fixed-scale NUMERIC and reject binary floating-point input."""
+
+    impl = Numeric(20, 10)
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Decimal | None:
+        return None if value is None else _rate(value)
 
 
 class BillingBase(DeclarativeBase):
@@ -99,11 +126,23 @@ class NrLedgerEntry(BillingBase):
     description: Mapped[str | None] = mapped_column(String(500))
     metadata_json: Mapped[str | None] = mapped_column(String)
     scope: Mapped[str] = mapped_column(String(64), nullable=False, server_default="general")
+    # A debit's price-list amount and the rate that turned it into credits. On a charge
+    # whose parts are priced in different currencies, these describe the model's part
+    # and ``metadata_json`` carries every part.
+    source_amount: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    source_currency: Mapped[str | None] = mapped_column(String(3))
+    fx_rate: Mapped[Decimal | None] = mapped_column(RateAmount())
+    fx_rate_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    # What a charge was for, so spending can be summed without parsing metadata.
+    provider: Mapped[str | None] = mapped_column(String(128))
+    instance: Mapped[str | None] = mapped_column(String(128))
+    model: Mapped[str | None] = mapped_column(String(255))
 
     __table_args__ = (
         CheckConstraint(_in_list("type", LEDGER_TYPES), name="ck_nr_ledger_type"),
         UniqueConstraint("type", "ref", name="uq_nr_ledger_type_ref"),
         Index("ix_nr_ledger_org_created", "org_id", "created_at", "id"),
+        Index("ix_nr_ledger_org_type_created", "org_id", "type", "created_at"),
     )
 
 
@@ -122,6 +161,10 @@ class NrHold(BillingBase):
     ref: Mapped[str | None] = mapped_column(String(255))
     # NULL only on holds placed before the port named them, which are matched by amount.
     hold_id: Mapped[str | None] = mapped_column(String(255))
+    # The amount core held, in its price-list currency, which no longer equals
+    # ``amount`` (credits) once a rate is applied; ``hold_for_call`` returns it.
+    source_amount: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    source_currency: Mapped[str | None] = mapped_column(String(3))
 
     __table_args__ = (
         CheckConstraint("state IN ('open', 'released')", name="ck_nr_holds_state"),
@@ -218,3 +261,122 @@ class NrStatusEvent(BillingBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     __table_args__ = (Index("ix_nr_status_events_org_created", "org_id", "created_at"),)
+
+
+class NrFxRate(BillingBase):
+    """One exchange rate as fetched, append-only, so every rate ever applied stays explainable."""
+
+    __tablename__ = "nr_fx_rates"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    from_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    to_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    rate: Mapped[Decimal] = mapped_column(RateAmount(), nullable=False)
+    """What a debit applies: ``to_currency`` per one ``from_currency``, margin included."""
+    base_rate: Mapped[Decimal] = mapped_column(RateAmount(), nullable=False)
+    """The source's rate before the margin (Stripe's rate before its own FX fee)."""
+    reference_rate: Mapped[Decimal | None] = mapped_column(RateAmount())
+    reference_provider: Mapped[str | None] = mapped_column(String(32))
+    margin_percent: Mapped[Decimal] = mapped_column(Numeric(9, 4), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref: Mapped[str | None] = mapped_column(String(255))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    """When the source last returned this same rate; what staleness is judged by."""
+
+    __table_args__ = (Index("ix_nr_fx_rates_pair_fetched", "from_currency", "to_currency", "fetched_at"),)
+
+
+class NrPriceCurrency(BillingBase):
+    """The currency one provider instance's prices are in, when it is not the configured default."""
+
+    __tablename__ = "nr_price_currencies"
+
+    provider: Mapped[str] = mapped_column(String(128), primary_key=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class NrStripeCustomer(BillingBase):
+    """The Stripe Customer an organization pays as, one per Stripe mode."""
+
+    __tablename__ = "nr_stripe_customers"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    stripe_customer_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (UniqueConstraint("org_id", "livemode", name="uq_nr_stripe_customers_org_mode"),)
+
+
+class NrStripeCheckout(BillingBase):
+    """A Checkout Session the overlay created: who asked, for how much, and whether it has been credited.
+
+    The confirm route checks a session against this row before asking Stripe, and
+    the per-user and per-organization creation limits count these rows.
+    """
+
+    __tablename__ = "nr_stripe_checkouts"
+
+    session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    credits: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
+    amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_nr_stripe_checkouts_org_created", "org_id", "created_at"),
+        Index("ix_nr_stripe_checkouts_user_created", "user_id", "created_at"),
+    )
+
+
+class NrStripeEvent(BillingBase):
+    """Every Stripe webhook event received: dedupe and audit, never the payload itself."""
+
+    __tablename__ = "nr_stripe_events"
+
+    event_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    type: Mapped[str] = mapped_column(String(128), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    object_id: Mapped[str | None] = mapped_column(String(255))
+    detail: Mapped[str | None] = mapped_column(String(500))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (CheckConstraint(_in_list("outcome", STRIPE_EVENT_OUTCOMES), name="ck_nr_stripe_events_outcome"),)
+
+
+class NrStripePayment(BillingBase):
+    """A credited Checkout payment: the pointer refund and dispute arithmetic needs.
+
+    Not a ledger of money. What a customer is shown about a payment is read from
+    Stripe; this row holds what was credited and how much of it has been reversed.
+    """
+
+    __tablename__ = "nr_stripe_payments"
+
+    checkout_session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    payment_intent_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    purchaser_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    credits_granted: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
+    credits_reversed: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False, default=lambda: Decimal("0"))
+    amount_total_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    """What the customer paid, tax included, in the currency's minor unit: the base refunds are prorated on."""
+    amount_subtotal_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    disputed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),)

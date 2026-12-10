@@ -48,6 +48,7 @@ from gateway.services.tenancy import OrganizationService
 from gateway.services.tenancy.org_provider_key_service import OrgProviderKeyService
 from gateway.types.key_scope import KeyScopeSet
 from northrouter_billing.adapter import NorthRouterBillingAdapter, post_ledger
+from northrouter_billing.grants import grant_ledger_ref as _grant_ledger_ref
 from northrouter_billing.migration_filter import include_object
 from northrouter_billing.models import (
     BillingBase,
@@ -62,7 +63,6 @@ from northrouter_billing.routes import (
     BillingReader,
     GrantRequest,
     StatusRequest,
-    _grant_ledger_ref,
     billing_router,
     get_account,
     get_billing_context,
@@ -75,8 +75,8 @@ from northrouter_billing.routes import (
 )
 from northrouter_billing.settings import (
     DEFAULT_CONCURRENCY_LIMIT,
-    DEFAULT_MAX_GRANT_USD,
-    DEFAULT_MIN_AVAILABLE_USD,
+    DEFAULT_MAX_GRANT,
+    DEFAULT_MIN_AVAILABLE,
     BillingSettings,
     current_settings,
     load_settings,
@@ -185,8 +185,8 @@ def _client(db: AsyncSession) -> httpx.AsyncClient:
 def test_settings_default_to_safe_limits() -> None:
     settings = load_settings({"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN})
     assert settings.concurrency_limit == DEFAULT_CONCURRENCY_LIMIT == 8
-    assert settings.min_available_usd == DEFAULT_MIN_AVAILABLE_USD == Decimal("1.00")
-    assert settings.max_grant_usd == DEFAULT_MAX_GRANT_USD
+    assert settings.min_available == DEFAULT_MIN_AVAILABLE == Decimal("1.00")
+    assert settings.max_grant == DEFAULT_MAX_GRANT
     assert settings.oauth_client_id is None
     assert settings.service_tokens == (("service", SERVICE_TOKEN),)
 
@@ -932,6 +932,7 @@ async def test_the_account_reports_what_the_gates_judge(db: AsyncSession) -> Non
         "balance": "30.000000",
         "held": "4.000000",
         "available": "26.000000",
+        "currency": "CAD",
         "min_available": "1.000000",
         "concurrency_limit": 8,
     }
@@ -959,7 +960,7 @@ async def test_me_account_reports_balance_and_held_for_owner_and_admin(db: Async
         "balance": "100.000000",
         "held": "12.500000",
         "available": "87.500000",
-        "currency": "USD",
+        "currency": "CAD",
     }
     assert await get_my_account(owner, db) == expected
     assert await get_my_account(admin, db) == expected
