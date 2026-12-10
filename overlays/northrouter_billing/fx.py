@@ -29,9 +29,34 @@ _HUNDRED = Decimal("100")
 class FxRateUnavailableError(Exception):
     """No exchange rate has ever been stored for a currency a call is priced in."""
 
-    def __init__(self, currency: str) -> None:
-        super().__init__(f"No {currency} to {CREDIT_CURRENCY} exchange rate is stored yet")
+    def __init__(self, currency: str, message: str | None = None) -> None:
+        super().__init__(message or f"No {currency} to {CREDIT_CURRENCY} exchange rate is stored yet")
         self.currency = currency
+
+
+class FxRateTooOldError(FxRateUnavailableError):
+    """The newest stored rate for a currency was last confirmed too long ago to price a new call."""
+
+    def __init__(self, currency: str, confirmed_at: datetime) -> None:
+        super().__init__(
+            currency,
+            f"The newest {currency} to {CREDIT_CURRENCY} exchange rate was last confirmed at "
+            f"{confirmed_at.isoformat()}, too long ago to price a new call",
+        )
+        self.confirmed_at = confirmed_at
+
+
+class FxRateRejectedError(Exception):
+    """A fetched rate moved further from the stored one than a refresh may store on its own."""
+
+    def __init__(self, currency: str, previous: Decimal, fetched: Decimal, change_percent: Decimal) -> None:
+        super().__init__(
+            f"{currency} base rate {fetched} moved {change_percent:.2f}% from the stored {previous}; not stored"
+        )
+        self.currency = currency
+        self.previous = previous
+        self.fetched = fetched
+        self.change_percent = change_percent
 
 
 @dataclass(frozen=True)
@@ -96,10 +121,16 @@ async def require_rate(session: AsyncSession, currency: str) -> None:
 
 
 class RateBook:
-    """Converts at the newest stored rate per currency, read once, so one charge never mixes two rates."""
+    """Converts at the newest stored rate per currency, read once, so one charge never mixes two rates.
 
-    def __init__(self, session: AsyncSession) -> None:
+    ``refuse_older_than`` is for the gates in front of a new call: a rate its source
+    last confirmed longer ago than that is not used. A charge for a call already
+    served leaves it unset and converts at the newest rate whatever its age.
+    """
+
+    def __init__(self, session: AsyncSession, *, refuse_older_than: timedelta | None = None) -> None:
         self._session = session
+        self._refuse_older_than = refuse_older_than
         self._rates: dict[str, tuple[Decimal, uuid.UUID]] = {}
 
     async def convert(self, amount: Decimal, currency: str) -> Conversion:
@@ -107,6 +138,7 @@ class RateBook:
 
         Raises:
             FxRateUnavailableError: no rate for ``currency`` has been stored.
+            FxRateTooOldError: the newest rate is older than ``refuse_older_than``.
 
         """
         amount = _money(amount)
@@ -116,6 +148,9 @@ class RateBook:
             row = await latest_rate(self._session, currency)
             if row is None:
                 raise FxRateUnavailableError(currency)
+            confirmed_at = _utc(row.confirmed_at)
+            if self._refuse_older_than is not None and datetime.now(UTC) - confirmed_at > self._refuse_older_than:
+                raise FxRateTooOldError(currency, confirmed_at)
             self._rates[currency] = (_rate(row.rate), row.id)
         rate, rate_id = self._rates[currency]
         return Conversion(amount, currency, _money(amount * rate), rate, rate_id)
@@ -142,14 +177,26 @@ async def record_rate(
     source_ref: str | None,
     margin_percent: Decimal,
     now: datetime,
+    max_change_percent: Decimal | None = None,
 ) -> tuple[NrFxRate, bool]:
     """Store a fetched rate, returning the row debits will now apply and whether it is new.
 
     An unchanged rate only moves the newest row's ``confirmed_at``, until
     :data:`RATE_ROW_INTERVAL` has passed since that row was written.
+
+    Raises:
+        FxRateRejectedError: ``max_change_percent`` is given and the base rate moved
+            further than that from the stored one, as an inverted or malformed quote
+            would. The first rate for a currency has nothing to compare with.
+
     """
     rate = applied_rate(base_rate, margin_percent)
     latest = await latest_rate(session, from_currency)
+    if latest is not None and max_change_percent is not None:
+        previous = _rate(latest.base_rate)
+        change = abs(_rate(base_rate) / previous - _ONE) * _HUNDRED
+        if change > max_change_percent:
+            raise FxRateRejectedError(from_currency, previous, _rate(base_rate), change)
     if (
         latest is not None
         and _rate(latest.rate) == rate

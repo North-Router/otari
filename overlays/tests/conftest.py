@@ -18,6 +18,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import gateway.models  # noqa: F401 - register core models on Base.metadata
+import northrouter_billing.fx_source as fx_source
 from gateway.models.api_keys import APIKey
 from gateway.models.base import Base
 from gateway.models.tenancy import Organization, OrganizationMember, Workspace
@@ -108,6 +109,9 @@ def default_billing_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NORTHROUTER_FX_STRIPE_API_VERSION",
         "NORTHROUTER_FX_MARGIN_PERCENT",
         "NORTHROUTER_FX_MAX_AGE_MINUTES",
+        "NORTHROUTER_FX_REFUSE_AFTER_HOURS",
+        "NORTHROUTER_FX_MAX_CHANGE_PERCENT",
+        "NORTHROUTER_FX_FALLBACK",
         "NORTHROUTER_BILLING_URL",
         "NORTHROUTER_STRIPE_API_VERSION",
         "NORTHROUTER_STRIPE_WEBHOOK_SECRET",
@@ -123,6 +127,16 @@ def default_billing_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(name, raising=False)
     configure_from_environment()
+
+
+@pytest.fixture(autouse=True)
+def no_bank_of_canada(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the refresh's fallback off the network: it fails unless a test puts its own in place."""
+
+    async def unreachable(**_kwargs: object) -> list[fx_source.FxQuote]:
+        raise fx_source.FxSourceError("The Bank of Canada is not reachable from the tests")
+
+    monkeypatch.setattr(fx_source, "fetch_bank_of_canada_rates", unreachable)
 
 
 @pytest_asyncio.fixture

@@ -18,7 +18,14 @@ from sqlalchemy.sql.elements import ColumnElement
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
 from gateway.ports.billing_port import BilledModel, BillingPort, InsufficientFundsError, ToolUse
 from gateway.services.tenancy import OrganizationService
-from northrouter_billing.fx import Conversion, FxRateUnavailableError, RateBook, instance_names, price_currency
+from northrouter_billing.fx import (
+    Conversion,
+    FxRateTooOldError,
+    FxRateUnavailableError,
+    RateBook,
+    instance_names,
+    price_currency,
+)
 from northrouter_billing.models import (
     MODEL_CATEGORIES,
     PAID_IN_TYPES,
@@ -324,12 +331,19 @@ class NorthRouterBillingAdapter(BillingPort):
             currencies.add(self.settings.tool_price_currency)
         return currencies
 
+    def _gate_rates(self) -> RateBook:
+        """The rates a gate in front of a new call may use: none older than the configured limit."""
+        return RateBook(self._session(), refuse_older_than=timedelta(hours=self.settings.fx_refuse_after_hours))
+
     async def _rates_ready(self, billed: BilledModel | None, tools: frozenset[str]) -> bool:
-        """Whether every currency the call is priced in can be turned into credits."""
-        book = RateBook(self._session())
+        """Whether every currency the call is priced in can be turned into credits at a recent enough rate."""
+        book = self._gate_rates()
         try:
             for currency in await self._call_currencies(billed, tools):
                 await book.convert(_ZERO, currency)
+        except FxRateTooOldError as exc:
+            logger.error("%s; refusing calls priced in %s until a refresh lands", exc, exc.currency)
+            return False
         except FxRateUnavailableError as exc:
             logger.error("No %s exchange rate is stored; refusing calls priced in it", exc.currency)
             return False
@@ -534,7 +548,7 @@ class NorthRouterBillingAdapter(BillingPort):
         if org.status != "active":
             raise self._refuse(available, _SUSPENDED_MESSAGE)
         try:
-            conversion = await RateBook(session).convert(amount, currency)
+            conversion = await self._gate_rates().convert(amount, currency)
         except FxRateUnavailableError:
             raise self._refuse(available, _FX_UNAVAILABLE_MESSAGE) from None
         credits = conversion.credits

@@ -18,6 +18,14 @@ CREDIT_CURRENCY = "CAD"
 DEFAULT_PRICE_CURRENCY = "USD"
 DEFAULT_FX_MAX_AGE_MINUTES = 90
 MAX_FX_MARGIN_PERCENT = Decimal("10")
+# Past this age a rate is no longer applied to new calls: they are refused until a refresh lands.
+DEFAULT_FX_REFUSE_AFTER_HOURS = 24
+MAX_FX_REFUSE_AFTER_HOURS = 720
+# A fetched rate that moves more than this from the stored one is not stored without an operator's say-so.
+DEFAULT_FX_MAX_CHANGE_PERCENT = Decimal("5")
+MAX_FX_MAX_CHANGE_PERCENT = Decimal("50")
+FX_FALLBACK_BANK_OF_CANADA = "bank_of_canada"
+FX_FALLBACKS = (FX_FALLBACK_BANK_OF_CANADA, "none")
 # The Stripe API version the FX Quotes call pins. FX Quotes is a preview API, so
 # only a preview version serves it; confirm the current one before changing this.
 DEFAULT_FX_STRIPE_API_VERSION = "2026-11-18.preview"
@@ -59,6 +67,12 @@ class BillingSettings:
     """Added to Stripe's base rate before a rate is applied; shown to customers when non-zero."""
     fx_max_age_minutes: int = DEFAULT_FX_MAX_AGE_MINUTES
     """Past this age the newest rate is still applied, but reported stale."""
+    fx_refuse_after_hours: int = DEFAULT_FX_REFUSE_AFTER_HOURS
+    """Past this age the newest rate is not applied to new calls; a call already served is still charged at it."""
+    fx_max_change_percent: Decimal = DEFAULT_FX_MAX_CHANGE_PERCENT
+    """A refreshed base rate that moves more than this from the stored one is refused unless accepted."""
+    fx_fallback: str = FX_FALLBACK_BANK_OF_CANADA
+    """Where a refresh turns when Stripe fails or its rate is refused: ``bank_of_canada`` or ``none``."""
     price_currency_default: str = DEFAULT_PRICE_CURRENCY
     """The currency a provider instance's prices are in when no row in ``nr_price_currencies`` names one."""
     tool_price_currency: str = DEFAULT_PRICE_CURRENCY
@@ -97,7 +111,9 @@ class BillingSettings:
             f"free_credit_default_expiry_days={self.free_credit_default_expiry_days}, "
             f"stripe_secret_key={'<hidden>' if self.stripe_secret_key else None}, "
             f"fx_stripe_api_version={self.fx_stripe_api_version!r}, fx_margin_percent={self.fx_margin_percent}, "
-            f"fx_max_age_minutes={self.fx_max_age_minutes}, price_currency_default={self.price_currency_default!r}, "
+            f"fx_max_age_minutes={self.fx_max_age_minutes}, fx_refuse_after_hours={self.fx_refuse_after_hours}, "
+            f"fx_max_change_percent={self.fx_max_change_percent}, fx_fallback={self.fx_fallback!r}, "
+            f"price_currency_default={self.price_currency_default!r}, "
             f"tool_price_currency={self.tool_price_currency!r}, billing_url={self.billing_url!r}, "
             f"purchase_presets={tuple(str(p) for p in self.purchase_presets)}, purchase_min={self.purchase_min}, "
             f"purchase_max={self.purchase_max}, stripe_api_version={self.stripe_api_version!r}, "
@@ -245,6 +261,19 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     if not Decimal("0") <= margin <= MAX_FX_MARGIN_PERCENT:
         raise ValueError(f"NORTHROUTER_FX_MARGIN_PERCENT must be between 0 and {MAX_FX_MARGIN_PERCENT}")
 
+    max_age_minutes = _positive_int(env, "NORTHROUTER_FX_MAX_AGE_MINUTES", DEFAULT_FX_MAX_AGE_MINUTES, 10080)
+    refuse_after_hours = _positive_int(
+        env, "NORTHROUTER_FX_REFUSE_AFTER_HOURS", DEFAULT_FX_REFUSE_AFTER_HOURS, MAX_FX_REFUSE_AFTER_HOURS
+    )
+    if refuse_after_hours * 60 <= max_age_minutes:
+        raise ValueError("NORTHROUTER_FX_REFUSE_AFTER_HOURS must be longer than NORTHROUTER_FX_MAX_AGE_MINUTES")
+    max_change = _decimal(env, "NORTHROUTER_FX_MAX_CHANGE_PERCENT", DEFAULT_FX_MAX_CHANGE_PERCENT)
+    if not Decimal("0") < max_change <= MAX_FX_MAX_CHANGE_PERCENT:
+        raise ValueError(f"NORTHROUTER_FX_MAX_CHANGE_PERCENT must be above 0 and at most {MAX_FX_MAX_CHANGE_PERCENT}")
+    fallback = env.get("NORTHROUTER_FX_FALLBACK", "").strip().lower() or FX_FALLBACK_BANK_OF_CANADA
+    if fallback not in FX_FALLBACKS:
+        raise ValueError(f"NORTHROUTER_FX_FALLBACK must be one of {', '.join(FX_FALLBACKS)}")
+
     billing_url = env.get("NORTHROUTER_BILLING_URL", "").strip() or None
     if billing_url is not None and not billing_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
         raise ValueError("NORTHROUTER_BILLING_URL must be an https:// URL")
@@ -286,7 +315,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         stripe_secret_key=stripe_key,
         fx_stripe_api_version=api_version,
         fx_margin_percent=margin,
-        fx_max_age_minutes=_positive_int(env, "NORTHROUTER_FX_MAX_AGE_MINUTES", DEFAULT_FX_MAX_AGE_MINUTES, 10080),
+        fx_max_age_minutes=max_age_minutes,
+        fx_refuse_after_hours=refuse_after_hours,
+        fx_max_change_percent=max_change,
+        fx_fallback=fallback,
         price_currency_default=_currency(env, "NORTHROUTER_PRICE_CURRENCY_DEFAULT", DEFAULT_PRICE_CURRENCY),
         tool_price_currency=_currency(env, "NORTHROUTER_TOOL_PRICE_CURRENCY", DEFAULT_PRICE_CURRENCY),
         billing_url=billing_url,

@@ -35,6 +35,9 @@ NORTHROUTER_PRICE_CURRENCY_DEFAULT=USD
 NORTHROUTER_TOOL_PRICE_CURRENCY=USD
 NORTHROUTER_FX_MARGIN_PERCENT=0
 NORTHROUTER_FX_MAX_AGE_MINUTES=90
+NORTHROUTER_FX_REFUSE_AFTER_HOURS=24
+NORTHROUTER_FX_MAX_CHANGE_PERCENT=5
+NORTHROUTER_FX_FALLBACK=bank_of_canada
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
 NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
@@ -54,6 +57,9 @@ NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases de
 | `NORTHROUTER_TOOL_PRICE_CURRENCY` | The currency gateway-run tools (web search) are priced in. Defaults to `USD`. |
 | `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of Stripe's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
 | `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 90: with the refresh every 30 minutes, two runs in a row have failed. |
+| `NORTHROUTER_FX_REFUSE_AFTER_HOURS` | A rate not reconfirmed for longer than this is no longer applied to new calls: the funds gates refuse calls priced in that currency until a refresh lands. A call already served is still charged at it. 1 to 720, longer than `NORTHROUTER_FX_MAX_AGE_MINUTES`; defaults to 24. |
+| `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
+| `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe fails or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
@@ -313,9 +319,12 @@ the overlay converts each hold and each charge:
   priced. A charge whose parts are in different currencies records them in its
   metadata instead. A hold also keeps the amount core held, in core's
   currency, and returns it to core as what was held.
-- **No rate.** With no stored rate for a currency, the funds gates refuse calls
-  priced in it before any work is done (`402`, "Pricing for this model is
-  temporarily unavailable"). A rate past `NORTHROUTER_FX_MAX_AGE_MINUTES` is
+- **No rate, or too old.** With no stored rate for a currency, or one its
+  source last confirmed more than `NORTHROUTER_FX_REFUSE_AFTER_HOURS` ago, the
+  funds gates refuse calls priced in it before any work is done (`402`,
+  "Pricing for this model is temporarily unavailable"). A charge for a call
+  already served is never refused: it converts at the newest rate whatever its
+  age. A rate past `NORTHROUTER_FX_MAX_AGE_MINUTES` but inside that limit is
   still applied and reported `stale`.
 
 ### Refreshing rates
@@ -326,11 +335,38 @@ use into CAD. It stores Stripe's `base_rate` (before Stripe's own FX fee) plus
 `NORTHROUTER_FX_MARGIN_PERCENT`. An unchanged rate only reconfirms the newest
 row, and a new row is written at least hourly. Run it every 30 minutes from
 cron: the rate only feeds price estimates and the conversion of each call, and
-exchange rates don't move enough in half an hour to matter. Stripe failing
-answers `502` and the stored rates stay in use.
+exchange rates don't move enough in half an hour to matter.
 
-FX Quotes is a Stripe preview API. Confirm the account can call it and which
-preview version to pin before relying on it.
+A fetched base rate that moves more than `NORTHROUTER_FX_MAX_CHANGE_PERCENT`
+from the stored one is refused. A real move that big within one refresh is
+rare, but an inverted or malformed quote would look like that. The first rate
+for a currency has nothing to compare with, so check it by eye.
+
+If Stripe fails, or its rate is refused, the refresh asks the Bank of Canada
+instead: its Valet API's daily rate `FX{currency}CAD`, which needs no key. It is
+published on business days only, and one older than seven days is not used. Its
+rate is held to the same change limit, and stored with `source` set to
+`bank_of_canada`. The response says which source the rates came from and lists
+any source that failed:
+
+```json
+{"rates": [...], "source": "bank_of_canada", "failures": [{"source": "stripe", "error": "..."}]}
+```
+
+When no source gives a rate that can be stored, the refresh answers `502`
+naming each source's error, and the stored rates stay in use until
+`NORTHROUTER_FX_REFUSE_AFTER_HOURS` passes. If the rate really did move that far,
+check it and store it with:
+
+```bash
+curl -fsS -X POST https://api.northrouter.ca/api/v1/nr/billing/fx/refresh \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"accept_change": true}'
+```
+
+That stores Stripe's rate, or the Bank of Canada's if Stripe fails, without the
+change limit. FX Quotes is a Stripe preview API. Confirm the account can call it
+and which preview version to pin before relying on it.
 
 ### Converting existing balances
 
