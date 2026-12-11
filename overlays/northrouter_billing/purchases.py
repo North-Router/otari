@@ -13,6 +13,8 @@ and reconcile passes, in any order, land once:
 - ``stripe:dispute:{dispute}:withdrawn`` and ``:reinstated``.
 """
 
+import hashlib
+import json
 import logging
 import uuid
 from collections.abc import Mapping
@@ -118,6 +120,12 @@ def _with_query(url: str, query: str) -> str:
 
 
 async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, now: datetime) -> None:
+    """Refuse a checkout past the hourly limits.
+
+    The counts are read unlocked, so requests in flight together can each pass and go a few
+    over. That's deliberate: the only lock that would serialize them is ``lock_org``, which
+    every hold also takes, and a checkout holds it across two Stripe calls.
+    """
     since = now - timedelta(hours=1)
     by_user = await db.scalar(
         select(func.count())
@@ -151,15 +159,20 @@ async def customer_for(
     )
     if found is not None:
         return found
-    # Stripe replays a keyed create for 24 hours, so two first purchases racing make one customer.
+    params: dict[str, Any] = {
+        "name": organization_name,
+        "email": email,
+        "metadata": {"organization_id": str(org.otari_org_id)},
+    }
+    # Stripe replays a keyed create for 24 hours, but refuses the key with other parameters. The
+    # email is the caller's and the name can change, so the key carries a digest of both: a retry
+    # by the same person gets the same customer, and another admin's first purchase isn't refused.
+    # Two people racing may each make one; the row below keeps the first, the other goes unused.
+    digest = hashlib.sha256(json.dumps([organization_name, email]).encode()).hexdigest()[:16]
     created = await client.post(
         "/v1/customers",
-        {
-            "name": organization_name,
-            "email": email,
-            "metadata": {"organization_id": str(org.otari_org_id)},
-        },
-        idempotency_key=f"nr-customer:{org.id}:{'live' if livemode else 'test'}",
+        params,
+        idempotency_key=f"nr-customer:{org.id}:{'live' if livemode else 'test'}:{digest}",
     )
     customer_id = object_id(created)
     if customer_id is None:

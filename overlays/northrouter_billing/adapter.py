@@ -727,20 +727,39 @@ class NorthRouterBillingAdapter(BillingPort):
             )
             paid = _money(tool_share + model_share)
 
-        if paid > 0 or amount == 0 or idempotency_key is not None:
+        single = _single_currency(model_conversion, tool_conversion)
+        # Parts priced in different currencies get a row each, so every row carries one currency's
+        # price and rate. The tools' part is always paid, never free credit, so it splits off the
+        # paid row alone.
+        tool_paid = _money(min(tool_conversion.credits, paid)) if single is None else _ZERO
+        model_paid = _money(paid - tool_paid)
+        if model_paid > 0 or amount == 0 or idempotency_key is not None:
             refs.append(f"charge:{charge_id}")
             await post_ledger(
                 session,
                 org_id=org.id,
                 entry_type="consume",
-                amount=paid,
+                amount=model_paid,
                 ref=f"charge:{charge_id}",
                 description=description,
                 actor_user_id=actor_user_id,
                 api_key_id=api_key_id,
                 metadata_json=json.dumps(audit, sort_keys=True, separators=(",", ":")),
             )
-        await _record_charge_fx(session, refs, _single_currency(model_conversion, tool_conversion), billed)
+        if tool_paid > 0:
+            await post_ledger(
+                session,
+                org_id=org.id,
+                entry_type="consume",
+                amount=tool_paid,
+                ref=f"charge:{charge_id}:tools",
+                description=description,
+                actor_user_id=actor_user_id,
+                api_key_id=api_key_id,
+                metadata_json=json.dumps({**audit, "part": "tools"}, sort_keys=True, separators=(",", ":")),
+            )
+            await _record_charge_fx(session, [f"charge:{charge_id}:tools"], tool_conversion, billed)
+        await _record_charge_fx(session, refs, single if single is not None else model_conversion, billed)
 
         if billed is not None and scope is None and org.ever_paid_model_at is None:
             org.ever_paid_model_at = now

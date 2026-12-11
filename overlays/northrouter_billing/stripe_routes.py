@@ -22,7 +22,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from gateway.api.deps import get_config, get_current_identity, get_db
+from gateway.api.deps import get_config, get_current_identity, get_db, refuse_access_tokens
 from gateway.core.config import GatewayConfig
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
@@ -169,7 +169,7 @@ async def create_checkout_session(
     return created
 
 
-@stripe_router.get("/me/checkout-sessions/{session_id}")
+@stripe_router.get("/me/checkout-sessions/{session_id}", dependencies=[Depends(refuse_access_tokens)])
 async def confirm_checkout_session(
     session_id: str,
     identity: Annotated[TenancyUser, Depends(get_current_identity)],
@@ -236,7 +236,7 @@ def _purchase_row(session: Mapping[str, Any], disputed: bool | None = None) -> d
     }
 
 
-@stripe_router.get("/me/purchases")
+@stripe_router.get("/me/purchases", dependencies=[Depends(refuse_access_tokens)])
 async def list_my_purchases(
     identity: Annotated[TenancyUser, Depends(get_current_identity)],
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -295,12 +295,23 @@ _NO_DOCUMENT = {
 }
 
 
+def _is_stripe_page(url: object) -> bool:
+    """Whether ``url`` is an https page on Stripe's own domain, as the dashboard requires of its links."""
+    if not isinstance(url, str):
+        return False
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (host == "stripe.com" or host.endswith(".stripe.com"))
+
+
 def _document_page(status_code: int, message: str) -> Response:
     # A browser tab opens this route, so a refusal reads as a sentence rather than JSON.
     return PlainTextResponse(message, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
-@stripe_router.get("/me/purchases/{session_id}/{document}", response_model=None)
+@stripe_router.get(
+    "/me/purchases/{session_id}/{document}", response_model=None, dependencies=[Depends(refuse_access_tokens)]
+)
 async def open_purchase_document(
     session_id: str,
     document: PurchaseDocument,
@@ -329,7 +340,7 @@ async def open_purchase_document(
         return _document_page(502, _STRIPE_DOWN)
     row = _purchase_row(session)
     url = row["receipt_url"] if document == "receipt" else row["invoice_pdf"] or row["invoice_url"]
-    if not isinstance(url, str) or urlsplit(url).scheme != "https":
+    if not _is_stripe_page(url):
         return _document_page(404, _NO_DOCUMENT[document])
     return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
 
@@ -552,6 +563,20 @@ def _expected_reversed(payment: NrStripePayment, charge: Mapping[str, Any]) -> D
     )
 
 
+def _dispute_movement(dispute: Mapping[str, Any]) -> tuple[bool, datetime] | None:
+    """What a dispute has done to the funds, from its balance transactions: ``(withdrawn, when)``.
+
+    A reinstatement wins, as it undoes the withdrawal; ``None`` when no funds have moved,
+    as with an inquiry.
+    """
+    moves = [move for move in dispute.get("balance_transactions") or [] if isinstance(move, Mapping)]
+    for withdrawn, sign in ((False, 1), (True, -1)):
+        times = [_int(move.get("created")) for move in moves if _int(move.get("amount")) * sign > 0]
+        if times:
+            return withdrawn, datetime.fromtimestamp(max(times), UTC)
+    return None
+
+
 @stripe_router.post("/stripe/reconcile")
 async def reconcile_stripe(
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -560,11 +585,13 @@ async def reconcile_stripe(
     client: StripeDep,
     body: ReconcileRequest | None = None,
 ) -> dict[str, Any]:
-    """Credit any paid purchase and apply any refund the webhook missed, and report where credits and Stripe disagree.
+    """Credit any paid purchase and apply any refund or dispute the webhook missed, and report drift.
 
-    Looks back three days unless ``since`` says otherwise (at most 90). ``more``
-    is true when the window held more than one pass reads; call again with a later
-    ``since``.
+    Looks back three days unless ``since`` says otherwise (at most 90). A dispute is found
+    by when it opened, so a reinstatement more than the window after that needs a longer
+    ``since``. ``more`` is true when the window held more than one pass reads. Stripe lists
+    newest first, so what was left unread is the oldest part, nearest ``since``, and a later
+    ``since`` would not reach it: run reconcile often enough that a window never fills.
     """
     if client is None:
         raise HTTPException(status_code=503, detail="NORTHROUTER_STRIPE_SECRET_KEY is not configured")
@@ -582,12 +609,14 @@ async def reconcile_stripe(
             {**window, "status": "complete", "expand": ["data.payment_intent.latest_charge"]},
         )
         refunds, more_refunds = await _pages(client, "/v1/refunds", window)
+        disputes, more_disputes = await _pages(client, "/v1/disputes", window)
     except StripeError as exc:
         logger.error("Reconcile could not read from Stripe: %s", exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
 
     fulfilled = 0
     refunds_applied = 0
+    disputes_applied = 0
     failures: list[dict[str, str]] = []
     drift: list[dict[str, Any]] = []
     for session in sessions:
@@ -621,6 +650,36 @@ async def reconcile_stripe(
             await db.rollback()
             logger.exception("Reconcile could not apply refund %s", refund_id)
             failures.append({"object": refund_id, "error": type(exc).__name__})
+    for dispute in disputes:
+        if bool(dispute.get("livemode")) != settings.stripe_livemode:
+            continue
+        dispute_id = object_id(dispute) or ""
+        movement = _dispute_movement(dispute)
+        if movement is None:
+            continue
+        withdrawn, effective_at = movement
+        if await db.get(NrGrantEvent, f"stripe:dispute:{dispute_id}:{'withdrawn' if withdrawn else 'reinstated'}"):
+            continue
+        if not withdrawn:
+            # A reinstatement only has something to undo: a recorded withdrawal or a payment still marked disputed.
+            # Both missed nets to nothing, and applying it would suspend and reactivate the organization.
+            taken = await db.get(NrGrantEvent, f"stripe:dispute:{dispute_id}:withdrawn")
+            disputed = await db.scalar(
+                select(NrStripePayment.disputed).where(
+                    NrStripePayment.payment_intent_id == object_id(dispute.get("payment_intent"))
+                )
+            )
+            if taken is None and not disputed:
+                continue
+        try:
+            # A dispute on a payment that isn't ours comes back as a sentence, and changes nothing.
+            detail = await apply_dispute(db, client, settings, dispute, withdrawn=withdrawn, effective_at=effective_at)
+            await db.commit()
+            disputes_applied += int(detail.startswith(("credits removed", "credits restored")))
+        except Exception as exc:
+            await db.rollback()
+            logger.exception("Reconcile could not apply dispute %s", dispute_id)
+            failures.append({"object": dispute_id, "error": type(exc).__name__})
 
     for session in sessions:
         if not is_ours(session) or session.get("payment_status") != "paid":
@@ -676,9 +735,11 @@ async def reconcile_stripe(
         "since": since.isoformat(),
         "checked_sessions": len(sessions),
         "checked_refunds": len(refunds),
+        "checked_disputes": len(disputes),
         "fulfilled": fulfilled,
         "refunds_applied": refunds_applied,
+        "disputes_applied": disputes_applied,
         "failures": failures,
         "drift": drift,
-        "more": more_sessions or more_refunds,
+        "more": more_sessions or more_refunds or more_disputes,
     }
