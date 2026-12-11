@@ -38,6 +38,7 @@ from northrouter_billing.models import (
     _money,
 )
 from northrouter_billing.purchases import (
+    NOT_CREDITED_ADVICE,
     PURCHASE_GRANT_PREFIX,
     FulfilOutcome,
     PurchaseRefused,
@@ -713,8 +714,14 @@ async def reconcile_stripe(
             lines=[
                 *(f"{name}: {value}" for name, value in item.items()),
                 "",
-                "Found by POST /stripe/reconcile. Check the payment in the Stripe Dashboard and the",
-                "organization's credit activity, then grant or reverse the difference by hand.",
+                *(
+                    (
+                        "Found by POST /stripe/reconcile. Check the payment in the Stripe Dashboard and the",
+                        "organization's credit activity, then grant or reverse the difference by hand.",
+                    )
+                    if "expected_reversed" in item
+                    else NOT_CREDITED_ADVICE
+                ),
             ],
         )
     today = now.date().isoformat()

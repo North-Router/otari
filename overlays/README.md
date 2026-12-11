@@ -52,7 +52,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_BILLING_OAUTH_CLIENT_ID` | The `oauth_apps` client whose keys may read billing for their organization. Unset, only the service token and the master key read. |
 | `NORTHROUTER_ORG_CONCURRENCY_LIMIT` | Deployment-paid model calls one organization may have in flight at once. Defaults to 8. |
 | `NORTHROUTER_MIN_AVAILABLE` | Balance, in credits, below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. The older `NORTHROUTER_MIN_AVAILABLE_USD` is still read when this is unset. |
-| `NORTHROUTER_MAX_GRANT` | Largest single grant or reversal accepted, in credits. Defaults to 10000. `NORTHROUTER_MAX_GRANT_USD` is still read when this is unset. |
+| `NORTHROUTER_MAX_GRANT` | Largest single grant or reversal accepted, in credits, and the largest purchase a checkout can start. A paid purchase is credited even if this is lowered after its checkout started. Defaults to 10000. `NORTHROUTER_MAX_GRANT_USD` is still read when this is unset. |
 | `NORTHROUTER_STRIPE_SECRET_KEY` | A Stripe secret or restricted key. Exchange rates are refreshed from Stripe with it. Unset, `POST /fx/refresh` answers `503`, and calls priced in anything but CAD are refused once no rate is stored. |
 | `NORTHROUTER_FX_STRIPE_API_VERSION` | The `Stripe-Version` the FX Quotes call sends. FX Quotes is a Stripe preview API served only under a preview version; defaults to `2026-11-18.preview`. |
 | `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | The currency a provider instance's prices are in unless `PUT /price-currencies/{provider}` says otherwise. Defaults to `USD`. |
@@ -493,6 +493,17 @@ Each drift item, and each object reconcile could not apply, also owes an
 [operator alert](#billing-mail), once per item (a failure once a day). A run
 that finds drift still answers `200`; the alert is how you hear of it, so set
 `NORTHROUTER_OPERATOR_ALERT_EMAILS`.
+
+When a paid purchase was not credited, fix the cause the alert names, then run
+reconcile (or wait for the cron). Reconcile credits the purchase under its own
+grant key and records the payment, so a later refund or dispute takes the
+credits back. Do not grant the credits with `POST /orgs/{organization_id}/grants`:
+that grant has a different key, so reconcile would credit the purchase a second
+time, and a refund would not take the manual grant back. A purchase that cannot
+be credited is refunded in the Stripe Dashboard.
+
+Not built yet: a route that credits one Checkout Session by ID. Until it exists,
+a session older than reconcile's 90-day reach can only be refunded.
 
 ### The Stripe key
 

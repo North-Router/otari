@@ -47,7 +47,7 @@ from northrouter_billing.models import (
     NrStripeEvent,
     NrStripePayment,
 )
-from northrouter_billing.purchases import fulfil_session
+from northrouter_billing.purchases import NOT_CREDITED_ADVICE, fulfil_session
 from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
 from northrouter_billing.settings import current_settings, load_settings
 from northrouter_billing.stripe_client import StripeClient, StripeError, encode_form
@@ -790,6 +790,22 @@ async def test_a_session_that_does_not_add_up_credits_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_paid_purchase_is_credited_after_the_grant_limit_is_lowered_during_checkout(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        session_id = (await _buy(client, "50"))["id"]
+        monkeypatch.setenv("NORTHROUTER_MAX_GRANT", "10")
+        configure_from_environment()
+        delivered = await _deliver(client, fake.event("checkout.session.completed", fake.pay(session_id)))
+    assert delivered.json()["outcome"] == "applied"
+    assert await _balance(db, org_id) == Decimal("50")
+    assert await db.get(NrStripePayment, session_id) is not None
+    assert not (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_grant_records_no_payment_for_a_refund_to_reverse(
     stripe_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
@@ -816,10 +832,19 @@ async def test_a_rejected_grant_records_no_payment_for_a_refund_to_reverse(
 
         refund_event = fake.event("refund.created", fake.refund(session_id, 2500))
         assert (await _deliver(client, refund_event)).status_code == 200
+        reconciled = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+    assert reconciled["drift"] == [{"checkout_session": session_id, "problem": "paid but not credited"}]
     alert = await db.scalar(
         select(NrNotification).where(NrNotification.dedupe_key == f"operator:not-credited:{session_id}")
     )
     assert alert is not None and json.loads(alert.payload_json)["title"] == "A paid purchase was not credited"
+    drift = await db.scalar(select(NrNotification).where(NrNotification.dedupe_key.startswith("operator:drift:")))
+    assert drift is not None
+    for sent in (alert, drift):
+        # Both point the operator at reconcile, never at a manual grant reconcile would repeat.
+        lines = json.loads(sent.payload_json)["lines"]
+        assert lines[-len(NOT_CREDITED_ADVICE) :] == list(NOT_CREDITED_ADVICE)
+        assert not any("grant the credits" in line or "by hand" in line for line in lines)
     recorded = await db.get(NrStripeEvent, refund_event["id"], populate_existing=True)
     assert recorded is not None and recorded.detail == "refund is not for a North Router credit purchase"
     assert await _balance(db, org_id) == Decimal("1"), "the refund takes back nothing that was never granted"
@@ -1192,6 +1217,7 @@ async def test_reconcile_credits_what_the_webhook_missed_and_reports_drift(
         select(NrNotification).where(NrNotification.dedupe_key.startswith(f"operator:drift:{missed}:"))
     )
     assert alert is not None and json.loads(alert.payload_json)["title"] == "Credits and Stripe disagree"
+    assert json.loads(alert.payload_json)["lines"][-1].endswith("then grant or reverse the difference by hand.")
     # Drift found again on the next run is the same alert, not a new one.
     assert (
         await db.scalar(select(func.count()).select_from(NrNotification).where(NrNotification.kind == "operator_alert"))
