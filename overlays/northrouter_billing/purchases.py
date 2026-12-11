@@ -119,13 +119,31 @@ def _with_query(url: str, query: str) -> str:
     return f"{joined}{hash_mark}{fragment}"
 
 
-async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, now: datetime) -> None:
-    """Refuse a checkout past the hourly limits.
+def _advisory_key(name: str) -> int:
+    """A PostgreSQL advisory-lock key for ``name``. Two names sharing a key only make their holders take turns."""
+    return int.from_bytes(hashlib.sha256(f"nr-checkout:{name}".encode()).digest()[:8], "big", signed=True)
 
-    The counts are read unlocked, so requests in flight together can each pass and go a few
-    over. That's deliberate: the only lock that would serialize them is ``lock_org``, which
-    every hold also takes, and a checkout holds it across two Stripe calls.
+
+async def lock_checkouts(db: AsyncSession, *, org_id: uuid.UUID, user_id: uuid.UUID) -> None:
+    """Make checkout starts by one person, or in one organization, run one at a time until the transaction ends.
+
+    The hourly limits count checkout rows, and a start writes its row only after its Stripe
+    calls, so without this two starts at once could each count the same total and both pass.
+
+    These are PostgreSQL advisory locks that only checkout starts take. Holds, charges, grants,
+    the webhook and reconcile never take them, so a checkout waiting on Stripe never makes an
+    inference call wait. In particular this is not ``lock_org``, the row lock every hold and
+    charge takes. The person's lock is always taken before the organization's, so two starts
+    cannot deadlock. SQLite has no advisory locks; there the limits stay approximate.
     """
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    for name in (f"user:{user_id}", f"org:{org_id}"):
+        await db.execute(select(func.pg_advisory_xact_lock(_advisory_key(name))))
+
+
+async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, now: datetime) -> None:
+    """Refuse a checkout past the hourly limits. Call under ``lock_checkouts``, so the counts are exact."""
     since = now - timedelta(hours=1)
     by_user = await db.scalar(
         select(func.count())
@@ -219,6 +237,7 @@ async def create_checkout(
     now = datetime.now(UTC)
     credits = _money(amount)
     minor = to_minor(credits)
+    await lock_checkouts(db, org_id=org.id, user_id=user_id)
     existing = await db.scalar(
         select(NrStripeCheckout).where(
             NrStripeCheckout.org_id == org.id,

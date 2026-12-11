@@ -11,6 +11,7 @@ import itertools
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -47,7 +48,7 @@ from northrouter_billing.models import (
     NrStripeEvent,
     NrStripePayment,
 )
-from northrouter_billing.purchases import NOT_CREDITED_ADVICE, fulfil_session
+from northrouter_billing.purchases import CHECKOUTS_PER_USER_PER_HOUR, NOT_CREDITED_ADVICE, fulfil_session
 from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
 from northrouter_billing.settings import current_settings, load_settings
 from northrouter_billing.stripe_client import StripeClient, StripeError, encode_form
@@ -76,11 +77,18 @@ class FakeStripe:
         self.idempotent: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
         self.fail_next: list[int] = []
         self.fail_session_creates = 0
+        self.before_request: Callable[[httpx.Request], Awaitable[None]] | None = None
         self._ids = itertools.count(1)
         self._clock = itertools.count(int(time.time()) - 600)
 
     def _id(self, prefix: str) -> str:
         return f"{prefix}_test_{next(self._ids):06d}"
+
+    async def async_handler(self, request: httpx.Request) -> httpx.Response:
+        """``handler``, after ``before_request``, which a test uses to slow or pause Stripe."""
+        if self.before_request is not None:
+            await self.before_request(request)
+        return self.handler(request)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -298,7 +306,7 @@ def fake() -> FakeStripe:
 
 
 def _fake_client(fake: FakeStripe) -> StripeClient:
-    http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(fake.async_handler))
     return StripeClient(SECRET_KEY, current_settings().stripe_api_version, http=http, base_url="https://stripe.test")
 
 
@@ -1266,3 +1274,106 @@ async def test_pg_the_webhook_and_the_confirm_racing_credit_once(
             select(func.count()).select_from(NrLedgerEntry).where(NrLedgerEntry.type == "grant")
         )
         assert grants == 1
+
+
+async def _session_token(db: AsyncSession, user: TenancyUser) -> str:
+    token = f"session-{uuid.uuid4().hex}"
+    db.add(
+        DashboardSession(
+            user_id=user.id, token_hash=hash_session_token(token), expires_at=datetime.now(UTC) + timedelta(hours=1)
+        )
+    )
+    await db.commit()
+    return token
+
+
+async def _start_checkout(
+    session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe, token: str
+) -> httpx.Response:
+    """Start a checkout on its own connection, as a separate request would."""
+    async with session_factory() as db, _client(db, fake) as client:
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+        return await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "25", "idempotency_key": uuid.uuid4().hex}
+        )
+
+
+@pytest.mark.asyncio
+async def test_pg_checkouts_started_together_stay_within_the_hourly_limit(
+    stripe_on: None, pg_session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe
+) -> None:
+    async with pg_session_factory() as setup:
+        org_id, owner = await _owner(setup)
+        org = await NorthRouterBillingAdapter(setup, current_settings()).ensure_org(org_id)
+        now = datetime.now(UTC)
+        for n in range(CHECKOUTS_PER_USER_PER_HOUR - 1):
+            setup.add(
+                NrStripeCheckout(
+                    session_id=f"cs_test_earlier_{n}",
+                    org_id=org.id,
+                    user_id=owner.id,
+                    client_key=f"earlier-{n}",
+                    credits=Decimal("25"),
+                    amount_minor=2500,
+                    livemode=False,
+                    url="https://checkout.stripe.com/c/pay/earlier",
+                    created_at=now,
+                    expires_at=now + timedelta(minutes=31),
+                )
+            )
+        await setup.commit()
+        token = await _session_token(setup, owner)
+
+    async def slow_stripe(_request: httpx.Request) -> None:
+        # Every start reads the count before any of them has written its row.
+        await asyncio.sleep(0.05)
+
+    fake.before_request = slow_stripe
+    results = await asyncio.gather(*(_start_checkout(pg_session_factory, fake, token) for _ in range(4)))
+    assert sorted(response.status_code for response in results) == [200, 429, 429, 429]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("billing_row", [True, False], ids=["funded", "first_purchase"])
+async def test_pg_inference_billing_does_not_wait_for_a_checkouts_stripe_calls(
+    stripe_on: None, pg_session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe, billing_row: bool
+) -> None:
+    async with pg_session_factory() as setup:
+        org_id, owner = await _owner(setup)
+        if billing_row:
+            await apply_grant(
+                setup,
+                organization_id=org_id,
+                amount=Decimal("10"),
+                idempotency_key="seed",
+                reason="Seed",
+                principal="test",
+                settings=current_settings(),
+            )
+            await setup.commit()
+        token = await _session_token(setup, owner)
+
+    stripe_reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused_stripe(_request: httpx.Request) -> None:
+        stripe_reached.set()
+        await release.wait()
+
+    fake.before_request = paused_stripe
+    started = asyncio.create_task(_start_checkout(pg_session_factory, fake, token))
+    try:
+        await asyncio.wait_for(stripe_reached.wait(), 5)
+        # The checkout is now inside its Stripe calls, holding its transaction open.
+        async with pg_session_factory() as db:
+            adapter = NorthRouterBillingAdapter(db, current_settings())
+            if billing_row:
+                await asyncio.wait_for(adapter.hold(organization_id=org_id, amount=Decimal("1"), hold_id="h-1"), 5)
+                await db.commit()
+            await asyncio.wait_for(
+                adapter.charge(organization_id=org_id, amount=Decimal("1"), billed=None, tools={}), 5
+            )
+            await db.commit()
+    finally:
+        release.set()
+    assert (await started).status_code == 200
