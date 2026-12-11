@@ -34,7 +34,15 @@ from northrouter_billing.fx import (
     record_rate,
 )
 from northrouter_billing.grants import LOT_GRANT_REF_PREFIX
-from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrPriceCurrency, _money
+from northrouter_billing.models import (
+    NrCreditLot,
+    NrFxRate,
+    NrGrantEvent,
+    NrLedgerEntry,
+    NrOrg,
+    NrPriceCurrency,
+    _money,
+)
 from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX
 from northrouter_billing.routes import (
     _HIDDEN_LEDGER_TYPES,
@@ -375,10 +383,10 @@ async def refresh_exchange_rates(
     Stripe is asked first. If it fails, or its rate moved more than
     ``NORTHROUTER_FX_MAX_CHANGE_PERCENT`` from the stored one, the Bank of Canada
     is asked instead (unless ``NORTHROUTER_FX_FALLBACK=none``), its rate held to
-    the same limit. Answers ``503`` when Stripe is not configured and ``502`` when
-    no source gave a rate that could be stored; the rates already stored keep being
-    applied. After checking a real move, an operator stores it with
-    ``{"accept_change": true}``.
+    the same limit, and the operator is alerted once per Stripe outage. Answers
+    ``503`` when Stripe is not configured and ``502`` when no source gave a rate
+    that could be stored; the rates already stored keep being applied. After
+    checking a real move, an operator stores it with ``{"accept_change": true}``.
     """
     if settings.stripe_secret_key is None:
         raise HTTPException(status_code=503, detail="Stripe is not configured; set NORTHROUTER_STRIPE_SECRET_KEY")
@@ -428,15 +436,50 @@ async def refresh_exchange_rates(
             logger.error("Exchange-rate refresh from %s failed: %s", source, exc)
             failures.append({"source": source, "error": str(exc)})
             continue
-        await db.commit()
         if failures:
             logger.warning("Exchange rates refreshed from the fallback %s", source)
+            await _alert_fell_back(db, source, refreshed, failures)
+        await db.commit()
         return {"rates": refreshed, "source": source, "failures": failures}
     logger.error("Exchange-rate refresh failed from every source; the stored rates stay in use")
     await _alert_rates_failing(db, currencies, failures, settings)
     raise HTTPException(
         status_code=502,
         detail="; ".join(f"{failure['source']}: {failure['error']}" for failure in failures),
+    )
+
+
+_SOURCE_NAMES = {fx_source.SOURCE: "Stripe", fx_source.BANK_OF_CANADA_SOURCE: "the Bank of Canada"}
+
+
+async def _alert_fell_back(
+    db: AsyncSession, source: str, refreshed: list[dict[str, Any]], failures: list[dict[str, str]]
+) -> None:
+    """Tell the operator, in the refresh's transaction, that Stripe failed and a fallback source was used.
+
+    Keyed by when Stripe last confirmed a rate, so one Stripe outage alerts once,
+    however many refreshes it spans, and a new outage after Stripe recovers alerts again.
+    """
+    last = await db.scalar(select(func.max(NrFxRate.confirmed_at)).where(NrFxRate.source == fx_source.SOURCE))
+    since = _utc_iso(last) if last is not None else None
+    name = _SOURCE_NAMES.get(source, source)
+    await notifications.alert_operator(
+        db,
+        key=f"fx-fallback:{since or 'never'}",
+        title=f"Exchange rates were refreshed from {name} because Stripe failed",
+        lines=[
+            f"Stripe did not return usable exchange rates, so the refresh stored rates from {name}.",
+            f"Stripe last confirmed a rate at {since}." if since else "No rate from Stripe has been stored yet.",
+            "",
+            *(f"{failure['source']}: {failure['error']}" for failure in failures),
+            "",
+            "Rates stored:",
+            *(f"1 {rate['from_currency']} = {rate['rate']} {rate['to_currency']}" for rate in refreshed),
+            "",
+            "This alert is sent once per Stripe outage. Another is sent if Stripe fails again after it recovers.",
+            "If Stripe's rate was refused because it moved more than the change limit, and the move is real,",
+            'store it with POST /fx/refresh {"accept_change": true}.',
+        ],
     )
 
 

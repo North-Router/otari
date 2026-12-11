@@ -996,6 +996,44 @@ async def test_refresh_falls_back_to_the_bank_of_canada_when_stripe_fails_or_is_
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("usd_pricing")
+async def test_falling_back_to_the_bank_of_canada_alerts_the_operator_once_per_stripe_outage(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", "rk_test_refresh")
+    configure_from_environment()
+    stored = await _store_rate(db)
+    last_stripe = stored.confirmed_at
+
+    async def alerts() -> list[NrNotification]:
+        return list((await db.scalars(select(NrNotification).order_by(NrNotification.created_at))).all())
+
+    async with _service_client(db) as client:
+        _stripe(monkeypatch, None)
+        _bank_of_canada(monkeypatch, "1.3790")
+        for _ in range(2):
+            assert (await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)).json()["source"] == (
+                "bank_of_canada"
+            )
+        [alert] = await alerts()
+        assert alert.kind == "operator_alert"
+        assert alert.dedupe_key == f"operator:fx-fallback:{last_stripe.replace(tzinfo=UTC).isoformat()}"
+        payload = json.loads(alert.payload_json)
+        assert payload["title"] == "Exchange rates were refreshed from the Bank of Canada because Stripe failed"
+        assert "stripe: Stripe refused the FX quote request with HTTP 500" in payload["lines"]
+        assert any(line.startswith("1 USD = ") and line.endswith(" CAD") for line in payload["lines"])
+
+        # Stripe recovers, which is not news; its next failure is a new outage and alerts again.
+        _stripe(monkeypatch, USD_CAD)
+        assert (await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)).json()["source"] == "stripe"
+        assert len(await alerts()) == 1
+        _stripe(monkeypatch, None)
+        assert (await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)).status_code == 200
+    first, second = await alerts()
+    assert second.dedupe_key.startswith("operator:fx-fallback:") and second.dedupe_key != first.dedupe_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
 async def test_a_big_move_both_sources_agree_on_is_stored_only_when_an_operator_accepts_it(
     db: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
