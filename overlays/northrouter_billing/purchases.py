@@ -386,8 +386,9 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         problem = "session metadata is incomplete"
     elif not isinstance(subtotal, int) or not isinstance(total, int) or subtotal != to_minor(credits):
         problem = "credits in metadata do not match the amount charged before tax"
-    elif credits > settings.max_grant:
-        problem = "credits exceed the largest grant allowed"
+    # NORTHROUTER_MAX_GRANT is not checked here: the purchase limits were checked when the
+    # session was made and the customer has paid, so lowering a limit during checkout
+    # must not leave a paid purchase uncredited.
     elif payment_intent is None:
         problem = "paid session has no payment"
     if problem is not None or credits is None or organization_id is None or payment_intent is None:
@@ -455,6 +456,18 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     return FulfilOutcome("paid", credits=credits, balance_after=_money(org.balance), granted=bool(result["granted"]))
 
 
+# What an operator alert about a paid, uncredited purchase tells the operator to do.
+NOT_CREDITED_ADVICE = (
+    "The customer was charged and has no credits for this purchase.",
+    "Fix the cause, then run POST /stripe/reconcile or wait for its next cron run. Reconcile",
+    "credits the purchase and records the payment, so a later refund or dispute takes the credits",
+    'back. It reads the last 3 days of sessions by default; pass {"since": "..."} to read up to 90.',
+    "Do not grant these credits with POST /orgs/{organization_id}/grants. Reconcile would credit",
+    "the purchase a second time, and a refund would not take back a manual grant.",
+    "If the purchase cannot be credited, refund it in the Stripe Dashboard.",
+)
+
+
 async def _alert_not_credited(db: AsyncSession, session: Mapping[str, Any], problem: str) -> None:
     """Tell the operator a customer paid and got no credits: Stripe is answered 200 and never retries."""
     session_id = object_id(session) or "unknown"
@@ -470,8 +483,7 @@ async def _alert_not_credited(db: AsyncSession, session: Mapping[str, Any], prob
             f"Amount before tax: {session.get('amount_subtotal')} {str(session.get('currency') or '').upper()}",
             f"Why: {problem}",
             "",
-            "The customer was charged. Find the payment in the Stripe Dashboard, then grant the credits",
-            "with POST /orgs/{organization_id}/grants or refund it in Stripe.",
+            *NOT_CREDITED_ADVICE,
         ],
     )
 
