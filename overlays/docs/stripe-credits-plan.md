@@ -54,17 +54,19 @@ overlays/northrouter_billing/
     webhook.py       NEW  signature verification, event dedupe, dispatch
     routes.py        NEW  /me/config, /me/checkout-sessions, /me/purchases,
                           /stripe/webhook, /stripe/reconcile
-  notifications.py   NEW  outbox writes, mail rendering, /notifications/sweep
+  notifications.py   NEW  outbox writes, low-balance arming, recipients, mail rendering, sweep
+  notification_routes.py NEW /me/notifications, /notifications/sweep
   mail_templates/    NEW  overlay-owned bodies (html + txt)
-  routes.py          EDIT grant_funds delegates to grants.apply_grant; add /me/ledger,
-                          /me/settings; /me/account reports the configured currency
+  routes.py          EDIT grant_funds delegates to grants.apply_grant; add /me/ledger;
+                          /me/account reports the currency and low_balance_threshold
   adapter.py         EDIT hold/release/charge convert to CAD and record the rate;
-                          charge() writes low-balance outbox rows; gates pass action_url
+                          post_ledger arms the low-balance mail; gates pass action_url
   models.py          EDIT new tables and two nr_orgs columns
   settings.py        EDIT Stripe and notification settings
   overlay.py         EDIT mount the Stripe router only when a secret key is configured
-  alembic/versions/nr_0003_cad_fx.py   NEW
-  alembic/versions/nr_0004_stripe.py   NEW
+  alembic/versions/nr_0004_cad_fx.py   NEW  (renumbered from nr_0003 at the rebase onto main)
+  alembic/versions/nr_0005_stripe.py   NEW
+  alembic/versions/nr_0006_notifications.py NEW
 ```
 
 `apply_grant` is a pure refactor first, landed and tested on its own, so the existing
@@ -88,12 +90,13 @@ overlay suite proves nothing moved before any Stripe code arrives.
 | `NORTHROUTER_FX_STRIPE_API_VERSION` | The preview `Stripe-Version` the FX call pins. |
 | `NORTHROUTER_MIN_AVAILABLE`, `NORTHROUTER_MAX_GRANT` | Renamed from the `_USD` names, which stay accepted as aliases. Now CAD credits. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. Default `config.ui_link("/billing")`. |
-| `NORTHROUTER_LOW_BALANCE_DEFAULT` | Default low-balance threshold; an organization may override it. |
+| `NORTHROUTER_LOW_BALANCE_DEFAULT` | Default low-balance threshold, in credits; an organization's owners and admins may override it. `5`. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses for operator alerts. Unset: alerts are recorded and skipped. |
 
 `BillingSettings.__repr__` keeps hiding secrets. A key whose mode (`sk_test_`/`sk_live_`)
 disagrees with an event's `livemode` is refused per event.
 
-## Currency and FX (`nr_0003_cad_fx`)
+## Currency and FX (`nr_0004_cad_fx`)
 
 The balance and every ledger amount are CAD credits. `/me/account` reports `CAD`.
 
@@ -131,7 +134,7 @@ Cutover: `scripts/convert_balances_to_cad.py` grants each organization
 `balance × (rate − 1)` under `fx-cutover:{org}` and scales live free-credit lots,
 recording the rate; it is idempotent and has a dry-run mode.
 
-## Schema (`nr_0004_stripe`, overlay chain only)
+## Schema (`nr_0005_stripe` and `nr_0006_notifications`, overlay chain only)
 
 - `nr_stripe_customers(org_id FK, livemode, stripe_customer_id, created_at)`, unique
   on `(org_id, livemode)` and on `stripe_customer_id`.
@@ -141,9 +144,13 @@ recording the rate; it is idempotent and has a dry-run mode.
   purchaser_user_id, credits_granted, credits_reversed, paid_minor, currency,
   disputed, created_at)`. A pointer for refund arithmetic and reconciliation.
   It is not a ledger; anything shown to a customer about money is read from Stripe.
-- `nr_notifications(id, org_id FK, kind, dedupe_key UNIQUE, payload_json, created_at,
-  sent_at, attempts, last_error)`.
-- `nr_orgs.low_balance_threshold` (nullable), `nr_orgs.low_balance_armed` (bool).
+- `nr_notifications(id, org_id FK nullable, kind, dedupe_key UNIQUE, payload_json,
+  state, attempts, last_error, created_at, sent_at)`. `kind` is `credits_added`,
+  `low_balance`, `credits_exhausted` or `operator_alert` (no organization). `state` is
+  `pending`, `sent`, `skipped` or `failed`.
+- `nr_notification_opt_outs(user_id, kind)`: a person who turned a customer mail off.
+- `nr_orgs.low_balance_threshold` (nullable: the deployment default applies),
+  `nr_orgs.low_balance_armed` and `nr_orgs.exhausted_armed` (bool, default true).
 
 ## Fulfilment
 
@@ -220,7 +227,14 @@ Session routes (`get_current_identity`, active organization, owner/admin unless 
   status, refunded amount, `receipt_url`, `invoice_url`, `invoice_pdf`.
 - `GET /me/ledger?limit&cursor&kind=funding|all`: the existing `get_ledger` query
   behind session auth. `funding` excludes `consume`.
-- `PUT /me/settings {low_balance_threshold, low_balance_enabled}`.
+- `GET /me/notifications` (any member): the caller's choice per customer mail,
+  whether they receive billing mail at all (owner/admin with a verified address),
+  mail readiness, and the organization's threshold, its default and whether the
+  caller may change it.
+- `PUT /me/notifications {email?: {kind: bool}, low_balance_threshold?}`. Mail
+  choices are the caller's own and apply in every organization they manage. The
+  threshold is the active organization's, owner/admin only; `null` returns it to
+  `NORTHROUTER_LOW_BALANCE_DEFAULT`. This replaces the planned `/me/settings`.
 
 Service-token routes: `POST /stripe/reconcile {since?}`, `POST /fx/refresh` and
 `POST /notifications/sweep`, batch-bounded with a `more` flag like the hold sweep;
@@ -231,11 +245,39 @@ Changed: `/me/account` reports `CAD` and adds
 
 ## Low balance
 
-In `charge()`, after the ledger write and still under the organization lock: if the
-balance moved from above the threshold to at or below it and the flag is armed,
-insert a `low_balance` outbox row and disarm. Reaching the floor inserts
-`credits_exhausted` the same way. `apply_grant` re-arms when a grant lifts the
-balance above the threshold. The request path only ever writes a row.
+In `post_ledger`, the one place the paid balance changes, after the write and still
+under the organization lock:
+- A fall to or below the threshold while `low_balance_armed` inserts a `low_balance`
+  outbox row and disarms.
+- A fall below the floor (`NORTHROUTER_MIN_AVAILABLE`) while `exhausted_armed`
+  inserts `credits_exhausted` and disarms both, so one charge crossing both lines
+  sends one mail.
+- A balance back above a line re-arms it. Changing the threshold re-arms when the
+  balance is above the new line.
+
+The request path only ever writes a row. Rows are keyed on the ledger entry that
+caused them, so a replayed charge writes nothing new.
+
+## Mail
+
+- **Customer mail:** `credits_added` (a purchase credited), `low_balance`,
+  `credits_exhausted`. Sent to the organization's active owners and admins with a
+  verified address, read at send time, less anyone who opted out of that kind.
+  Members get none.
+- **Operator alerts** to `NORTHROUTER_OPERATOR_ALERT_EMAILS` (up to 10 addresses):
+  - a paid session that was not credited;
+  - a dispute withdrawing funds;
+  - each reconcile drift item, and each object reconcile could not apply (once a day);
+  - an exchange rate that is stale or missing when no source can refresh it (once per
+    stale rate).
+  Unset, alerts are recorded and skipped.
+- **The sweep** (`POST /notifications/sweep`, cron every minute) sends up to 50 rows,
+  committing each one.
+  - Skipped instead of sent: mail isn't configured (so turning it on later sends no
+    backlog), there are no recipients, the organization is suspended, or it topped up
+    before the sweep.
+  - A row every send of which failed is retried on later runs and marked `failed`
+    after five tries. A row that reached anyone is never resent.
 
 ## Tests (`overlays/tests/test_stripe.py`, `test_notifications.py`)
 
@@ -277,8 +319,15 @@ gateway run with the Stripe CLI forwarding sandbox webhooks.
    - Purchases need `NORTHROUTER_STRIPE_PURCHASES_ENABLED=true` as well as the key and webhook secret, because phase 1
      already needs the key for exchange rates.
    - An `nr_stripe_checkouts` table records each created session, for the confirm ownership check and the rate limits.
-3. **Notifications.** Outbox, sweep, mail bodies, low-balance logic, `/me/settings`.
-   Unblocks dashboard M15c.
+3. **Notifications** (in #17, as `nr_0006_notifications`). Outbox, sweep, mail bodies,
+   low-balance logic, operator alerts. Unblocks dashboard M15c (in Dashboard#26). As
+   built, it differs from this plan in three ways:
+   - `/me/notifications` replaces `/me/settings`. Mail choices are per person rather
+     than a per-organization on/off switch; the threshold stays per organization.
+   - Operator alerts go through the same outbox, to a new
+     `NORTHROUTER_OPERATOR_ALERT_EMAILS` list.
+   - Arming lives in `post_ledger` rather than `charge()`, so refunds, disputes and
+     grants arm and re-arm it too. There is a separate flag for the exhausted mail.
 
 ## Operations
 
