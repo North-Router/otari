@@ -145,6 +145,10 @@ async def create_checkout_session(
     billing_url = _billing_url(settings, config)
     organization = await OrganizationService(db, membership_listener=None).organizations.get(otari_org_id)
     org = await NorthRouterBillingAdapter(db, settings).ensure_org(otari_org_id)
+    # Commit a new organization's billing row before calling Stripe. Left uncommitted across
+    # those calls, it would make a charge for the same organization, which creates the same
+    # row, wait for them.
+    await db.commit()
     try:
         amount = parse_purchase_amount(body.amount_cad, settings)
         created = await create_checkout(
