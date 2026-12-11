@@ -995,11 +995,17 @@ async def test_me_account_refuses_non_managers(db: AsyncSession, role: str) -> N
 
 
 @pytest.mark.asyncio
-async def test_me_account_returns_404_when_billing_is_not_provisioned(db: AsyncSession) -> None:
-    _org_id, owner, _workspace, _api_key = await seed_tenancy_org(db, role="owner")
-    with pytest.raises(OrganizationNotFoundError) as raised:
-        await get_my_account(owner, db)
-    assert raised.value.status_code == 404
+async def test_me_account_reads_an_empty_active_account_when_billing_is_not_provisioned(db: AsyncSession) -> None:
+    org_id, owner, _workspace, _api_key = await seed_tenancy_org(db, role="owner")
+    assert await get_my_account(owner, db) == {
+        "organization_id": str(org_id),
+        "status": "active",
+        "balance": "0.000000",
+        "held": "0.000000",
+        "available": "0.000000",
+        "currency": "CAD",
+        "low_balance_threshold": "5.000000",
+    }
     assert await db.scalar(select(func.count()).select_from(NrOrg)) == 0
 
 

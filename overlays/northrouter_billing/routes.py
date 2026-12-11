@@ -547,27 +547,35 @@ async def get_my_account(
     identity: Annotated[TenancyUser, Depends(get_current_identity)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> dict[str, Any]:
-    """The caller's active organization's billing status and funds, for the dashboard top bar."""
+    """The caller's active organization's billing status and funds, for the dashboard top bar.
+
+    An organization that has never been granted or charged anything has no ``NrOrg`` row yet:
+    it reads as an active account with nothing in it, as ``get_account`` does, and the read
+    creates no row.
+    """
     organizations = OrganizationService(db, membership_listener=None)
     active_org = await organizations.get_active_organization_for_user(identity)
     membership = await organizations.members.get_active_by_organization_and_user(active_org.id, identity.id)
     if membership is None or membership.role not in MANAGEMENT_ROLES:
         raise NotAuthorizedError
+    settings = current_settings()
     org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == active_org.id))
-    if org is None:
-        raise OrganizationNotFoundError(active_org.id)
-    balance = _money(org.balance)
-    held = await held_amount(db, org.id, datetime.now(UTC))
+    balance = _money(org.balance) if org is not None else _money(0)
+    held = await held_amount(db, org.id, datetime.now(UTC)) if org is not None else _money(0)
     account: dict[str, Any] = {
         "organization_id": str(active_org.id),
-        "status": org.status,
+        "status": org.status if org is not None else "active",
         "balance": str(balance),
         "held": str(held),
         "available": str(_money(balance - held)),
         "currency": CREDIT_CURRENCY,
         # For the dashboard's low-balance banner: the same line the low-balance mail uses.
-        "low_balance_threshold": str(threshold_for(org, current_settings())),
+        "low_balance_threshold": str(
+            threshold_for(org, settings) if org is not None else _money(settings.low_balance_default)
+        ),
     }
+    if org is None:
+        return account
     credit = await _free_credit(db, org.id, datetime.now(UTC))
     if _money(credit["balance"]) > 0:
         account["free_credit"] = {
