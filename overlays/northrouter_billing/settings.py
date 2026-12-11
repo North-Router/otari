@@ -99,7 +99,7 @@ class BillingSettings:
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
     """The low-balance threshold, in credits, of an organization that has not set its own."""
     operator_alert_emails: tuple[str, ...] = ()
-    """Where billing alerts for the operator go: payments not credited, disputes, drift, rates gone stale."""
+    """Where billing alerts for the operator go: payments not credited, disputes, drift, FX fallback, stale rates."""
 
     @property
     def stripe_livemode(self) -> bool:

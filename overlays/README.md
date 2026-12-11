@@ -67,7 +67,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits. Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
-| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
 | `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
 | `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
@@ -360,6 +360,12 @@ any source that failed:
 {"rates": [...], "source": "bank_of_canada", "failures": [{"source": "stripe", "error": "..."}]}
 ```
 
+A refresh that falls back to the Bank of Canada also owes an
+[operator alert](#billing-mail) naming Stripe's error and the rates stored. It is
+sent once per Stripe outage: the alert is keyed by when Stripe last confirmed a
+rate, so later refreshes in the same outage add nothing, and Stripe failing again
+after a successful refresh sends a new one.
+
 When no source gives a rate that can be stored, the refresh answers `502`
 naming each source's error, and the stored rates stay in use until
 `NORTHROUTER_FX_REFUSE_AFTER_HOURS` passes. If the rate really did move that far,
@@ -519,7 +525,7 @@ again.
 | Credits added | A Stripe purchase credited | Owners and admins |
 | Low balance | A charge takes the balance to or below the organization's threshold | Owners and admins |
 | Credits exhausted | A charge takes the balance below `NORTHROUTER_MIN_AVAILABLE`, where calls are refused | Owners and admins |
-| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
+| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
 
 Customer mail goes to the organization's active owners and admins with a
 verified address, read when the mail is sent, less anyone who turned that kind
