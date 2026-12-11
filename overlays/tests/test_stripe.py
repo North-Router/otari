@@ -43,6 +43,7 @@ from northrouter_billing.models import (
     NrNotification,
     NrOrg,
     NrStripeCheckout,
+    NrStripeCustomer,
     NrStripeEvent,
     NrStripePayment,
 )
@@ -74,6 +75,7 @@ class FakeStripe:
         self.forms: list[dict[str, str]] = []
         self.idempotent: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
         self.fail_next: list[int] = []
+        self.fail_session_creates = 0
         self._ids = itertools.count(1)
         self._clock = itertools.count(int(time.time()) - 600)
 
@@ -85,6 +87,9 @@ class FakeStripe:
         if self.fail_next:
             return httpx.Response(self.fail_next.pop(0), json={"error": {"message": "Stripe is unwell"}})
         path = urlsplit(str(request.url)).path
+        if self.fail_session_creates and request.method == "POST" and path == "/v1/checkout/sessions":
+            self.fail_session_creates -= 1
+            return httpx.Response(400, json={"error": {"message": "Stripe is unwell"}})
         form = dict(parse_qsl(request.content.decode())) if request.method == "POST" else {}
         query = dict(parse_qsl(urlsplit(str(request.url)).query))
         self.forms.append(form)
@@ -132,6 +137,11 @@ class FakeStripe:
             return self._list(rows, query)
         if method == "GET" and parts[:2] == ["v1", "disputes"] and len(parts) == 3:
             return self.disputes.get(parts[2])
+        if method == "GET" and path == "/v1/disputes":
+            rows = list(self.disputes.values())
+            if "created[gte]" in query:
+                rows = [row for row in rows if row["created"] >= int(query["created[gte]"])]
+            return self._list(sorted(rows, key=lambda row: row["created"], reverse=True), query)
         return None
 
     def _list(self, rows: list[dict[str, Any]], query: dict[str, str]) -> dict[str, Any]:
@@ -155,8 +165,8 @@ class FakeStripe:
             view["invoice"] = {
                 "id": view["invoice"],
                 "number": "NR-0001",
-                "hosted_invoice_url": "https://invoice.stripe.test/i/1",
-                "invoice_pdf": "https://invoice.stripe.test/i/1.pdf",
+                "hosted_invoice_url": "https://invoice.stripe.com/i/1",
+                "invoice_pdf": "https://invoice.stripe.com/i/1.pdf",
             }
         return view
 
@@ -198,7 +208,7 @@ class FakeStripe:
             "amount": session["amount_subtotal"] + tax,
             "amount_refunded": 0,
             "disputed": False,
-            "receipt_url": f"https://pay.stripe.test/receipts/{payment_intent}",
+            "receipt_url": f"https://pay.stripe.com/receipts/{payment_intent}",
         }
         self.charges[charge["id"]] = charge
         session.update(
@@ -240,16 +250,23 @@ class FakeStripe:
     def dispute(self, session_id: str) -> dict[str, Any]:
         charge = self.charge_for(session_id)
         charge["disputed"] = True
+        created = next(self._clock)
         dispute = {
             "id": self._id("dp"),
             "object": "dispute",
+            "livemode": self.livemode,
             "amount": charge["amount"],
             "charge": charge["id"],
             "payment_intent": charge["payment_intent"],
-            "created": next(self._clock),
+            "created": created,
+            # Stripe withdraws the disputed amount as the dispute opens.
+            "balance_transactions": [{"amount": -charge["amount"], "created": created}],
         }
         self.disputes[dispute["id"]] = dispute
         return dispute
+
+    def reinstate(self, dispute: dict[str, Any]) -> None:
+        dispute["balance_transactions"].append({"amount": dispute["amount"], "created": next(self._clock)})
 
     def event(self, event_type: str, obj: dict[str, Any], *, created: int | None = None) -> dict[str, Any]:
         return {
@@ -529,6 +546,38 @@ async def test_a_double_click_makes_one_session_and_a_second_purchase_reuses_the
     assert second["id"] != first["id"]
     assert len(fake.customers) == 1
     assert len((await db.scalars(select(NrStripeCheckout))).all()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_admin_can_buy_after_the_first_admins_first_checkout_failed(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    _org, admin, _workspace, _key = await seed_tenancy_org(db, org_id=org_id, role="admin")
+    admin.email_verified_at = datetime.now(UTC)
+    # Its billing row already exists (free credit, say), so a rollback keeps the organization's key.
+    await NorthRouterBillingAdapter(db).ensure_org(org_id)
+    await db.commit()
+    # Stripe makes the owner's customer, then refuses the session: the customer row rolls back.
+    fake.fail_session_creates = 1
+    async with await _signed_in(db, owner, fake) as client:
+        failed = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
+        )
+    assert failed.status_code == 502
+    assert len(fake.customers) == 1
+    # The route's rollback expired the shared session's objects.
+    await db.refresh(owner)
+    await db.refresh(admin)
+    # The admin's first purchase sends their own email; under one key per organization Stripe refused it.
+    async with await _signed_in(db, admin, fake) as client:
+        bought = await _buy(client, "10")
+    assert bought["url"]
+    assert len(fake.customers) == 2
+    async with await _signed_in(db, owner, fake) as client:
+        await _buy(client, "10")
+    assert len(fake.customers) == 2
+    assert len((await db.scalars(select(NrStripeCustomer))).all()) == 1
 
 
 class _Later(datetime):
@@ -961,6 +1010,42 @@ async def test_a_dispute_removes_the_credits_and_suspends_until_funds_are_reinst
 
 
 @pytest.mark.asyncio
+async def test_reconcile_applies_a_dispute_and_its_reinstatement_the_webhook_missed(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, _owner_user, client, session_id = await _paid_purchase(db, fake, amount="30")
+
+    async def status() -> str:
+        org = await db.scalar(
+            select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True)
+        )
+        assert org is not None
+        return org.status
+
+    async with aclosing(client):
+        dispute = fake.dispute(session_id)
+        first = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        assert first["disputes_applied"] == 1 and first["drift"] == [] and first["failures"] == []
+        assert await status() == "suspended" and await _balance(db, org_id) == Decimal("0")
+        again = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        assert again["disputes_applied"] == 0
+
+        fake.reinstate(dispute)
+        won = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        assert won["disputes_applied"] == 1
+        assert await status() == "active" and await _balance(db, org_id) == Decimal("30")
+        settled = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        assert settled["disputes_applied"] == 0
+
+        # Withdrawn and reinstated with both events missed: nothing to undo, so no suspension churn.
+        _org2, _owner2, client2, other = await _paid_purchase(db, fake, amount="20")
+        async with aclosing(client2):
+            fake.reinstate(fake.dispute(other))
+            quiet = (await client2.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        assert quiet["disputes_applied"] == 0 and quiet["failures"] == []
+
+
+@pytest.mark.asyncio
 async def test_a_reinstatement_seen_first_makes_the_late_withdrawal_a_no_op(
     stripe_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
@@ -1016,7 +1101,7 @@ async def test_purchases_are_read_from_stripe_with_receipt_invoice_and_refund_st
         "10.00",
     )
     assert row["credits"] == "50.00" and row["currency"] == "CAD"
-    assert row["receipt_url"].startswith("https://pay.stripe.test/receipts/")
+    assert row["receipt_url"].startswith("https://pay.stripe.com/receipts/")
     assert row["invoice_pdf"].endswith(".pdf") and row["invoice_number"] == "NR-0001"
 
 
@@ -1053,6 +1138,20 @@ async def test_a_purchase_in_credit_activity_opens_its_receipt_and_invoice_from_
         assert down.status_code == 502 and "Stripe could not be reached" in down.text
         assert (await client.get(f"{BASE}/me/purchases/cs_test_unknown/receipt")).status_code == 404
         assert (await client.get(f"{BASE}/me/purchases/{session_id}/statement")).status_code == 422
+
+        # Only Stripe's own pages are followed, as the dashboard's links require.
+        fake.charge_for(session_id)["receipt_url"] = "https://receipts.example.com/r/1"
+        elsewhere = await client.get(f"{BASE}/me/purchases/{session_id}/receipt")
+        assert elsewhere.status_code == 404 and elsewhere.text.startswith("Stripe has no receipt")
+
+        # These reads dial Stripe, and the confirmation can credit a purchase: no access tokens.
+        stripe_calls = len(fake.requests)
+        token = {"Authorization": "Bearer otari-pat-0123456789abcdef"}
+        for path in (f"/me/checkout-sessions/{session_id}", "/me/purchases", f"/me/purchases/{session_id}/receipt"):
+            refused_token = await client.get(f"{BASE}{path}", headers=token)
+            assert refused_token.status_code == 403, path
+            assert refused_token.json()["detail"] == "Access tokens cannot use this endpoint"
+        assert len(fake.requests) == stripe_calls
 
     _other_org, stranger = await _owner(db)
     async with aclosing(await _signed_in(db, stranger, fake)) as other:

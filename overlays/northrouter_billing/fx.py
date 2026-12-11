@@ -202,6 +202,8 @@ async def record_rate(
         and _rate(latest.rate) == rate
         and _rate(latest.base_rate) == _rate(base_rate)
         and Decimal(latest.margin_percent) == margin_percent
+        # The same figure from another source is a new row, so /me/fx names where it came from.
+        and latest.source == source
         and now - _utc(latest.fetched_at) < RATE_ROW_INTERVAL
     ):
         latest.confirmed_at = now

@@ -140,9 +140,10 @@ class NrLedgerEntry(BillingBase):
     description: Mapped[str | None] = mapped_column(String(500))
     metadata_json: Mapped[str | None] = mapped_column(String)
     scope: Mapped[str] = mapped_column(String(64), nullable=False, server_default="general")
-    # A debit's price-list amount and the rate that turned it into credits. On a charge
-    # whose parts are priced in different currencies, these describe the model's part
-    # and ``metadata_json`` carries every part.
+    # A debit's price-list amount and the rate that turned it into credits. A charge whose
+    # parts are priced in different currencies writes the tools' part as a row of its own
+    # (``charge:{id}:tools``), so each row describes one currency; ``metadata_json`` carries
+    # every part.
     source_amount: Mapped[Decimal | None] = mapped_column(UsdAmount())
     source_currency: Mapped[str | None] = mapped_column(String(3))
     fx_rate: Mapped[Decimal | None] = mapped_column(RateAmount())

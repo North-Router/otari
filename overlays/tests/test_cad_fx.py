@@ -103,14 +103,16 @@ def usd_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
     configure_from_environment()
 
 
-async def _store_rate(db: AsyncSession, rate: Decimal = USD_CAD, *, at: datetime | None = None) -> NrFxRate:
+async def _store_rate(
+    db: AsyncSession, rate: Decimal = USD_CAD, *, at: datetime | None = None, source: str = "stripe"
+) -> NrFxRate:
     row, _written = await record_rate(
         db,
         from_currency="USD",
         base_rate=rate,
         reference_rate=None,
         reference_provider=None,
-        source="stripe",
+        source=source,
         source_ref="fxq_test",
         margin_percent=Decimal("0"),
         now=at or datetime.now(UTC),
@@ -349,7 +351,15 @@ async def test_an_unchanged_rate_is_confirmed_in_place_until_an_hour_passes(db: 
     assert moved.id != first.id
     later = await _store_rate(db, Decimal("1.3720"), at=start + timedelta(minutes=6) + RATE_ROW_INTERVAL)
     assert later.id != moved.id
-    assert len(list(await db.scalars(select(NrFxRate)))) == 3
+    # The same figure from the fallback source is a row of its own, so /me/fx names the source.
+    fallback = await _store_rate(
+        db,
+        Decimal("1.3720"),
+        at=start + timedelta(minutes=7) + RATE_ROW_INTERVAL,
+        source=fx_source.BANK_OF_CANADA_SOURCE,
+    )
+    assert fallback.id != later.id and fallback.source == fx_source.BANK_OF_CANADA_SOURCE
+    assert len(list(await db.scalars(select(NrFxRate)))) == 4
 
 
 @pytest.mark.asyncio
@@ -487,19 +497,82 @@ async def test_a_cad_priced_region_falls_back_to_its_provider_and_converts_at_on
 async def test_a_mixed_currency_charge_converts_each_part_at_its_own_currency(db: AsyncSession) -> None:
     await _store_rate(db)
     db.add(NrPriceCurrency(provider="sovereign", currency="CAD", updated_at=datetime.now(UTC)))
-    org_id, org = await _funded_org(db)
+    org_id, owner, _workspace, _key = await seed_tenancy_org(db, role="owner")
+    await grant_funds(
+        org_id, GrantRequest(amount="50", idempotency_key="buy", reason="Purchase"), db, "service", current_settings()
+    )
+    org = await NorthRouterBillingAdapter(db).ensure_org(org_id)
     billed = BilledModel(provider="vllm", model="llama", open_weights=True, instance="sovereign")
     tools = {"web_search": ToolUse(calls=2, amount=Decimal("0.50"))}
+    await NorthRouterBillingAdapter(db).charge(
+        organization_id=org_id, amount=Decimal("1.50"), billed=billed, tools=tools, idempotency_key="mixed"
+    )
+    await db.commit()
+    # 1.00 CAD for the model, 0.50 USD of search at 1.3712: a row for each currency.
+    tool_row, model_row = await _consume_rows(db, org)
+    assert (model_row.ref, model_row.amount) == (tool_row.ref.removesuffix(":tools"), Decimal("1.000000"))
+    assert (model_row.source_amount, model_row.source_currency, model_row.fx_rate) == (
+        Decimal("1.000000"),
+        "CAD",
+        Decimal("1"),
+    )
+    assert (tool_row.amount, tool_row.source_amount, tool_row.source_currency, tool_row.fx_rate) == (
+        Decimal("0.685600"),
+        Decimal("0.500000"),
+        "USD",
+        Decimal("1.3712"),
+    )
+    assert tool_row.model == model_row.model == "llama"
+    parts = json.loads(model_row.metadata_json or "{}")["fx"]
+    assert parts["model"]["source_currency"] == "CAD" and parts["tools"]["credits"] == "0.685600"
+    assert json.loads(tool_row.metadata_json or "{}")["part"] == "tools"
+
+    # A replay under the same key lands nothing more.
+    await NorthRouterBillingAdapter(db).charge(
+        organization_id=org_id, amount=Decimal("1.50"), billed=billed, tools=tools, idempotency_key="mixed"
+    )
+    await db.commit()
+    assert len(await _consume_rows(db, org)) == 2
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+    [group] = spend["data"]
+    assert group["credits"] == "1.685600"
+    assert group["source"] == [
+        {"currency": "CAD", "amount": "1.000000", "average_rate": None},
+        {"currency": "USD", "amount": "0.500000", "average_rate": "1.3712"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_a_mixed_currency_charge_on_free_credit_keeps_the_tools_paid(db: AsyncSession) -> None:
+    await _store_rate(db)
+    db.add(NrPriceCurrency(provider="sovereign", currency="CAD", updated_at=datetime.now(UTC)))
+    db.add(NrModelRule(provider="sovereign", model="llama", category="text", free_tier_scope="starter"))
+    org_id, org = await _funded_org(db)
+    await grant_funds(
+        org_id,
+        GrantRequest(amount="0.40", idempotency_key="lot", reason="Welcome credit", scope="starter"),
+        db,
+        "service",
+        current_settings(),
+    )
+    billed = BilledModel(provider="vllm", model="llama", open_weights=True, instance="sovereign")
+    tools = {"web_search": ToolUse(calls=1, amount=Decimal("0.50"))}
     await NorthRouterBillingAdapter(db).charge(
         organization_id=org_id, amount=Decimal("1.50"), billed=billed, tools=tools
     )
     await db.commit()
-    [row] = await _consume_rows(db, org)
-    # 1.00 CAD for the model, 0.50 USD of search at 1.3712.
-    assert row.amount == Decimal("1.685600")
-    assert (row.source_amount, row.source_currency, row.fx_rate) == (None, None, None)
-    parts = json.loads(row.metadata_json or "{}")["fx"]
-    assert parts["model"]["source_currency"] == "CAD" and parts["tools"]["credits"] == "0.685600"
+    rows = await _consume_rows(db, org)
+    [lot_row] = [row for row in rows if ":lot:" in (row.ref or "")]
+    [tool_row] = [row for row in rows if (row.ref or "").endswith(":tools")]
+    [paid_model] = [row for row in rows if row not in (lot_row, tool_row)]
+    # The model's 1.00 CAD: 0.40 from the lot, 0.60 paid. The search's 0.50 USD is all paid.
+    assert (lot_row.scope, lot_row.amount, lot_row.source_currency) == ("starter", Decimal("0.400000"), "CAD")
+    assert (paid_model.scope, paid_model.amount, paid_model.source_currency) == ("general", Decimal("0.600000"), "CAD")
+    assert (tool_row.scope, tool_row.amount, tool_row.source_amount) == ("general", Decimal("0.685600"), Decimal("0.5"))
+    assert lot_row.source_amount + paid_model.source_amount == Decimal("1.000000")
 
 
 @pytest.mark.asyncio
