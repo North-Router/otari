@@ -24,7 +24,7 @@ from gateway.api.deps import (
     get_db,
 )
 from gateway.api.routes._helpers import caller_ip
-from gateway.api.routes._public_auth import mail_unavailable, throttle_public_auth
+from gateway.api.routes._public_auth import mail_unavailable, signup_origin, throttle_public_auth
 from gateway.core.addresses import MAX_STORED_ADDRESS_LENGTH
 from gateway.core.config import GatewayConfig
 from gateway.services.identity import SignInChange, SignInChangeDetails
@@ -134,6 +134,7 @@ async def confirm_reset(
         token=body.token,
         new_password=body.new_password,
         terms_accepted=body.terms_accepted,
+        origin=signup_origin(request, config),
     )
     if reset.first_claim:
         await report_new_account(growth, reset.account, background_tasks=background_tasks)
