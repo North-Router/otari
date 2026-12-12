@@ -639,7 +639,10 @@ class NorthRouterBillingAdapter(BillingPort):
         await post_ledger(session, org_id=org.id, entry_type="release", amount=hold.amount, ref=f"release:{hold.id}")
         await session.flush()
 
-    async def charge(
+    # Core's ``charge`` also takes ``sponsored``. It is left out on purpose: the gateway puts a
+    # request on sponsored terms only when the port's ``charge`` accepts that keyword, and this
+    # overlay offers no sponsorship.
+    async def charge(  # type: ignore[override]
         self,
         *,
         organization_id: uuid.UUID,
