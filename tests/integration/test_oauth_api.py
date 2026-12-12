@@ -339,7 +339,7 @@ def test_a_reset_link_for_a_provider_account_names_the_provider(
     assert client.post(f"{API_ROOT}/auth/password/reset", json={"email": "ada@example.com"}).status_code == 200
 
     message = recorded_mail.last.message
-    hint = "This account signs in with GitHub and has no password. Sign in with GitHub;"
+    hint = "This account signs in with GitHub and has no password. Sign in with GitHub."
     assert hint in message.text
     assert hint in message.html
     assert "token=" in message.text
