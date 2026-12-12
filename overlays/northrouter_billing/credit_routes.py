@@ -106,7 +106,8 @@ async def get_my_billing_config(
 ) -> dict[str, Any]:
     """What the dashboard needs to show billing without hardcoding anything: currency, purchase options, the floor."""
     _org_id, org, role = await _caller_org(identity, db, manager=False)
-    purchases_enabled = settings.purchases_enabled
+    # Purchases are offered only where the deployment has them on and an operator allowed the organization.
+    purchases_enabled = settings.purchases_enabled and org is not None and org.purchases_allowed
     blocked: str | None = None
     if not purchases_enabled:
         blocked = "unavailable"

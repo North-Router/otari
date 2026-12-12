@@ -65,7 +65,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
-| `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits. Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
+| `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
 | `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
@@ -140,6 +140,7 @@ capability:
 | --- | --- |
 | `POST /orgs/{organization_id}/grants` | Service token or master key |
 | `POST /orgs/{organization_id}/status` | Service token or master key |
+| `PUT /orgs/{organization_id}/purchases` | Service token or master key |
 | `POST /orgs/{organization_id}/lots/{lot_id}/expire` | Service token or master key |
 | `GET /free-tier/models` | Service token or master key |
 | `PUT /free-tier/models` | Service token or master key |
@@ -207,7 +208,7 @@ the response's `applied` says which happened. Every decision is kept in
 
 `/account` returns the status, balance, held, available and floor; the service
 token and master key also see the suspension reason and when the status took
-effect, plus `free_credit` (the unexpired lots with their `id`, `scope`,
+effect, whether purchases are allowed (`purchases_allowed`), plus `free_credit` (the unexpired lots with their `id`, `scope`,
 `remaining`, `expires_at` and `source_ref`, and their total `balance`),
 `ever_used_paid_model` and `categories_used`. `/me/account` adds a
 `free_credit` total when the organization has any. Both summaries carry
@@ -407,9 +408,12 @@ invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browse
 there. One credit is bought per Canadian dollar before tax.
 
 Only an owner or admin with a verified email address, in an organization that
-is not suspended, can buy. `/me/config` says why the button is off in
-`purchase_blocked_reason`: `unavailable`, `not_a_manager`, `suspended` or
-`email_unverified`, in that order. A suspended organization is refused with
+an operator has allowed and that is not suspended, can buy. `/me/config` says
+why the button is off in `purchase_blocked_reason`: `unavailable`,
+`not_a_manager`, `suspended` or `email_unverified`, in that order. In an
+organization that is not allowed, `/me/config` reports `purchases_enabled:
+false` with `unavailable`, as when purchases are off for the deployment, and
+`POST /me/checkout-sessions` answers `404` without calling Stripe. A suspended organization is refused with
 `403`, so it can neither buy credits it could not spend nor buy its way around
 a dispute's suspension. A purchase already paid is still credited.
 
@@ -438,6 +442,26 @@ it made it, for the same organization, amount and mode, so a session made any
 other way on the Stripe account (a Payment Link, or one made in the Stripe
 Dashboard) is never credited. Anything else credits nothing, is logged as an
 error and raises an operator alert.
+
+### Allowing purchases
+
+Purchases are off for every organization until an operator allows them, so
+real payments can be tested in production with chosen organizations before
+anyone else can pay:
+
+```bash
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchases" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"allowed": true}'
+```
+
+`{"allowed": false}` stops them again. Stopping refuses new checkouts only: a
+checkout already started is still credited when it is paid, by the return
+page, the webhook or reconcile. Each change is logged with who made it. The
+setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
+adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
+stays the switch for the whole deployment: with it off, no organization can buy.
 
 ### Webhook
 

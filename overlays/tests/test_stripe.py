@@ -356,10 +356,15 @@ async def _signed_in(db: AsyncSession, user: TenancyUser, fake: FakeStripe | Non
     return client
 
 
-async def _owner(db: AsyncSession, *, verified: bool = True, role: str = "owner") -> tuple[uuid.UUID, TenancyUser]:
+async def _owner(
+    db: AsyncSession, *, verified: bool = True, role: str = "owner", purchases_allowed: bool = True
+) -> tuple[uuid.UUID, TenancyUser]:
+    """A member of a new organization. Its purchases are allowed unless ``purchases_allowed`` is false."""
     org_id, user, _workspace, _key = await seed_tenancy_org(db, role=role)
     if verified:
         user.email_verified_at = datetime.now(UTC)
+    if purchases_allowed:
+        (await NorthRouterBillingAdapter(db).ensure_org(org_id)).purchases_allowed = True
     await db.commit()
     return org_id, user
 
@@ -522,6 +527,68 @@ async def test_without_stripe_configured_every_stripe_route_is_dark(db: AsyncSes
         webhook = await client.post(f"{BASE}/stripe/webhook", content=b"{}")
         purchases = await client.get(f"{BASE}/me/purchases")
     assert (checkout.status_code, webhook.status_code, purchases.status_code) == (404, 404, 404)
+
+
+# Purchases per organization
+
+
+@pytest.mark.asyncio
+async def test_purchases_are_off_for_an_organization_until_an_operator_allows_them(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db, purchases_allowed=False)
+    async with await _signed_in(db, owner, fake) as client:
+        config = (await client.get(f"{BASE}/me/config")).json()
+        assert config["purchases_enabled"] is False and config["can_purchase"] is False
+        assert config["purchase_blocked_reason"] == "unavailable"
+        refused = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
+        )
+        assert refused.status_code == 404
+        assert not fake.requests, "a refused organization's checkout never reaches Stripe"
+        # A dashboard session cannot allow its own organization.
+        own = await client.put(f"{BASE}/orgs/{org_id}/purchases", json={"allowed": True})
+        assert own.status_code in (401, 403)
+
+        allowed = await client.put(f"{BASE}/orgs/{org_id}/purchases", json={"allowed": True}, headers=SERVICE)
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json() == {"organization_id": str(org_id), "purchases_allowed": True}
+        account = (await client.get(f"{BASE}/orgs/{org_id}/account", headers=SERVICE)).json()
+        assert account["purchases_allowed"] is True
+        assert (await client.get(f"{BASE}/me/config")).json()["can_purchase"] is True
+        session_id = (await _buy(client, "10"))["id"]
+
+        # Stopping purchases refuses new checkouts, but a checkout already started is still credited.
+        stopped = await client.put(f"{BASE}/orgs/{org_id}/purchases", json={"allowed": False}, headers=SERVICE)
+        assert stopped.json()["purchases_allowed"] is False
+        assert (await client.get(f"{BASE}/me/config")).json()["purchases_enabled"] is False
+        again = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
+        )
+        assert again.status_code == 404
+        fake.pay(session_id)
+        confirmed = await client.get(f"{BASE}/me/checkout-sessions/{session_id}")
+        assert confirmed.status_code == 200 and confirmed.json()["status"] == "paid"
+    assert await _balance(db, org_id) == Decimal("10")
+
+
+@pytest.mark.asyncio
+async def test_allowing_purchases_for_one_organization_leaves_the_others_off(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    allowed_org, _allowed_owner = await _owner(db)
+    other_org, other_owner = await _owner(db, purchases_allowed=False)
+    # It has a billing row already, as every organization that has used the gateway does.
+    assert not (await NorthRouterBillingAdapter(db).ensure_org(other_org)).purchases_allowed
+    await db.commit()
+    assert allowed_org != other_org
+    async with await _signed_in(db, other_owner, fake) as client:
+        refused = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
+        )
+        account = (await client.get(f"{BASE}/orgs/{other_org}/account", headers=SERVICE)).json()
+    assert refused.status_code == 404
+    assert account["purchases_allowed"] is False
 
 
 # Checkout

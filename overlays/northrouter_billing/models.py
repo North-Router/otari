@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
     text,
     true,
 )
@@ -120,6 +121,8 @@ class NrOrg(BillingBase):
     # Each mail goes out once per crossing: sending disarms it, and the balance rising back above re-arms it.
     low_balance_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     exhausted_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    purchases_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    """Whether the organization's owners and admins may buy credits. Off until an operator allows it."""
 
     __table_args__ = (CheckConstraint(_in_list("status", ORG_STATUSES), name="ck_nr_orgs_status"),)
 

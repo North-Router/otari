@@ -27,7 +27,7 @@ from gateway.core.config import GatewayConfig
 from gateway.models.tenancy import User as TenancyUser
 from gateway.services.tenancy import OrganizationService
 from northrouter_billing import notifications
-from northrouter_billing.adapter import NorthRouterBillingAdapter, insert_if_absent
+from northrouter_billing.adapter import insert_if_absent
 from northrouter_billing.credit_routes import _caller_org
 from northrouter_billing.models import (
     NrGrantEvent,
@@ -91,9 +91,12 @@ def stripe_client(settings: SettingsDep) -> StripeClient | None:
 StripeDep = Annotated[StripeClient | None, Depends(stripe_client)]
 
 
+_NO_PURCHASES = "Credit purchases are not available"
+
+
 def _require_purchases(settings: BillingSettings, client: StripeClient | None) -> StripeClient:
     if not settings.purchases_enabled or client is None:
-        raise HTTPException(status_code=404, detail="Credit purchases are not available")
+        raise HTTPException(status_code=404, detail=_NO_PURCHASES)
     return client
 
 
@@ -136,19 +139,18 @@ async def create_checkout_session(
 ) -> dict[str, Any]:
     """Start a credit purchase on Stripe Checkout; the dashboard sends the browser to the returned ``url``."""
     stripe = _require_purchases(settings, client)
-    otari_org_id, existing_org, _role = await _caller_org(identity, db, manager=True)
+    otari_org_id, org, _role = await _caller_org(identity, db, manager=True)
+    # Purchases are off for an organization until an operator allows them, and an organization
+    # with no billing row has never been allowed.
+    if org is None or not org.purchases_allowed:
+        raise HTTPException(status_code=404, detail=_NO_PURCHASES)
     # It could not spend the credits, and a dispute's suspension must not be bought around.
-    if existing_org is not None and existing_org.status == "suspended":
+    if org.status == "suspended":
         raise HTTPException(status_code=403, detail=SUSPENDED_NO_PURCHASE)
     if identity.email_verified_at is None:
         raise HTTPException(status_code=403, detail="Verify your email address before buying credits.")
     billing_url = _billing_url(settings, config)
     organization = await OrganizationService(db, membership_listener=None).organizations.get(otari_org_id)
-    org = await NorthRouterBillingAdapter(db, settings).ensure_org(otari_org_id)
-    # Commit a new organization's billing row before calling Stripe. Left uncommitted across
-    # those calls, it would make a charge for the same organization, which creates the same
-    # row, wait for them.
-    await db.commit()
     try:
         amount = parse_purchase_amount(body.amount_cad, settings)
         created = await create_checkout(

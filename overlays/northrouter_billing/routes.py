@@ -114,6 +114,14 @@ class StatusRequest(BaseModel):
     )
 
 
+class PurchaseAccessRequest(BaseModel):
+    """Whether an organization's owners and admins may buy credits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool
+
+
 def _person_uuid(user_id: str | None) -> uuid.UUID | None:
     if user_id is None:
         return None
@@ -484,6 +492,33 @@ async def set_organization_status(
     }
 
 
+@billing_router.put("/orgs/{organization_id}/purchases")
+async def set_purchase_access(
+    organization_id: uuid.UUID,
+    body: PurchaseAccessRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    principal: Annotated[str, Depends(require_billing_service)],
+    settings: SettingsDep,
+) -> dict[str, Any]:
+    """Allow or stop credit purchases for one organization.
+
+    Purchases are off for every organization until allowed here. Stopping them refuses
+    new checkouts only: a checkout already started is still credited when it is paid.
+    """
+    org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
+    was_allowed = org.purchases_allowed
+    org.purchases_allowed = body.allowed
+    await db.commit()
+    logger.info(
+        "Credit purchases for organization %s set to %s by %s (were %s)",
+        organization_id,
+        "allowed" if body.allowed else "not allowed",
+        principal,
+        "allowed" if was_allowed else "not allowed",
+    )
+    return {"organization_id": str(organization_id), "purchases_allowed": body.allowed}
+
+
 @billing_router.get("/context", openapi_extra=key_scope(None))
 async def get_billing_context(
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -696,6 +731,7 @@ async def get_account(
                 "nearest_expiry_amount": None,
                 "lots": [],
             }
+        account["purchases_allowed"] = org.purchases_allowed if org is not None else False
         account["ever_used_paid_model"] = org.ever_paid_model_at is not None if org is not None else False
         account["categories_used"] = _categories_used(org)
     return account
