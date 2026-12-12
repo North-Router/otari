@@ -539,8 +539,9 @@ async def test_purchases_are_off_for_an_organization_until_an_operator_allows_th
     org_id, owner = await _owner(db, purchases_allowed=False)
     async with await _signed_in(db, owner, fake) as client:
         config = (await client.get(f"{BASE}/me/config")).json()
-        assert config["purchases_enabled"] is False and config["can_purchase"] is False
-        assert config["purchase_blocked_reason"] == "unavailable"
+        # The deployment's switch stays on, so the dashboard still reads purchase history.
+        assert config["purchases_enabled"] is True and config["can_purchase"] is False
+        assert config["purchase_blocked_reason"] == "not_allowed"
         refused = await client.post(
             f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
         )
@@ -558,10 +559,13 @@ async def test_purchases_are_off_for_an_organization_until_an_operator_allows_th
         assert (await client.get(f"{BASE}/me/config")).json()["can_purchase"] is True
         session_id = (await _buy(client, "10"))["id"]
 
-        # Stopping purchases refuses new checkouts, but a checkout already started is still credited.
+        # Stopping purchases refuses new checkouts only: a checkout already started is still
+        # credited, and the history, receipts and invoices stay readable.
         stopped = await client.put(f"{BASE}/orgs/{org_id}/purchases", json={"allowed": False}, headers=SERVICE)
         assert stopped.json()["purchases_allowed"] is False
-        assert (await client.get(f"{BASE}/me/config")).json()["purchases_enabled"] is False
+        config = (await client.get(f"{BASE}/me/config")).json()
+        assert config["purchases_enabled"] is True and config["can_purchase"] is False
+        assert config["purchase_blocked_reason"] == "not_allowed"
         again = await client.post(
             f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
         )
@@ -569,6 +573,10 @@ async def test_purchases_are_off_for_an_organization_until_an_operator_allows_th
         fake.pay(session_id)
         confirmed = await client.get(f"{BASE}/me/checkout-sessions/{session_id}")
         assert confirmed.status_code == 200 and confirmed.json()["status"] == "paid"
+        listed = (await client.get(f"{BASE}/me/purchases")).json()["data"]
+        assert [row["id"] for row in listed] == [session_id]
+        receipt = await client.get(f"{BASE}/me/purchases/{session_id}/receipt")
+        assert receipt.status_code == 302
     assert await _balance(db, org_id) == Decimal("10")
 
 

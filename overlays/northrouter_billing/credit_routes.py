@@ -106,11 +106,14 @@ async def get_my_billing_config(
 ) -> dict[str, Any]:
     """What the dashboard needs to show billing without hardcoding anything: currency, purchase options, the floor."""
     _org_id, org, role = await _caller_org(identity, db, manager=False)
-    # Purchases are offered only where the deployment has them on and an operator allowed the organization.
-    purchases_enabled = settings.purchases_enabled and org is not None and org.purchases_allowed
+    # ``purchases_enabled`` is the deployment's switch, which also says purchase history can be read.
+    # An organization an operator has not allowed keeps its history and cannot start a purchase.
+    purchases_enabled = settings.purchases_enabled
     blocked: str | None = None
     if not purchases_enabled:
         blocked = "unavailable"
+    elif org is None or not org.purchases_allowed:
+        blocked = "not_allowed"
     elif role not in MANAGEMENT_ROLES:
         blocked = "not_a_manager"
     elif org is not None and org.status == "suspended":

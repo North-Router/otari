@@ -410,10 +410,12 @@ there. One credit is bought per Canadian dollar before tax.
 Only an owner or admin with a verified email address, in an organization that
 an operator has allowed and that is not suspended, can buy. `/me/config` says
 why the button is off in `purchase_blocked_reason`: `unavailable`,
-`not_a_manager`, `suspended` or `email_unverified`, in that order. In an
-organization that is not allowed, `/me/config` reports `purchases_enabled:
-false` with `unavailable`, as when purchases are off for the deployment, and
-`POST /me/checkout-sessions` answers `404` without calling Stripe. A suspended organization is refused with
+`not_allowed`, `not_a_manager`, `suspended` or `email_unverified`, in that
+order. `purchases_enabled` is the deployment's switch alone, and says the
+purchase history can be read. In an organization that is not allowed it stays
+`true`, `can_purchase` is `false` with `not_allowed`, and `POST
+/me/checkout-sessions` answers `404` without calling Stripe. Its purchase
+history, receipts and invoices stay readable. A suspended organization is refused with
 `403`, so it can neither buy credits it could not spend nor buy its way around
 a dispute's suspension. A purchase already paid is still credited.
 
@@ -458,7 +460,8 @@ curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchases" \
 
 `{"allowed": false}` stops them again. Stopping refuses new checkouts only: a
 checkout already started is still credited when it is paid, by the return
-page, the webhook or reconcile. Each change is logged with who made it. The
+page, the webhook or reconcile, and the organization's purchase history,
+receipts and invoices stay readable. Each change is logged with who made it. The
 setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
 adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
