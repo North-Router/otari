@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from gateway.core.metered_pricing import quantize_cost
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.exceptions.usage_and_telemetry_exceptions import UsageSeriesTooLongError
+from gateway.repositories.tenancy import OrganizationRepository
 from gateway.repositories.usage_and_telemetry import ServedTraffic, UsageFilters, UsageLogRepository, UsageScope
 from gateway.schemas.usage_and_telemetry import (
     Bucket,
@@ -60,6 +61,7 @@ _SUMMARY_DIMENSIONS: dict[str, int] = {
     "source_label": _SESSION_BREAKDOWN_TOP_N,
     "endpoint": _BREAKDOWN_TOP_N,
     "provider": _BREAKDOWN_TOP_N,
+    "organization": _BREAKDOWN_TOP_N,
 }
 
 # The failure taxonomy (``errors_by_status_code``) is a GROUP BY pass like the
@@ -68,7 +70,16 @@ _SUMMARY_DIMENSIONS: dict[str, int] = {
 # It is the one dimension whose response field is not ``by_<name>``.
 _ERROR_TAXONOMY_DIMENSION = "status_code"
 _TOOL_DIMENSION = "tool"
-_ALL_SUMMARY_DIMENSIONS: set[str] = set(_SUMMARY_DIMENSIONS) | {_ERROR_TAXONOMY_DIMENSION, _TOOL_DIMENSION}
+# What a summary computes when the caller names no dimension: every breakdown but
+# ``organization``, plus the failure taxonomy and the tool pass. ``organization``
+# is out of the default on purpose: it attributes rows to organizations through
+# their workspaces, so a tenant or key summary computes it only when the caller
+# asks for it by name; the deployment-wide admin summary passes the full
+# vocabulary explicitly so its default still computes every breakdown.
+_DEFAULT_SUMMARY_DIMENSIONS: set[str] = (set(_SUMMARY_DIMENSIONS) - {"organization"}) | {
+    _ERROR_TAXONOMY_DIMENSION,
+    _TOOL_DIMENSION,
+}
 
 # A grouped series names its dimension by the column; a breakdown by the response field.
 _SERIES_DIMENSIONS: dict[str, str] = {"model": "model", "user_id": "user", "api_key_id": "api_key", "source": "source"}
@@ -77,17 +88,25 @@ _SERIES_DIMENSIONS: dict[str, str] = {"model": "model", "user_id": "user", "api_
 class UsageService:
     """Usage rows, read inside a scope the caller derived.
 
-    A breakdown by user or by key is labeled with the user's alias or the key's
-    name, read through the domains that own them.
+    A breakdown by user, by key or by organization is labeled with the user's
+    alias, the key's name or the organization's name, read through the domains
+    that own them.
     """
 
     def __init__(
-        self, uow: UnitOfWork, usage_logs: UsageLogRepository, *, keys: ApiKeyService, users: UserAccess
+        self,
+        uow: UnitOfWork,
+        usage_logs: UsageLogRepository,
+        *,
+        keys: ApiKeyService,
+        users: UserAccess,
+        organizations: OrganizationRepository,
     ) -> None:
         self._uow = uow
         self._usage_logs = usage_logs
         self._keys = keys
         self._users = users
+        self._organizations = organizations
 
     async def reassign_owner(self, user_ids: Collection[str], to_user_id: str) -> None:
         """Move these users' usage onto ``to_user_id``, clearing the caller-supplied fields that could name a person."""
@@ -190,13 +209,15 @@ class UsageService:
         """Totals, the requested breakdowns and a zero-filled series over a bounded window.
 
         Each breakdown is its own ``GROUP BY`` pass, so ``dimensions`` names the
-        ones to compute; ``None`` computes them all.
+        ones to compute. ``None`` computes every breakdown but ``organization``,
+        which a read gets only by naming it: the deployment-wide admin summary
+        passes the full vocabulary explicitly to keep its default complete.
         """
         start, end = resolve_window(filters.start_date, filters.end_date)
         filters = replace(filters, start_date=start, end_date=end)
         # ``none`` is dropped rather than rejected: it exists only so a caller can send
         # an empty selection, and it never contributes a dimension of its own.
-        requested = _ALL_SUMMARY_DIMENSIONS if dimensions is None else {d for d in dimensions if d != "none"}
+        requested = _DEFAULT_SUMMARY_DIMENSIONS if dimensions is None else {d for d in dimensions if d != "none"}
         async with self._uow:
             # The totals and every requested breakdown come back from one read, so
             # a summary that names several dimensions scans the window once rather
@@ -246,6 +267,7 @@ class UsageService:
             by_model=breakdowns.get("model", []),
             by_user=breakdowns.get("user", []),
             by_api_key=breakdowns.get("api_key", []),
+            by_organization=breakdowns.get("organization", []),
             by_source=breakdowns.get("source", []),
             by_source_label=breakdowns.get("source_label", []),
             by_endpoint=breakdowns.get("endpoint", []),
@@ -305,11 +327,11 @@ class UsageService:
     async def _labeled(self, rows: list[UsageGroupRow], totals: UsageTotals, *, dimension: str) -> list[UsageGroupRow]:
         """One dimension's top groups, labeled where the key is an opaque id, with the remainder folded.
 
-        The user and key dimensions are labeled because their keys are ids:
-        resolving the label here is what lets a client offer a user or key filter
-        without holding those whole tables. A model is labeled and grouped with
-        its other spellings (:func:`grouped_models`); a source or endpoint
-        already reads as its own name.
+        The user, key and organization dimensions are labeled because their keys
+        are ids: resolving the label here is what lets a client offer a user, key
+        or organization filter without holding those whole tables. A model is
+        labeled and grouped with its other spellings (:func:`grouped_models`); a
+        source or endpoint already reads as its own name.
         """
         if dimension == "model":
             return _with_fold(grouped_models(rows), totals)
@@ -318,6 +340,13 @@ class UsageService:
             labels = await self._users.aliases(keys)
         elif dimension == "api_key":
             labels = await self._keys.key_names(keys, workspace_ids=None)
+        elif dimension == "organization":
+            # The repository canonicalizes the grouped uuid to str, which is what
+            # these keys read as; the lookup returns to that spelling.
+            labels = {
+                str(organization_id): name
+                for organization_id, name in (await self._organizations.names({uuid.UUID(key) for key in keys})).items()
+            }
         else:
             labels = {}
         if labels:

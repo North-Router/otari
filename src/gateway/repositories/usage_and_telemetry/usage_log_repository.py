@@ -28,6 +28,11 @@ from gateway.core.unit_of_work import UnitOfWork
 from gateway.core.usage import MIN_THROUGHPUT_TOKENS
 from gateway.models.usage import SERVED_HERE_SLUG, UsageLog
 from gateway.repositories.base_repository import BaseRepository
+from gateway.repositories.tenancy.workspace_repository import (
+    ids_in_organization,
+    join_to_organization,
+    organization_group_column,
+)
 from gateway.schemas.usage_and_telemetry import (
     ANY_TOOL,
     GATEWAY_TOOL_NAMES,
@@ -221,6 +226,10 @@ class UsageFilters:
     deployment_paid: bool | None = None
     request_group_id: list[str] | None = None
     workspace_id: uuid.UUID | None = None
+    # Narrows the read to one organization's workspaces. usage_logs has no
+    # organization column, so the row's workspace decides it; the caller's scope
+    # still ANDs on top, so a client filter can only narrow it further.
+    organization_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -263,7 +272,19 @@ _GROUP_COLUMNS: dict[str, Any] = {
     "source_label": UsageLog.source_label,
     "endpoint": UsageLog.endpoint,
     "provider": UsageLog.provider,
+    # Reached through the row's workspace: usage_logs has no organization column.
+    "organization": organization_group_column(),
 }
+
+
+def _group_key(value: Any) -> str | None:
+    """A group key as the wire's ``str | None``.
+
+    Every grouped column but one already reads as text; the organization column
+    reads as a uuid, and ``str`` of one is the same canonical spelling on both
+    dialects, which is what the label lookup keys on.
+    """
+    return None if value is None else str(value)
 
 
 def _scope_conditions(scope: UsageScope) -> list[ColumnElement[bool]]:
@@ -293,6 +314,9 @@ def usage_conditions(filters: UsageFilters, scope: UsageScope, dialect: str) -> 
     conditions = _scope_conditions(scope)
     if filters.workspace_id is not None:
         conditions.append(UsageLog.workspace_id == filters.workspace_id)
+    if filters.organization_id is not None:
+        # The row's workspace decides its organization (ids_in_organization).
+        conditions.append(UsageLog.workspace_id.in_(ids_in_organization(filters.organization_id)))
     if filters.start_date is not None:
         conditions.append(UsageLog.timestamp >= utc_bound(filters.start_date))
     if filters.end_date is not None:
@@ -837,9 +861,12 @@ class UsageLogRepository(BaseRepository[UsageLog, Never, Never]):
         # one dimension's breakdown, or the grand total where all are 1.
         indicators = [func.grouping(column).label(f"grouping_{i}") for i, column in enumerate(columns)]
         values = [column.label(f"value_{i}") for i, column in enumerate(columns)]
+        grouped_select = select(*indicators, *values, *_totals_aggregates(filters.status))
+        if "organization" in names:
+            # The organization column belongs to the joined table; see groups().
+            grouped_select = join_to_organization(grouped_select, UsageLog.workspace_id)
         grouped = (
-            select(*indicators, *values, *_totals_aggregates(filters.status))
-            .where(*usage_conditions(filters, scope, dialect_name(self.db)))
+            grouped_select.where(*usage_conditions(filters, scope, dialect_name(self.db)))
             .group_by(func.grouping_sets(*[tuple_(column) for column in columns], tuple_()))
             .subquery()
         )
@@ -874,7 +901,7 @@ class UsageLogRepository(BaseRepository[UsageLog, Never, Never]):
             index = grouped_away.index(0)
             groups[names[index]].append(
                 UsageGroupRow(
-                    key=mapping[f"value_{index}"],
+                    key=_group_key(mapping[f"value_{index}"]),
                     cost=float(mapping["cost"]),
                     tokens=int(mapping["billed_input_tokens"]) + int(mapping["billed_output_tokens"]),
                     requests=int(mapping["request_count"]),
@@ -905,21 +932,21 @@ class UsageLogRepository(BaseRepository[UsageLog, Never, Never]):
             _tag_expr(tag_key, dialect_name(self.db)) if tag_key is not None else _GROUP_COLUMNS[cast("str", dimension)]
         )
         cost_sum = func.coalesce(func.sum(UsageLog.cost), 0.0)
-        stmt = (
-            select(
-                column,
-                cost_sum,
-                _billed_input_sum() + _billed_output_sum(),
-                _request_count_expr(filters.status),
-            )
-            .where(*usage_conditions(filters, scope, dialect_name(self.db)))
-            .group_by(column)
-            .order_by(cost_sum.desc())
-        )
+        stmt = select(
+            column,
+            cost_sum,
+            _billed_input_sum() + _billed_output_sum(),
+            _request_count_expr(filters.status),
+        ).where(*usage_conditions(filters, scope, dialect_name(self.db)))
+        if dimension == "organization":
+            # The organization column belongs to the joined table; see
+            # join_to_organization.
+            stmt = join_to_organization(stmt, UsageLog.workspace_id)
+        stmt = stmt.group_by(column).order_by(cost_sum.desc())
         if limit is not None:
             stmt = stmt.limit(limit)
         return [
-            UsageGroupRow(key=row[0], cost=float(row[1]), tokens=int(row[2]), requests=int(row[3]))
+            UsageGroupRow(key=_group_key(row[0]), cost=float(row[1]), tokens=int(row[2]), requests=int(row[3]))
             for row in (await self.db.execute(stmt)).all()
         ]
 

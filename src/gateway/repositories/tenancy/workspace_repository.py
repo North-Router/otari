@@ -37,6 +37,21 @@ def ids_in_organization(organization_id: uuid.UUID) -> Select[uuid.UUID]:
     return select(col(Workspace.id)).where(col(Workspace.organization_id) == organization_id)
 
 
+def organization_group_column() -> Any:
+    """The column an organization breakdown groups by: a row's organization is its workspace's."""
+    return col(Workspace.organization_id)
+
+
+def join_to_organization(stmt: Select[Any], workspace_fk: Any) -> Select[Any]:
+    """Join ``stmt`` to the workspace its ``workspace_fk`` column names.
+
+    For a read that groups usage rows by organization: usage_logs has no
+    organization column, so the row's workspace decides it. The FK is NOT NULL
+    with ON DELETE RESTRICT, so the join neither drops nor duplicates a row.
+    """
+    return stmt.join(Workspace, workspace_fk == Workspace.id)
+
+
 class WorkspaceRepository(BaseRepository[Workspace, WorkspaceCreate, WorkspaceUpdate]):
     """Repository for workspace rows."""
 
