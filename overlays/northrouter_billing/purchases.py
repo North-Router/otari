@@ -60,6 +60,7 @@ CHECKOUT_DIFFERENT_AMOUNT = "This purchase was already started with a different 
 CHECKOUT_ALREADY_PAID = "This purchase is already paid. Start a new purchase to buy more credits."
 CHECKOUT_EXPIRED = "This checkout has expired. Start a new purchase."
 CHECKOUT_IN_PROGRESS = "This purchase is already being started. Try again in a moment."
+CHECKOUT_KEY_REUSED = "This purchase could not be started. Start a new purchase."
 CHECKOUTS_PER_USER_PER_HOUR = 10
 CHECKOUTS_PER_ORG_PER_HOUR = 30
 _CENT = Decimal("0.01")
@@ -301,9 +302,13 @@ async def create_checkout(
             idempotency_key=f"nr-checkout:{org.id}:{user_id}:{client_key}",
         )
     except StripeError as exc:
-        if exc.is_idempotency_conflict:
-            # Only a request under the same key still in flight, not yet recorded, gets here.
+        if exc.is_idempotency_key_in_use:
+            # A request under the same key is still in flight and not yet recorded.
             raise PurchaseRefused(409, CHECKOUT_IN_PROGRESS) from exc
+        if exc.is_idempotency_conflict:
+            # Stripe made a session under this key, but recording it failed, and this retry's
+            # parameters (its expiry time) differ. The key can never succeed now.
+            raise PurchaseRefused(409, CHECKOUT_KEY_REUSED) from exc
         raise
     session_id = object_id(session)
     url = session.get("url")
@@ -364,10 +369,39 @@ def _uuid(value: Any) -> uuid.UUID | None:
 
 
 def is_ours(session: Mapping[str, Any]) -> bool:
-    """Whether a Checkout Session was created by this overlay for a credit purchase."""
+    """Whether a Checkout Session looks like one this overlay made for a credit purchase.
+
+    A quick filter on the session alone. ``fulfil_session`` also requires the checkout
+    this overlay recorded when it made the session.
+    """
     metadata = session.get("metadata") or {}
     reference = metadata.get("organization_id") if isinstance(metadata, Mapping) else None
     return isinstance(reference, str) and reference == session.get("client_reference_id")
+
+
+async def _checkout_problem(
+    db: AsyncSession,
+    settings: BillingSettings,
+    session_id: str,
+    organization_id: uuid.UUID | None,
+    subtotal: int,
+) -> str | None:
+    """Why a paid session does not match the checkout this overlay recorded for it, or ``None`` when it does.
+
+    Any session on the Stripe account can carry our metadata (a Payment Link, or one
+    made in the Stripe Dashboard), so only a session this overlay made is credited.
+    """
+    checkout = await db.get(NrStripeCheckout, session_id)
+    if checkout is None:
+        return "no checkout was recorded for this session, so North Router did not create it"
+    org = await db.get(NrOrg, checkout.org_id)
+    if org is None or org.otari_org_id != organization_id:
+        return "the session names a different organization from its recorded checkout"
+    if checkout.amount_minor != subtotal:
+        return "the amount charged before tax does not match its recorded checkout"
+    if checkout.livemode != settings.stripe_livemode:
+        return "the recorded checkout is from the other Stripe mode"
+    return None
 
 
 async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: Mapping[str, Any]) -> FulfilOutcome:
@@ -410,6 +444,8 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     # must not leave a paid purchase uncredited.
     elif payment_intent is None:
         problem = "paid session has no payment"
+    if problem is None and isinstance(subtotal, int):
+        problem = await _checkout_problem(db, settings, session_id, organization_id, subtotal)
     if problem is not None or credits is None or organization_id is None or payment_intent is None:
         logger.error("Stripe checkout %s was not credited: %s", session_id, problem)
         await _alert_not_credited(db, session, problem or "the session does not add up")
@@ -607,8 +643,33 @@ async def apply_refund(
     return "already reversed"
 
 
+_DISPUTE_STATUS_PREFIX = "Payment disputed ("
+
+
 def _dispute_status_reason(dispute_id: str) -> str:
-    return f"Payment disputed ({dispute_id})"
+    return f"{_DISPUTE_STATUS_PREFIX}{dispute_id})"
+
+
+def _suspended_by_a_dispute(org: NrOrg) -> bool:
+    return org.status == "suspended" and (org.suspend_reason or "").startswith(_DISPUTE_STATUS_PREFIX)
+
+
+async def _another_dispute_open(db: AsyncSession, payment: NrStripePayment) -> bool:
+    """Whether another of the organization's purchases is still disputed.
+
+    A lost dispute keeps its payment marked disputed, so after one the operator
+    reactivates the organization by hand.
+    """
+    found = await db.scalar(
+        select(NrStripePayment.checkout_session_id)
+        .where(
+            NrStripePayment.org_id == payment.org_id,
+            NrStripePayment.disputed.is_(True),
+            NrStripePayment.checkout_session_id != payment.checkout_session_id,
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def apply_dispute(
@@ -662,9 +723,19 @@ async def apply_dispute(
                     payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
             taken = await db.get(NrGrantEvent, withdrawn_key)
         payment.disputed = True
-        applied, _ = await apply_status(
-            db, org, status="suspended", reason=status_reason, effective_at=when, principal=PRINCIPAL
-        )
+        await db.refresh(org)
+        # An operator's suspension is left as it is, so winning the dispute can never lift it.
+        # A suspension from another dispute is taken over: it is lifted only once no dispute is open.
+        kept = org.suspend_reason if org.status == "suspended" and not _suspended_by_a_dispute(org) else None
+        applied = False
+        if kept is None:
+            applied, _ = await apply_status(
+                db, org, status="suspended", reason=status_reason, effective_at=when, principal=PRINCIPAL
+            )
+        if kept is not None:
+            suspended = f"no, it was already suspended ({kept})"
+        else:
+            suspended = "yes" if applied else "no, a newer status decision stands"
         if withdrawn:
             await notifications.alert_operator(
                 db,
@@ -676,7 +747,7 @@ async def apply_dispute(
                     f"Organization: {org.otari_org_id}",
                     f"Disputed amount: {amount} (minor units)",
                     f"Credits removed: {-_money(taken.amount) if taken is not None else 0}",
-                    f"Organization suspended: {'yes' if applied else 'no, a newer status decision stands'}",
+                    f"Organization suspended: {suspended}",
                     "",
                     "Respond to the dispute in the Stripe Dashboard. If it is won, the credits are restored and",
                     "the suspension lifted automatically. If it is lost, the organization stays suspended until",
@@ -687,10 +758,14 @@ async def apply_dispute(
             "Stripe dispute %s on organization %s: credits removed, suspension %s",
             dispute_id,
             org.otari_org_id,
-            "applied" if applied else "superseded by a newer decision",
+            "applied" if applied else "not applied: " + suspended,
         )
         if withdrawn:
-            return "credits removed and organization suspended"
+            return (
+                "credits removed and organization suspended"
+                if applied
+                else f"credits removed, not suspended: {suspended}"
+            )
 
     restore = -_money(taken.amount) if taken is not None else _ZERO
     if restore > 0:
@@ -708,8 +783,9 @@ async def apply_dispute(
             payment.credits_reversed = _money(_money(payment.credits_reversed) - restore)
     payment.disputed = False
     await db.refresh(org)
-    # Only lift a suspension this dispute caused; one an operator or another dispute imposed stays.
-    if org.status == "suspended" and org.suspend_reason == status_reason:
+    # Only a dispute's suspension is lifted, and only once none of the organization's disputes is open.
+    # An operator's suspension stays.
+    if _suspended_by_a_dispute(org) and not await _another_dispute_open(db, payment):
         await apply_status(
             db,
             org,

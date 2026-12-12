@@ -44,6 +44,18 @@ class StripeError(Exception):
     def is_idempotency_conflict(self) -> bool:
         return self.error_type == "idempotency_error" or self.code == "idempotency_key_in_use"
 
+    @property
+    def is_idempotency_key_in_use(self) -> bool:
+        """Whether another request under the same key is still in progress.
+
+        Any other idempotency conflict means the key was used before with different parameters.
+        """
+        return self.code == "idempotency_key_in_use" or (self.error_type == "idempotency_error" and self.status == 409)
+
+    @property
+    def is_not_found(self) -> bool:
+        return self.status == 404
+
 
 def encode_form(params: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Flatten nested parameters the way Stripe reads them: ``a[b][0][c]=v``."""

@@ -318,7 +318,11 @@ async def _claim(session: AsyncSession, tried: set[uuid.UUID]) -> NrNotification
 
 
 async def _skip_reason(session: AsyncSession, row: NrNotification, settings: BillingSettings) -> str | None:
-    """Why a customer mail is no longer worth sending: the organization topped up before it went out."""
+    """Why a balance mail is no longer worth sending, or ``None`` to send it.
+
+    Skipping one for a suspended organization arms its kind again, so the next fall
+    in balance after the organization is reactivated sends it.
+    """
     if row.kind not in (LOW_BALANCE, CREDITS_EXHAUSTED) or row.org_id is None:
         return None
     org = await session.get(NrOrg, row.org_id, populate_existing=True)
@@ -326,12 +330,20 @@ async def _skip_reason(session: AsyncSession, row: NrNotification, settings: Bil
         return "organization is gone"
     if org.status != "active":
         # Suspended (a dispute, or an operator): it cannot add credits, and the operator was told.
+        if row.kind == LOW_BALANCE:
+            org.low_balance_armed = True
+        else:
+            org.exhausted_armed = True
         return "organization is suspended"
     balance = _money(org.balance)
     if row.kind == CREDITS_EXHAUSTED and not is_exhausted(balance, settings):
         return "credits were added before it was sent"
     if row.kind == LOW_BALANCE and balance > threshold_for(org, settings):
         return "credits were added before it was sent"
+    if row.kind == LOW_BALANCE and is_exhausted(balance, settings):
+        # A charge in two currencies posts two rows, and each can cross a line: the
+        # credits-exhausted mail covers this one.
+        return "credits are exhausted, and the credits-exhausted mail covers it"
     return None
 
 

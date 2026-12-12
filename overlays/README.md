@@ -63,7 +63,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
 | `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe fails or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
-| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits. Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
@@ -419,7 +419,9 @@ returns the stored session without calling Stripe again, however much later it
 comes. It answers `409` instead when the amount differs, when the session is
 already paid, or when it expires within two minutes; the dashboard then starts
 over with a new key. The key is also Stripe's idempotency key, which covers two
-requests racing before either is recorded.
+requests racing before either is recorded: the second gets a `409` saying the
+purchase is already being started. If Stripe made a session but recording it
+failed, a retry under the key gets a `409` asking for a new purchase.
 
 Stripe returns the customer to `NORTHROUTER_BILLING_URL?checkout=success&session_id=...`
 and the dashboard calls `GET /me/checkout-sessions/{id}`. The session is read
@@ -431,8 +433,11 @@ arrives first.
 A session is credited only when Stripe says it is complete and paid, in CAD, in
 the key's mode, for the organization named in both its metadata and
 `client_reference_id`, and when the credits recorded at creation equal the
-amount charged before tax. Anything else credits nothing and is logged as an
-error for an operator.
+amount charged before tax. The overlay must also have recorded the session when
+it made it, for the same organization, amount and mode, so a session made any
+other way on the Stripe account (a Payment Link, or one made in the Stripe
+Dashboard) is never credited. Anything else credits nothing, is logged as an
+error and raises an operator alert.
 
 ### Webhook
 
@@ -456,8 +461,8 @@ from Stripe rather than trusting the event body, so events may arrive in any ord
 | Session completed | Credits the purchase. |
 | Refund created or updated | Removes the refund's share of the purchase's credits: refund over amount paid, tax included, times credits bought, capped at what is left. The balance may go negative. |
 | Refund failed or cancelled | Restores what that refund removed. |
-| Dispute funds withdrawn | Removes the disputed share and suspends the organization. |
-| Dispute funds reinstated | Restores those credits and lifts the suspension, unless an operator or another dispute has suspended the organization since. |
+| Dispute funds withdrawn | Removes the disputed share and suspends the organization. An organization an operator already suspended keeps the operator's suspension. |
+| Dispute funds reinstated | Restores those credits. Lifts the suspension only when a dispute imposed it and none of the organization's other purchases is still disputed. An operator's suspension stays. A lost dispute keeps its purchase disputed, so after one an operator reactivates the organization. |
 
 Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
 in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
@@ -543,8 +548,11 @@ verified address, read when the mail is sent, less anyone who turned that kind
 off in Account settings (`PUT /me/notifications`). Members get none. Each
 crossing mails once: the balance must rise back above the line before the next
 crossing mails again, and a charge that crosses both lines sends only the
-exhausted mail. A low-balance or exhausted mail whose organization topped up
-before the sweep ran is skipped. Without mail configured, rows are marked
+exhausted mail. That includes a charge whose model and tools are priced in
+different currencies, which posts two ledger rows. A low-balance or exhausted
+mail whose organization topped up before the sweep ran is skipped. One for a
+suspended organization is skipped too, and the next fall in balance after the
+organization is reactivated sends it. Without mail configured, rows are marked
 `skipped` rather than kept, so turning mail on later does not send a backlog.
 
 The threshold is per organization: owners and admins set it in Account settings,

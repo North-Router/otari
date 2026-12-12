@@ -292,7 +292,6 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     purchase_max = _decimal(env, "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", DEFAULT_PURCHASE_MAX)
     if purchase_min < STRIPE_MIN_CAD:
         raise ValueError(f"NORTHROUTER_STRIPE_MIN_PURCHASE_CAD must be at least {STRIPE_MIN_CAD}")
-    # A purchase is a grant, so checkout also caps it at the max grant when it applies one.
     if purchase_max < purchase_min:
         raise ValueError("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be below NORTHROUTER_STRIPE_MIN_PURCHASE_CAD")
     presets = _presets(env, "NORTHROUTER_STRIPE_PRESETS_CAD", purchase_min, purchase_max)
@@ -310,6 +309,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
             "NORTHROUTER_STRIPE_PURCHASES_ENABLED needs NORTHROUTER_STRIPE_SECRET_KEY and "
             "NORTHROUTER_STRIPE_WEBHOOK_SECRET"
         )
+    # Checkout refuses an amount above the max grant, so a larger purchase maximum would offer
+    # amounts and presets that are always refused.
+    if purchases_switch and purchase_max > max_grant:
+        raise ValueError(f"NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be above {max_grant_name}")
     tax_code = env.get("NORTHROUTER_STRIPE_TAX_CODE", "").strip() or None
     if tax_code is not None and not re.fullmatch(r"txcd_\d{8}", tax_code):
         raise ValueError("NORTHROUTER_STRIPE_TAX_CODE must be a Stripe tax code (txcd_ and eight digits)")

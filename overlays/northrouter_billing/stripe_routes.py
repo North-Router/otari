@@ -186,11 +186,15 @@ async def confirm_checkout_session(
     stripe = _require_purchases(settings, client)
     otari_org_id, org, _role = await _caller_org(identity, db, manager=True)
     checkout = await db.get(NrStripeCheckout, session_id) if session_id.startswith("cs_") else None
-    if checkout is None or org is None or checkout.org_id != org.id:
+    if checkout is None or org is None or checkout.org_id != org.id or checkout.livemode != settings.stripe_livemode:
         raise HTTPException(status_code=404, detail="Purchase not found")
     try:
         session = await stripe.get(f"/v1/checkout/sessions/{session_id}")
     except StripeError as exc:
+        if exc.is_not_found:
+            # Stripe reached and answered: this key's account has no such session.
+            logger.error("Stripe has no checkout %s on this account", session_id)
+            raise HTTPException(status_code=404, detail="Purchase not found") from exc
         logger.error("Stripe could not return checkout %s: %s", session_id, exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
     if session.get("client_reference_id") != str(otari_org_id):
@@ -341,6 +345,9 @@ async def open_purchase_document(
             f"/v1/checkout/sessions/{session_id}", {"expand": ["payment_intent.latest_charge", "invoice"]}
         )
     except StripeError as exc:
+        if exc.is_not_found:
+            logger.error("Stripe has no checkout %s on this account", session_id)
+            return _document_page(404, "This purchase was not found.")
         logger.error("Stripe could not return checkout %s for its %s: %s", session_id, document, exc)
         return _document_page(502, _STRIPE_DOWN)
     row = _purchase_row(session)

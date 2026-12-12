@@ -21,12 +21,13 @@ from gateway.core.config import GatewayConfig
 from gateway.exceptions import TenancyError
 from gateway.models.tenancy import DashboardSession, Organization
 from gateway.models.tenancy import User as TenancyUser
-from gateway.ports.billing_port import NO_TOOLS
+from gateway.ports.billing_port import NO_TOOLS, BilledModel, ToolUse
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
 from gateway.services.mail.mailer import Mailer
 from gateway.services.mail.message import MailDelivery, MailMessage
 from northrouter_billing import notifications
 from northrouter_billing.adapter import NorthRouterBillingAdapter, post_ledger
+from northrouter_billing.fx import record_rate
 from northrouter_billing.models import NrNotification, NrNotificationOptOut, NrOrg
 from northrouter_billing.notification_routes import notification_router
 from northrouter_billing.settings import current_settings, load_settings
@@ -157,6 +158,45 @@ async def test_one_charge_that_crosses_both_lines_sends_only_the_exhausted_mail(
 
 
 @pytest.mark.asyncio
+async def test_a_charge_in_two_currencies_that_crosses_both_lines_mails_only_that_credits_are_exhausted(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_TOOL_PRICE_CURRENCY", "USD")
+    configure_from_environment()
+    await record_rate(
+        db,
+        from_currency="USD",
+        base_rate=Decimal("1.3712"),
+        reference_rate=None,
+        reference_provider=None,
+        source="stripe",
+        source_ref="fxq_test",
+        margin_percent=Decimal("0"),
+        now=datetime.now(UTC),
+    )
+    org_id, org, owner = await _org(db, "2")
+    billed = BilledModel(provider="vllm", model="llama", open_weights=True, instance="sovereign")
+    # C$1.00 for the model takes the balance to 1.00, under the threshold; US$0.50 of search
+    # (C$0.6856) takes it under the 1.00 floor. Each is its own ledger row.
+    await NorthRouterBillingAdapter(db).charge(
+        organization_id=org_id,
+        amount=Decimal("1.50"),
+        billed=billed,
+        tools={"web_search": ToolUse(calls=2, amount=Decimal("0.50"))},
+    )
+    await db.commit()
+    assert await _kinds(db, org) == ["low_balance", "credits_exhausted"]
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["sent"] == 1
+    exhausted = await db.scalar(select(NrNotification).where(NrNotification.kind == "credits_exhausted"))
+    assert exhausted is not None and exhausted.state == "sent"
+    low = await db.scalar(select(NrNotification).where(NrNotification.kind == "low_balance"))
+    assert low is not None and low.state == "skipped"
+    assert low.last_error == "credits are exhausted, and the credits-exhausted mail covers it"
+    assert owner.email in mailer.to()
+
+
+@pytest.mark.asyncio
 async def test_rising_or_a_grant_into_low_balance_never_mails(db: AsyncSession) -> None:
     org_id, org, _owner = await _org(db, "1")
     await _top_up(db, org, "2")  # 3: low, but it rose
@@ -217,6 +257,21 @@ async def test_a_suspended_organization_is_not_told_to_add_credits(db: AsyncSess
     assert (await _sweep(db, mailer))["skipped"] == 1
     assert await db.scalar(select(NrNotification.last_error)) == "organization is suspended"
     assert not mailer.sent
+
+
+@pytest.mark.asyncio
+async def test_a_mail_skipped_while_suspended_is_sent_on_the_next_fall_after_reactivation(db: AsyncSession) -> None:
+    org_id, org, _owner = await _org(db, "20")
+    await _spend(db, org_id, "16")  # 4: low
+    org.status = "suspended"
+    await db.commit()
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["skipped"] == 1
+    org.status = "active"
+    await db.commit()
+    await _spend(db, org_id, "0.5")  # 3.5: still low, and the suspension kept it from being told
+    assert await _kinds(db, org) == ["low_balance", "low_balance"]
+    assert (await _sweep(db, mailer))["sent"] == 1
 
 
 @pytest.mark.asyncio

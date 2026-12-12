@@ -75,6 +75,8 @@ class FakeStripe:
         self.requests: list[httpx.Request] = []
         self.forms: list[dict[str, str]] = []
         self.idempotent: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
+        # Keys whose first request Stripe is still processing.
+        self.in_flight: set[str] = set()
         self.fail_next: list[int] = []
         self.fail_session_creates = 0
         self.before_request: Callable[[httpx.Request], Awaitable[None]] | None = None
@@ -102,6 +104,11 @@ class FakeStripe:
         query = dict(parse_qsl(urlsplit(str(request.url)).query))
         self.forms.append(form)
         key = request.headers.get("Idempotency-Key")
+        if request.method == "POST" and key is not None and key in self.in_flight:
+            return httpx.Response(
+                409,
+                json={"error": {"type": "idempotency_error", "code": "idempotency_key_in_use", "message": "In use"}},
+            )
         if request.method == "POST" and key is not None and key in self.idempotent:
             earlier, response = self.idempotent[key]
             if earlier != form:
@@ -414,6 +421,18 @@ def test_purchases_need_the_key_and_a_webhook_secret() -> None:
         {**base, "NORTHROUTER_STRIPE_SECRET_KEY": SECRET_KEY, "NORTHROUTER_STRIPE_WEBHOOK_SECRET": WEBHOOK_SECRET}
     )
     assert not keyed.purchases_enabled, "a key alone (for exchange rates) must not open purchases"
+    purchases = {
+        **base,
+        "NORTHROUTER_STRIPE_SECRET_KEY": SECRET_KEY,
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET": WEBHOOK_SECRET,
+        "NORTHROUTER_STRIPE_PURCHASES_ENABLED": "true",
+    }
+    with pytest.raises(ValueError, match="NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be above NORTHROUTER_MAX_GRANT"):
+        load_settings({**purchases, "NORTHROUTER_MAX_GRANT": "100"})
+    assert load_settings({**purchases, "NORTHROUTER_MAX_GRANT": "500"}).purchases_enabled
+    assert load_settings({**base, "NORTHROUTER_MAX_GRANT": "100"}).max_grant == Decimal("100"), (
+        "without purchases the purchase range does not matter"
+    )
     on = load_settings(
         {
             **base,
@@ -645,18 +664,36 @@ async def test_a_repeated_key_is_refused_once_its_session_has_expired_or_been_pa
 async def test_a_key_stripe_still_holds_for_a_request_in_flight_is_a_409(
     stripe_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
-    _org_id, owner = await _owner(db)
+    org_id, owner = await _owner(db)
     async with await _signed_in(db, owner, fake) as client:
-        # The first request under this key reached Stripe but has not recorded its session yet.
-        await _buy(client, "10", key="in-flight-key")
-        await db.execute(delete(NrStripeCheckout))
-        await db.commit()
-        fake.idempotent = {key: ({}, body) for key, (_form, body) in fake.idempotent.items()}
+        await _buy(client, "10", key="other-key-0001")  # creates the billing row the Stripe key names
+        org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id))
+        assert org is not None
+        # The first request under this key is still being processed by Stripe.
+        fake.in_flight.add(f"nr-checkout:{org.id}:{owner.id}:in-flight-key")
         response = await client.post(
             f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "in-flight-key"}
         )
     assert response.status_code == 409
     assert "already being started" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_session_was_never_recorded_asks_for_a_new_purchase(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        # Stripe made the session, but recording it failed; the retry's expiry time differs.
+        await _buy(client, "10", key="unrecorded-key")
+        await db.execute(delete(NrStripeCheckout))
+        await db.commit()
+        fake.idempotent = {key: ({}, body) for key, (_form, body) in fake.idempotent.items()}
+        response = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": "unrecorded-key"}
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "This purchase could not be started. Start a new purchase."
 
 
 @pytest.mark.asyncio
@@ -776,6 +813,27 @@ async def test_another_organizations_checkout_is_not_found(stripe_on: None, db: 
 
 
 @pytest.mark.asyncio
+async def test_a_checkout_stripe_does_not_have_is_not_found_rather_than_stripe_down(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        other_mode = (await _buy(client))["id"]
+        row = await db.get(NrStripeCheckout, other_mode)
+        assert row is not None
+        row.livemode = True
+        await db.commit()
+        asked = len(fake.requests)
+        assert (await client.get(f"{BASE}/me/checkout-sessions/{other_mode}")).status_code == 404
+        assert len(fake.requests) == asked, "a checkout from the other mode is not looked up in Stripe"
+
+        missing = (await _buy(client))["id"]
+        del fake.sessions[missing]
+        response = await client.get(f"{BASE}/me/checkout-sessions/{missing}")
+    assert (response.status_code, response.json()["detail"]) == (404, "Purchase not found")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("change", "problem"),
     [
@@ -798,6 +856,41 @@ async def test_a_session_that_does_not_add_up_credits_nothing(
 
 
 @pytest.mark.asyncio
+async def test_only_a_session_with_a_matching_recorded_checkout_is_credited(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    other_org, _other_owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        session_id = (await _buy(client))["id"]
+    paid = fake.pay(session_id)
+    elsewhere = str(other_org)
+    cases = [
+        # Made outside North Router (a Payment Link, the Stripe Dashboard) with our metadata.
+        ({"id": "cs_test_unrecorded"}, "no checkout was recorded"),
+        (
+            {"client_reference_id": elsewhere, "metadata": {**paid["metadata"], "organization_id": elsewhere}},
+            "different organization",
+        ),
+    ]
+    for change, problem in cases:
+        outcome = await fulfil_session(db, current_settings(), {**paid, **change})
+        assert outcome.status == "rejected" and problem in (outcome.detail or ""), change
+    checkout = await db.get(NrStripeCheckout, session_id)
+    assert checkout is not None
+    checkout.amount_minor = 4000
+    outcome = await fulfil_session(db, current_settings(), paid)
+    assert outcome.status == "rejected" and "does not match its recorded checkout" in (outcome.detail or "")
+    assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+    alerts = (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+    assert {alert.dedupe_key for alert in alerts} == {
+        "operator:not-credited:cs_test_unrecorded",
+        f"operator:not-credited:{session_id}",
+    }
+    assert await _balance(db, org_id) == Decimal("0")
+
+
+@pytest.mark.asyncio
 async def test_a_paid_purchase_is_credited_after_the_grant_limit_is_lowered_during_checkout(
     stripe_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -805,6 +898,8 @@ async def test_a_paid_purchase_is_credited_after_the_grant_limit_is_lowered_duri
     async with await _signed_in(db, owner, fake) as client:
         session_id = (await _buy(client, "50"))["id"]
         monkeypatch.setenv("NORTHROUTER_MAX_GRANT", "10")
+        monkeypatch.setenv("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", "10")
+        monkeypatch.setenv("NORTHROUTER_STRIPE_PRESETS_CAD", "10")
         configure_from_environment()
         delivered = await _deliver(client, fake.event("checkout.session.completed", fake.pay(session_id)))
     assert delivered.json()["outcome"] == "applied"
@@ -1111,6 +1206,68 @@ async def test_a_closed_dispute_does_not_lift_a_suspension_it_did_not_cause(
     org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True))
     assert org is not None and org.status == "suspended" and org.suspend_reason == "Fraud review"
     assert await _balance(db, org_id) == Decimal("30"), "the credits still come back"
+
+
+async def _org_row(db: AsyncSession, org_id: uuid.UUID) -> NrOrg:
+    org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True))
+    assert org is not None
+    return org
+
+
+@pytest.mark.asyncio
+async def test_a_dispute_neither_takes_over_nor_lifts_an_earlier_operator_suspension(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    now = int(time.time())
+    fraud_review = {
+        "status": "suspended",
+        "reason": "Fraud review",
+        "effective_at": datetime.fromtimestamp(now - 3600, UTC).isoformat(),
+    }
+    org_id, _owner_user, client, session_id = await _paid_purchase(db, fake, amount="30")
+    first_seen, _owner2, client2, other = await _paid_purchase(db, fake, amount="20")
+    async with aclosing(client), aclosing(client2):
+        for suspended in (org_id, first_seen):
+            assert (await client.post(f"{BASE}/orgs/{suspended}/status", json=fraud_review, headers=SERVICE)).json()[
+                "applied"
+            ] is True
+        dispute = fake.dispute(session_id)
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute, created=now - 60))
+        during = await _org_row(db, org_id)
+        assert (during.status, during.suspend_reason) == ("suspended", "Fraud review")
+        assert await _balance(db, org_id) == Decimal("0")
+        await _deliver(client, fake.event("charge.dispute.funds_reinstated", dispute, created=now))
+
+        # The same when the reinstatement is the first event seen.
+        await _deliver(client2, fake.event("charge.dispute.funds_reinstated", fake.dispute(other), created=now))
+    for suspended, credits in ((org_id, "30"), (first_seen, "20")):
+        org = await _org_row(db, suspended)
+        assert (org.status, org.suspend_reason) == ("suspended", "Fraud review")
+        assert await _balance(db, suspended) == Decimal(credits), "the credits still come back"
+    [alert] = (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+    assert (
+        "Organization suspended: no, it was already suspended (Fraud review)" in json.loads(alert.payload_json)["lines"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_winning_one_dispute_keeps_the_suspension_while_another_is_open(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, _owner_user, client, first = await _paid_purchase(db, fake, amount="30")
+    now = int(time.time())
+    async with aclosing(client):
+        second = (await _buy(client, "20"))["id"]
+        await _deliver(client, fake.event("checkout.session.completed", fake.pay(second)))
+        first_dispute, second_dispute = fake.dispute(first), fake.dispute(second)
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", first_dispute, created=now - 120))
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", second_dispute, created=now - 60))
+        await _deliver(client, fake.event("charge.dispute.funds_reinstated", second_dispute, created=now - 30))
+        assert (await _org_row(db, org_id)).status == "suspended", "the first dispute is still open"
+        assert await _balance(db, org_id) == Decimal("20")
+        await _deliver(client, fake.event("charge.dispute.funds_reinstated", first_dispute, created=now))
+    assert (await _org_row(db, org_id)).status == "active"
+    assert await _balance(db, org_id) == Decimal("50")
 
 
 # Purchases and reconcile
