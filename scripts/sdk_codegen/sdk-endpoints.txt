@@ -427,6 +427,12 @@ GET /api/v1/admin/users                                         # dashboard-only
 PATCH /api/v1/admin/users/{user_id}                             # dashboard-only
 POST /api/v1/admin/users/{user_id}/password-link                # dashboard-only
 POST /api/v1/admin/users/{user_id}/bootstrap-operator           # operator surface (dashboard and `otari operator handover`)
+# Deployment-wide usage reads, behind the same operator gate as the admin
+# surface above: an SDK caller holds a workspace key, so none is wrapped yet.
+GET /api/v1/admin/usage                                         # dashboard-only
+GET /api/v1/admin/usage/count                                   # dashboard-only
+GET /api/v1/admin/usage/summary                                 # dashboard-only
+GET /api/v1/admin/usage/series                                  # dashboard-only
 # Tenancy: organizations, workspaces, and their memberships. The dashboard's
 # tenancy pages are the consumer; an SDK caller acts inside one workspace with a
 # key that already names it, so none of these is an SDK surface yet. Move to

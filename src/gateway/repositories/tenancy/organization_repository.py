@@ -1,6 +1,7 @@
 """Data access for organizations."""
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +34,19 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         """Whether this deployment holds ``organization_id``."""
         result = await self.db.execute(select(col(Organization.id)).where(col(Organization.id) == organization_id))
         return result.scalar_one_or_none() is not None
+
+    async def names(self, organization_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, str]:
+        """Each of these organizations that has a row, to its name. An id with no row is absent."""
+        if not organization_ids:
+            return {}
+        rows = (
+            await self.db.execute(
+                select(col(Organization.id), col(Organization.name)).where(
+                    col(Organization.id).in_(sorted(organization_ids))
+                )
+            )
+        ).all()
+        return {organization_id: name for organization_id, name in rows}
 
     async def get_by_slug(self, slug: str) -> Organization | None:
         """Return the organization with this slug, or None."""

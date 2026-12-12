@@ -32,6 +32,7 @@ function summary(requests: number, byModel: UsageGroupRow[]): UsageSummary {
     by_model: byModel,
     by_user: [],
     by_api_key: [],
+    by_organization: [],
     by_source: [],
     by_source_label: [],
     by_endpoint: [],

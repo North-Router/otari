@@ -204,9 +204,11 @@ _API_KEY_MULTI_DESC = (
 _DIMENSIONS_DESC = (
     "Which breakdowns to compute; repeatable (dimensions=model&dimensions=user). Each value names the "
     "'by_<value>' response field it fills, except 'status_code', which fills the failure taxonomy in "
-    "'errors_by_status_code'. Omit for every breakdown (the default); pass 'none' for a "
-    "totals-and-series-only response. Each dimension left out skips one GROUP BY scan, so a caller that "
-    "reads only the tiles or the time series should say so. Fields that were not requested come back empty."
+    "'errors_by_status_code'. Omit for every breakdown computed by default: every one but "
+    "'organization', which a tenant read computes only when it is named and the deployment-wide admin "
+    "summary computes by default. Pass 'none' for a totals-and-series-only response. Each dimension "
+    "left out skips one GROUP BY scan, so a caller that reads only the tiles or the time series "
+    "should say so. Fields that were not requested come back empty."
 )
 
 
@@ -522,9 +524,11 @@ async def usage_summary(
     output).
 
     Each breakdown is its own ``GROUP BY`` pass, so a caller that reads only the
-    totals or the series should narrow ``dimensions`` rather than pay for all eight
-    (the dashboard's tiles, timeline context, and model typeahead all do). Omitting
-    the parameter keeps the full set.
+    totals or the series should narrow ``dimensions`` rather than pay for every
+    breakdown (the dashboard's tiles, timeline context, and model typeahead all
+    do). Omitting the parameter computes every breakdown this surface computes
+    by default; the ``organization`` breakdown comes only when it is named
+    explicitly (the deployment-wide admin summary computes it by default).
 
     ``model``, ``user_id``, and ``api_key_id`` are repeatable: several values match
     any of them, so one chart can compare a handful of models, users, or keys.

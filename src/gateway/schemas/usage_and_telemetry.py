@@ -189,8 +189,28 @@ GATEWAY_TOOL_NAMES: tuple[str, ...] = tuple(tool for tool in get_args(ToolFilter
 # Every breakdown a summary can compute; the extra ``none`` is the explicit empty
 # selection (a repeated query param cannot express an empty list on the wire).
 SummaryDimension = Literal[
-    "model", "user", "api_key", "source", "source_label", "endpoint", "provider", "status_code", "tool", "none"
+    "model",
+    "user",
+    "api_key",
+    "source",
+    "source_label",
+    "endpoint",
+    "provider",
+    "organization",
+    "status_code",
+    "tool",
+    "none",
 ]
+
+# The vocabulary minus the explicit empty selection: the dimensions a summary
+# computes when a caller passes them all. Derived from the Literal above so a
+# caller that means "every breakdown" cannot drift from the vocabulary. A
+# tenant-facing summary leaves ``organization`` out of its own default (it
+# computes that breakdown only when named); the deployment-wide admin summary
+# passes this tuple to keep its default complete.
+SUMMARY_DIMENSION_NAMES: tuple[SummaryDimension, ...] = tuple(
+    dimension for dimension in get_args(SummaryDimension) if dimension != "none"
+)
 
 
 class DroppedCandidateRecord(BaseModel):
@@ -589,6 +609,10 @@ class UsageSummary(BaseModel):
     by_model: list[UsageGroupRow]
     by_user: list[UsageGroupRow]
     by_api_key: list[UsageGroupRow]
+    # Spend by organization, attributed through each row's workspace. Empty on
+    # a tenant-facing read unless ``organization`` is named in ``dimensions``;
+    # the deployment-wide admin summary computes it by default.
+    by_organization: list[UsageGroupRow]
     by_source: list[UsageGroupRow]
     # Session/project attribution for agent traffic: a handful of long-running
     # sessions routinely account for most of a workload's tokens, so this is the

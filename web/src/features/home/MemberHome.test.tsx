@@ -103,6 +103,7 @@ function summary(
     by_api_key: [],
     by_endpoint: [],
     by_model: [],
+    by_organization: [],
     by_provider: [],
     by_source: [],
     by_source_label: [],

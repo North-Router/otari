@@ -42,6 +42,7 @@ function emptySummary(): UsageSummary {
     by_model: [],
     by_user: [],
     by_api_key: [],
+    by_organization: [],
     by_source: [],
     by_source_label: [],
     by_endpoint: [],

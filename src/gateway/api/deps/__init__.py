@@ -23,6 +23,7 @@ from gateway.api.deps._caller import (
     CallerUsageScope,
     CallerWorkspaceQuery,
     CallerWorkspaces,
+    DeploymentUsageScope,
 )
 from gateway.api.deps._deployment_access import deployment_administration_access
 from gateway.api.deps.api_keys import (
@@ -1181,6 +1182,7 @@ __all__ = [
     "CurrentIdentity",
     "DatabaseSessionOwners",
     "DeploymentAdministrationAccessDep",
+    "DeploymentUsageScope",
     "DeploymentUserServiceDep",
     "DirectToolAvailabilityDep",
     "DirectToolServiceDep",

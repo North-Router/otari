@@ -66,3 +66,13 @@ def _caller_usage_scope(workspaces: CallerWorkspaceQuery) -> UsageScope:
 
 
 CallerUsageScope = Annotated[UsageScope, Depends(_caller_usage_scope)]
+
+
+def _deployment_usage_scope() -> UsageScope:
+    """Usage rows for deployment-administration reads: every workspace in the
+    deployment. Reachable only from routes gated by verify_master_key +
+    require_deployment_operator_or_absent — never from a client-supplied filter."""
+    return UsageScope(workspaces=None)
+
+
+DeploymentUsageScope = Annotated[UsageScope, Depends(_deployment_usage_scope)]
