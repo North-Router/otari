@@ -12,9 +12,9 @@ unattributed, which is the truth.
 The rewrite runs inside the migration's transaction; on SQLite that holds the
 write lock against live billing until it completes.
 
-Rows restated here may predate CAD credits and hold USD-unit amounts; the
-``/me/spend`` read restates those at the newest stored rate (issue #42), so this
-migration and that change ship together.
+Rows restated here may predate CAD credits and hold USD-unit amounts; ``nr_0010``
+stamps those as USD source at rate 1 (issue #42), so this migration and that one
+ship together.
 
 Revision ID: nr_0009_spend_attribution
 Revises: nr_0008_notification_backoff
