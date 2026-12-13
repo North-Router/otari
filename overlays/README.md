@@ -1,9 +1,14 @@
 # NorthRouter billing overlay
 
-The overlay keeps a prepaid USD balance per Otari organization and gates
-deployment-paid requests on it. Payment intake (cards, e-transfers, invoices)
-lives in the NorthRouter web service, which credits or reverses funds and
-suspends or reactivates organizations through the machine API below.
+The overlay keeps a prepaid balance of credits per Otari organization and gates
+deployment-paid requests on it. One credit is one Canadian dollar. Providers
+price calls in the currency they bill (mostly USD); the overlay converts each
+hold and charge into credits at the newest exchange rate it has stored from
+Stripe, and records the rate on the debit (see [Credits and exchange
+rates](#credits-and-exchange-rates)). Organizations buy credits by card through
+Stripe Checkout, and refunds and disputes in Stripe take them back (see [Buying
+credits with Stripe](#buying-credits-with-stripe)). Operators can also credit,
+reverse, suspend and reactivate through the machine API below.
 
 Install the package into the Otari environment:
 
@@ -22,9 +27,22 @@ NORTHROUTER_BILLING_SERVICE_TOKEN=...            # required, at least 32 charact
 NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS=...   # optional, during a rotation
 NORTHROUTER_BILLING_OAUTH_CLIENT_ID=northrouter-billing
 NORTHROUTER_ORG_CONCURRENCY_LIMIT=8
-NORTHROUTER_MIN_AVAILABLE_USD=1.00
-NORTHROUTER_MAX_GRANT_USD=10000
+NORTHROUTER_MIN_AVAILABLE=1.00
+NORTHROUTER_MAX_GRANT=10000
 NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS=365
+NORTHROUTER_STRIPE_SECRET_KEY=rk_live_...       # needed to refresh exchange rates
+NORTHROUTER_PRICE_CURRENCY_DEFAULT=USD
+NORTHROUTER_TOOL_PRICE_CURRENCY=USD
+NORTHROUTER_FX_MARGIN_PERCENT=0
+NORTHROUTER_FX_MAX_AGE_MINUTES=90
+NORTHROUTER_FX_REFUSE_AFTER_HOURS=24
+NORTHROUTER_FX_MAX_CHANGE_PERCENT=5
+NORTHROUTER_FX_FALLBACK=bank_of_canada
+NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
+NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
+NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
+NORTHROUTER_LOW_BALANCE_DEFAULT=5.00
+NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 ```
 
 | Variable | Meaning |
@@ -33,8 +51,26 @@ NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS=365
 | `NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS` | A second accepted token, so the service token can rotate without downtime. See [Rotating the service token](#rotating-the-service-token). |
 | `NORTHROUTER_BILLING_OAUTH_CLIENT_ID` | The `oauth_apps` client whose keys may read billing for their organization. Unset, only the service token and the master key read. |
 | `NORTHROUTER_ORG_CONCURRENCY_LIMIT` | Deployment-paid model calls one organization may have in flight at once. Defaults to 8. |
-| `NORTHROUTER_MIN_AVAILABLE_USD` | Balance below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. |
-| `NORTHROUTER_MAX_GRANT_USD` | Largest single grant or reversal accepted. Defaults to 10000. |
+| `NORTHROUTER_MIN_AVAILABLE` | Balance, in credits, below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. The older `NORTHROUTER_MIN_AVAILABLE_USD` is still read when this is unset. |
+| `NORTHROUTER_MAX_GRANT` | Largest single grant or reversal accepted, in credits, and the largest purchase a checkout can start. A paid purchase is credited even if this is lowered after its checkout started. Defaults to 10000. `NORTHROUTER_MAX_GRANT_USD` is still read when this is unset. |
+| `NORTHROUTER_STRIPE_SECRET_KEY` | A Stripe secret or restricted key. Exchange rates are refreshed from Stripe with it. Unset, `POST /fx/refresh` answers `503`, and calls priced in anything but CAD are refused once no rate is stored. |
+| `NORTHROUTER_FX_STRIPE_API_VERSION` | The `Stripe-Version` the FX Quotes call sends. FX Quotes is a Stripe preview API served only under a preview version; defaults to `2026-11-18.preview`. |
+| `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | The currency a provider instance's prices are in unless `PUT /price-currencies/{provider}` says otherwise. Defaults to `USD`. |
+| `NORTHROUTER_TOOL_PRICE_CURRENCY` | The currency gateway-run tools (web search) are priced in. Defaults to `USD`. |
+| `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of Stripe's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
+| `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 90: with the refresh every 30 minutes, two runs in a row have failed. |
+| `NORTHROUTER_FX_REFUSE_AFTER_HOURS` | A rate not reconfirmed for longer than this is no longer applied to new calls: the funds gates refuse calls priced in that currency until a refresh lands. A call already served is still charged at it. 1 to 720, longer than `NORTHROUTER_FX_MAX_AGE_MINUTES`; defaults to 24. |
+| `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
+| `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe fails or its rate is refused: `bank_of_canada` (the default) or `none`. |
+| `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
+| `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
+| `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
+| `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
+| `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
+| `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
 
 `OTARI_DEPLOYMENT_PAID_JOBS=false` is a core setting, not the overlay's. Leave
@@ -104,6 +140,7 @@ capability:
 | --- | --- |
 | `POST /orgs/{organization_id}/grants` | Service token or master key |
 | `POST /orgs/{organization_id}/status` | Service token or master key |
+| `PUT /orgs/{organization_id}/purchases` | Service token or master key |
 | `POST /orgs/{organization_id}/lots/{lot_id}/expire` | Service token or master key |
 | `GET /free-tier/models` | Service token or master key |
 | `PUT /free-tier/models` | Service token or master key |
@@ -113,19 +150,35 @@ capability:
 | `GET /orgs/{organization_id}/ledger?limit=&cursor=` | Service token, master key, or the billing app's key of an organization owner/admin |
 | `GET /context` | The billing app's key (any active organization member) or master key |
 | `GET /me/account` | Dashboard session of an owner/admin of the active organization |
+| `GET /me/ledger?kind=funding\|all&limit=&cursor=` | Dashboard session of an owner/admin |
+| `GET /me/spend?group_by=model\|provider\|instance\|api_key\|user\|day&start=&end=` | Dashboard session of an owner/admin |
+| `GET /me/config` | Dashboard session of any active member |
+| `GET /me/fx` | Dashboard session of any active member |
+| `POST /fx/refresh` | Service token or master key |
+| `GET /price-currencies` | Service token or master key |
+| `PUT /price-currencies/{provider}`, `DELETE /price-currencies/{provider}` | Service token or master key |
+| `POST /me/checkout-sessions` | Dashboard session of an owner/admin with a verified address |
+| `GET /me/checkout-sessions/{id}` | Dashboard session of an owner/admin of the organization that started it |
+| `GET /me/purchases?limit=&cursor=` | Dashboard session of an owner/admin |
+| `GET /me/purchases/{id}/receipt`, `GET /me/purchases/{id}/invoice` | Dashboard session of an owner/admin of the organization that bought it |
+| `POST /stripe/webhook` | Stripe's signature over the raw body |
+| `POST /stripe/reconcile` | Service token or master key |
+| `GET /me/notifications` | Dashboard session of any active member |
+| `PUT /me/notifications` | Dashboard session of any active member; the threshold, an owner/admin |
+| `POST /notifications/sweep` | Service token or master key |
 
 The master key is accepted only in a header. A dashboard session reaches only
-`/me/account`.
+the `/me/` routes.
 
 ### Grants
 
-A grant has a signed decimal USD `amount`, a non-empty `idempotency_key`, a
+A grant has a signed decimal `amount` in credits (CAD), a non-empty `idempotency_key`, a
 `reason`, and an optional `source_ref` (the web service's own payment id).
 Positive amounts append a `grant`; negative amounts append a `refund` and may
 take the balance below zero. The key and ledger update commit together. A
 replay returns the original amount, ledger entry and resulting balance without
 crediting twice; reusing a key with a different payload is a `409`. Amounts
-beyond `NORTHROUTER_MAX_GRANT_USD` either way are a `422`.
+beyond `NORTHROUTER_MAX_GRANT` either way are a `422`.
 
 The `reason` is shown to the organization's owners and admins in their ledger,
 so keep internal notes in `source_ref` or in the web service.
@@ -133,7 +186,7 @@ so keep internal notes in `source_ref` or in the web service.
 A grant with a `scope` other than `general` (for example `free_tier`) creates a
 free-credit lot instead of adding to the balance. It must be positive, may set
 an `expires_at` (timezone required; otherwise `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS`
-from now), and is still capped by `NORTHROUTER_MAX_GRANT_USD`. An `expires_at`
+from now), and is still capped by `NORTHROUTER_MAX_GRANT`. An `expires_at`
 less than one hour or more than one year from now is a `422`, as is one on a
 `general` grant; a retry of a grant already made replays even after its expiry
 has passed. The lot is keyed on `source_ref`, or on the
@@ -155,7 +208,7 @@ the response's `applied` says which happened. Every decision is kept in
 
 `/account` returns the status, balance, held, available and floor; the service
 token and master key also see the suspension reason and when the status took
-effect, plus `free_credit` (the unexpired lots with their `id`, `scope`,
+effect, whether purchases are allowed (`purchases_allowed`), plus `free_credit` (the unexpired lots with their `id`, `scope`,
 `remaining`, `expires_at` and `source_ref`, and their total `balance`),
 `ever_used_paid_model` and `categories_used`. `/me/account` adds a
 `free_credit` total when the organization has any. Both summaries carry
@@ -231,6 +284,14 @@ Lots that expire on their own are not yet written off automatically, so
 reconciling a scope (grants less `consume` entries carrying a `lot_id`, less
 `expire` entries) leaves their remainder unaccounted until a sweep exists.
 
+**Known issue: expired free credit never leaves the ledger.** Customers see the
+same gap. An expired lot stops counting toward `free_credit` in `/me/account`,
+but `/me/ledger` keeps only its original `grant` row (whose `expires_at` is now
+in the past) and never shows an `expire` row for what was left. So the credit
+activity a customer sees does not add up to their free credit. The fix is an
+expiry sweep, like the hold sweep, that writes each lapsed lot's remainder off
+as an `expire` entry. It is not built yet.
+
 ### Hold sweep
 
 Each hold carries the name Otari gives it (`hold_id`), and a release ends that
@@ -242,3 +303,291 @@ day or two for a video or a batch), or after an hour where it asks for none.
 
 A charge Otari sends with an idempotency key lands once: a replay finds the
 `consume` entry the first one wrote and writes nothing.
+
+## Credits and exchange rates
+
+Balances, grants, holds and charges are all in credits, and one credit is one
+Canadian dollar. Core still prices each call in the currency its provider bills;
+the overlay converts each hold and each charge:
+
+- **Which currency.** A provider instance's price currency is the row
+  `PUT /price-currencies/{provider}` stored for it, falling back from a region
+  (`tokenhub@sg`) to its provider (`tokenhub`), and otherwise
+  `NORTHROUTER_PRICE_CURRENCY_DEFAULT`. A call that names no instance, and a
+  hold placed without a model, uses the default. Gateway-run tools use `NORTHROUTER_TOOL_PRICE_CURRENCY`,
+  so one charge may convert its tools' part and its model's part differently.
+  CAD converts at exactly 1.
+- **Which rate.** The newest row in `nr_fx_rates` for that currency. Nothing on
+  the request path calls Stripe. A charge reads each rate once, so its rows
+  never mix two.
+- **What is recorded.** Every debit row keeps `source_amount`,
+  `source_currency`, `fx_rate` and `fx_rate_id`, plus the provider, instance
+  and model it paid for. A charge split across free-credit lots splits the
+  source amount in proportion, and the rows still add up to exactly what core
+  priced. A charge whose parts are in different currencies records them in its
+  metadata instead. A hold also keeps the amount core held, in core's
+  currency, and returns it to core as what was held.
+- **No rate, or too old.** With no stored rate for a currency, or one its
+  source last confirmed more than `NORTHROUTER_FX_REFUSE_AFTER_HOURS` ago, the
+  funds gates refuse calls priced in it before any work is done (`402`,
+  "Pricing for this model is temporarily unavailable"). A charge for a call
+  already served is never refused: it converts at the newest rate whatever its
+  age. A rate past `NORTHROUTER_FX_MAX_AGE_MINUTES` but inside that limit is
+  still applied and reported `stale`.
+
+### Refreshing rates
+
+`POST /fx/refresh` asks Stripe's FX Quotes API (`POST /v1/fx_quotes`,
+`lock_duration=none`, which Stripe does not charge for) for every currency in
+use into CAD. It stores Stripe's `base_rate` (before Stripe's own FX fee) plus
+`NORTHROUTER_FX_MARGIN_PERCENT`. An unchanged rate only reconfirms the newest
+row, and a new row is written at least hourly. Run it every 30 minutes from
+cron: the rate only feeds price estimates and the conversion of each call, and
+exchange rates don't move enough in half an hour to matter.
+
+A fetched base rate that moves more than `NORTHROUTER_FX_MAX_CHANGE_PERCENT`
+from the stored one is refused. A real move that big within one refresh is
+rare, but an inverted or malformed quote would look like that. The first rate
+for a currency has nothing to compare with, so check it by eye.
+
+If Stripe fails, or its rate is refused, the refresh asks the Bank of Canada
+instead: its Valet API's daily rate `FX{currency}CAD`, which needs no key. It is
+published on business days only, and one older than seven days is not used. Its
+rate is held to the same change limit, and stored with `source` set to
+`bank_of_canada`. The response says which source the rates came from and lists
+any source that failed:
+
+```json
+{"rates": [...], "source": "bank_of_canada", "failures": [{"source": "stripe", "error": "..."}]}
+```
+
+A refresh that falls back to the Bank of Canada also owes an
+[operator alert](#billing-mail) naming Stripe's error and the rates stored. It is
+sent once per Stripe outage: the alert is keyed by when Stripe last confirmed a
+rate, so later refreshes in the same outage add nothing, and Stripe failing again
+after a successful refresh sends a new one.
+
+When no source gives a rate that can be stored, the refresh answers `502`
+naming each source's error, and the stored rates stay in use until
+`NORTHROUTER_FX_REFUSE_AFTER_HOURS` passes. If the rate really did move that far,
+check it and store it with:
+
+```bash
+curl -fsS -X POST https://api.northrouter.ca/api/v1/nr/billing/fx/refresh \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"accept_change": true}'
+```
+
+That stores Stripe's rate, or the Bank of Canada's if Stripe fails, without the
+change limit. FX Quotes is a Stripe preview API. Confirm the account can call it
+and which preview version to pin before relying on it.
+
+### Converting existing balances
+
+Balances from before `nr_0004_cad_fx` are USD figures. Run once, after the
+migration and the first refresh, before purchases open:
+
+```bash
+NORTHROUTER_DATABASE_URL=postgresql+asyncpg://... \
+    uv run python overlays/scripts/convert_balances_to_cad.py [--rate 1.3712] [--yes]
+```
+
+It multiplies each balance and live free-credit lot by the rate (the newest
+stored one unless `--rate` is given) as ordinary ledger entries described
+"Balance converted to CAD at 1 USD = x CAD", one transaction per
+organization. It is a dry run without `--yes`, and a second run changes
+nothing.
+
+## Buying credits with Stripe
+
+An owner or admin picks an amount (`/me/config` lists the presets and bounds) and
+the dashboard calls `POST /me/checkout-sessions {"amount_cad": "50",
+"idempotency_key": "..."}`. The overlay finds or creates the organization's
+Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax and an
+invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browser
+there. One credit is bought per Canadian dollar before tax.
+
+Only an owner or admin with a verified email address, in an organization that
+an operator has allowed and that is not suspended, can buy. `/me/config` says
+why the button is off in `purchase_blocked_reason`: `unavailable`,
+`not_allowed`, `not_a_manager`, `suspended` or `email_unverified`, in that
+order. `purchases_enabled` is the deployment's switch alone, and says the
+purchase history can be read. In an organization that is not allowed it stays
+`true`, `can_purchase` is `false` with `not_allowed`, and `POST
+/me/checkout-sessions` answers `404` without calling Stripe. Its purchase
+history, receipts and invoices stay readable. A suspended organization is refused with
+`403`, so it can neither buy credits it could not spend nor buy its way around
+a dispute's suspension. A purchase already paid is still credited.
+
+The dashboard's key is stored with the session, scoped to the organization and
+person, so a double click or a retry opens one session. A repeat under the key
+returns the stored session without calling Stripe again, however much later it
+comes. It answers `409` instead when the amount differs, when the session is
+already paid, or when it expires within two minutes; the dashboard then starts
+over with a new key. The key is also Stripe's idempotency key, which covers two
+requests racing before either is recorded: the second gets a `409` saying the
+purchase is already being started. If Stripe made a session but recording it
+failed, a retry under the key gets a `409` asking for a new purchase.
+
+Stripe returns the customer to `NORTHROUTER_BILLING_URL?checkout=success&session_id=...`
+and the dashboard calls `GET /me/checkout-sessions/{id}`. The session is read
+from Stripe and credited if it is paid: `{status: paid|processing|open|expired|rejected,
+credits, balance_after}`. The webhook and the reconcile job run the same
+fulfilment, keyed `stripe:cs:{session}`, so a purchase is credited once whichever
+arrives first.
+
+A session is credited only when Stripe says it is complete and paid, in CAD, in
+the key's mode, for the organization named in both its metadata and
+`client_reference_id`, and when the credits recorded at creation equal the
+amount charged before tax. The overlay must also have recorded the session when
+it made it, for the same organization, amount and mode, so a session made any
+other way on the Stripe account (a Payment Link, or one made in the Stripe
+Dashboard) is never credited. Anything else credits nothing, is logged as an
+error and raises an operator alert.
+
+### Allowing purchases
+
+Purchases are off for every organization until an operator allows them, so
+real payments can be tested in production with chosen organizations before
+anyone else can pay:
+
+```bash
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchases" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"allowed": true}'
+```
+
+`{"allowed": false}` stops them again. Stopping refuses new checkouts only: a
+checkout already started is still credited when it is paid, by the return
+page, the webhook or reconcile, and the organization's purchase history,
+receipts and invoices stay readable. Each change is logged with who made it. The
+setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
+adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
+stays the switch for the whole deployment: with it off, no organization can buy.
+
+### Webhook
+
+Register `https://api.northrouter.ca/api/v1/nr/billing/stripe/webhook` in the
+Stripe Dashboard, with no Cloudflare Access policy or bot challenge in front of
+it, subscribed to:
+
+- `checkout.session.completed`, `checkout.session.async_payment_succeeded`
+- `refund.created`, `refund.updated`, `refund.failed`, `charge.refunded`
+- `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`
+
+Each event is verified against the signing secret (five-minute tolerance), then
+recorded in `nr_stripe_events` and applied in one transaction. A repeat of an
+event already applied answers `200` and changes nothing. If applying fails, the
+transaction rolls back, the event is recorded `failed`, and the webhook answers
+`500` so Stripe retries it. Handlers read the refund, dispute or session back
+from Stripe rather than trusting the event body, so events may arrive in any order.
+
+| Event | Effect |
+| --- | --- |
+| Session completed | Credits the purchase. |
+| Refund created or updated | Removes the refund's share of the purchase's credits: refund over amount paid, tax included, times credits bought, capped at what is left. The balance may go negative. |
+| Refund failed or cancelled | Restores what that refund removed. |
+| Dispute funds withdrawn | Removes the disputed share and suspends the organization. An organization an operator already suspended keeps the operator's suspension. |
+| Dispute funds reinstated | Restores those credits. Lifts the suspension only when a dispute imposed it and none of the organization's other purchases is still disputed. An operator's suspension stays. A lost dispute keeps its purchase disputed, so after one an operator reactivates the organization. |
+
+Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
+in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
+Session), and `/me/purchases/{id}/receipt` and `/me/purchases/{id}/invoice`
+redirect the browser to Stripe's current receipt and invoice for it, read from
+Stripe when the link is followed. Stripe's links are never stored. A free-credit
+grant's row carries `expires_at`, when its lot expires. Refunds are made by an
+operator in the Stripe Dashboard; there is no refund route.
+
+### Rotating the webhook secret
+
+Roll the secret in the Stripe Dashboard, set the new one as
+`NORTHROUTER_STRIPE_WEBHOOK_SECRET` and the old one as `..._PREVIOUS`, restart,
+then remove `..._PREVIOUS` once Stripe has stopped signing with the old secret.
+
+### Reconcile
+
+Run `POST /stripe/reconcile` from cron every 15 minutes, next to the hold sweep:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" -d '{}' \
+  https://api.northrouter.ca/api/v1/nr/billing/stripe/reconcile
+```
+
+It reads the last three days of completed sessions and refunds from Stripe
+(`{"since": "..."}` reaches back up to 90 days), credits any purchase and applies
+any refund the webhook missed, and reports `drift`: a paid purchase that was not
+credited, or credits removed that do not match the amount refunded. Drift is also
+logged as an error. `more` is true when the window held more than one pass reads.
+
+Each drift item, and each object reconcile could not apply, also owes an
+[operator alert](#billing-mail), once per item (a failure once a day). A run
+that finds drift still answers `200`; the alert is how you hear of it, so set
+`NORTHROUTER_OPERATOR_ALERT_EMAILS`.
+
+When a paid purchase was not credited, fix the cause the alert names, then run
+reconcile (or wait for the cron). Reconcile credits the purchase under its own
+grant key and records the payment, so a later refund or dispute takes the
+credits back. Do not grant the credits with `POST /orgs/{organization_id}/grants`:
+that grant has a different key, so reconcile would credit the purchase a second
+time, and a refund would not take the manual grant back. A purchase that cannot
+be credited is refunded in the Stripe Dashboard.
+
+Not built yet: a route that credits one Checkout Session by ID. Until it exists,
+a session older than reconcile's 90-day reach can only be refunded.
+
+### The Stripe key
+
+Use a restricted key with write access to Checkout Sessions and Customers, read
+access to Refunds, Disputes, Charges, PaymentIntents and Invoices, and FX Quotes
+for exchange rates. Stripe calls go over httpx with the version pinned; the
+overlay does not need the Stripe SDK.
+
+## Billing mail
+
+The overlay mails customers and the operator through core's mail service
+(`MAIL_*`, the same transport as sign-in mail). A cause writes one row to
+`nr_notifications`, keyed so it lands once however often the cause runs; nothing
+on a request path waits for a mail server. `POST /notifications/sweep` sends
+what is pending. Run it from cron every minute:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  https://api.northrouter.ca/api/v1/nr/billing/notifications/sweep
+```
+
+It sends up to 50 mails, committing each, and returns
+`{"sent", "skipped", "failed", "retrying", "more"}`; `more` is true when untried
+mail that is due remains. When every send of a mail fails, it is tried again
+after one minute, then after a delay that doubles each time (2, 4, 8, 16, 32
+minutes) up to one hour, and then hourly. A mail still undelivered 72 hours after
+it was written is tried once more at that point and then marked `failed`, with
+the last error in `nr_notifications.last_error`. So a mail outage of up to 72
+hours loses no billing mail, and once mail is back, pending mail goes out within
+an hour. A mail that reached any recipient is not sent again. Balance mail is
+checked again when it is finally sent: a low-balance or credits-exhausted mail is
+skipped if the organization topped up in the meantime.
+
+| Mail | Cause | Goes to |
+| --- | --- | --- |
+| Credits added | A Stripe purchase credited | Owners and admins |
+| Low balance | A charge takes the balance to or below the organization's threshold | Owners and admins |
+| Credits exhausted | A charge takes the balance below `NORTHROUTER_MIN_AVAILABLE`, where calls are refused | Owners and admins |
+| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
+
+Customer mail goes to the organization's active owners and admins with a
+verified address, read when the mail is sent, less anyone who turned that kind
+off in Account settings (`PUT /me/notifications`). Members get none. Each
+crossing mails once: the balance must rise back above the line before the next
+crossing mails again, and a charge that crosses both lines sends only the
+exhausted mail. That includes a charge whose model and tools are priced in
+different currencies, which posts two ledger rows. A low-balance or exhausted
+mail whose organization topped up before the sweep ran is skipped. One for a
+suspended organization is skipped too, and the next fall in balance after the
+organization is reactivated sends it. Without mail configured, rows are marked
+`skipped` rather than kept, so turning mail on later does not send a backlog.
+
+The threshold is per organization: owners and admins set it in Account settings,
+and `NORTHROUTER_LOW_BALANCE_DEFAULT` applies until they do. `GET /me/account`
+reports it as `low_balance_threshold` for the dashboard's low-balance banner.

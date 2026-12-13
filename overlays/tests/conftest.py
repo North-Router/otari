@@ -18,6 +18,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import gateway.models  # noqa: F401 - register core models on Base.metadata
+import northrouter_billing.fx_source as fx_source
 from gateway.models.api_keys import APIKey
 from gateway.models.base import Base
 from gateway.models.tenancy import Organization, OrganizationMember, Workspace
@@ -92,16 +93,52 @@ def default_billing_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide valid overlay settings unless a test overrides them."""
     monkeypatch.setenv("NORTHROUTER_BILLING_OAUTH_CLIENT_ID", OAUTH_CLIENT_ID)
     monkeypatch.setenv("NORTHROUTER_BILLING_SERVICE_TOKEN", SERVICE_TOKEN)
+    # Price in credits' own currency unless a test says otherwise, so amounts pass
+    # through 1:1 and the tests that predate CAD credits need no exchange rate.
+    monkeypatch.setenv("NORTHROUTER_PRICE_CURRENCY_DEFAULT", "CAD")
+    monkeypatch.setenv("NORTHROUTER_TOOL_PRICE_CURRENCY", "CAD")
     for name in (
         "NORTHROUTER_BILLING_SERVICE_TOKEN_PREVIOUS",
         "NORTHROUTER_ORG_CONCURRENCY_LIMIT",
+        "NORTHROUTER_MIN_AVAILABLE",
         "NORTHROUTER_MIN_AVAILABLE_USD",
+        "NORTHROUTER_MAX_GRANT",
         "NORTHROUTER_MAX_GRANT_USD",
         "NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS",
+        "NORTHROUTER_STRIPE_SECRET_KEY",
+        "NORTHROUTER_FX_STRIPE_API_VERSION",
+        "NORTHROUTER_FX_MARGIN_PERCENT",
+        "NORTHROUTER_FX_MAX_AGE_MINUTES",
+        "NORTHROUTER_FX_REFUSE_AFTER_HOURS",
+        "NORTHROUTER_FX_MAX_CHANGE_PERCENT",
+        "NORTHROUTER_FX_FALLBACK",
+        "NORTHROUTER_LOW_BALANCE_DEFAULT",
+        "NORTHROUTER_OPERATOR_ALERT_EMAILS",
+        "NORTHROUTER_BILLING_URL",
+        "NORTHROUTER_STRIPE_API_VERSION",
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET",
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS",
+        "NORTHROUTER_STRIPE_PURCHASES_ENABLED",
+        "NORTHROUTER_STRIPE_AUTOMATIC_TAX",
+        "NORTHROUTER_STRIPE_INVOICE_CREATION",
+        "NORTHROUTER_STRIPE_TAX_CODE",
+        "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD",
+        "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD",
+        "NORTHROUTER_STRIPE_PRESETS_CAD",
         "OTARI_DEPLOYMENT_PAID_JOBS",
     ):
         monkeypatch.delenv(name, raising=False)
     configure_from_environment()
+
+
+@pytest.fixture(autouse=True)
+def no_bank_of_canada(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the refresh's fallback off the network: it fails unless a test puts its own in place."""
+
+    async def unreachable(**_kwargs: object) -> list[fx_source.FxQuote]:
+        raise fx_source.FxSourceError("The Bank of Canada is not reachable from the tests")
+
+    monkeypatch.setattr(fx_source, "fetch_bank_of_canada_rates", unreachable)
 
 
 @pytest_asyncio.fixture
