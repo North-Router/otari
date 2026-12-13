@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import northrouter_billing.notification_routes as notification_routes
@@ -412,6 +412,42 @@ async def test_a_balance_mail_is_skipped_if_the_organization_topped_up_while_mai
     assert (await _sweep(db, working, await _next_due(db)))["skipped"] == 1
     [row] = await _rows(db)
     assert (row.state, row.last_error, working.sent) == ("skipped", "credits were added before it was sent", [])
+
+
+@pytest.mark.asyncio
+async def test_a_database_error_while_preparing_one_mail_is_retried_and_does_not_hold_up_the_rest(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken_id, broken_org, _broken_owner = await _org(db, "20")
+    healthy_id, _healthy_org, healthy_owner = await _org(db, "20")
+    await _spend(db, broken_id, "16")
+    await _spend(db, healthy_id, "16")
+    # The sweep's rollback expires every object in the session, the test's too.
+    healthy_email, broken_org_id = str(healthy_owner.email), broken_org.id
+    real_manager_addresses = notifications.manager_addresses
+
+    async def failing_for_one_org(session: AsyncSession, otari_org_id: uuid.UUID, kind: str) -> list[str]:
+        if otari_org_id == broken_id:
+            # On PostgreSQL a failed statement aborts the transaction until it is rolled back.
+            await session.execute(text("SELECT * FROM nr_no_such_table"))
+        return await real_manager_addresses(session, otari_org_id, kind)
+
+    monkeypatch.setattr(notifications, "manager_addresses", failing_for_one_org)
+    now = datetime.now(UTC)
+    mailer = FakeMailer()
+    result = await _sweep(db, mailer, now)
+
+    assert (result["retrying"], result["sent"]) == (1, 1)
+    assert mailer.to() == [healthy_email]
+    broken = await db.scalar(
+        select(NrNotification).where(NrNotification.org_id == broken_org_id).execution_options(populate_existing=True)
+    )
+    assert broken is not None and (broken.state, broken.attempts) == ("pending", 1)
+    assert _utc(broken.next_attempt_at) == now + notifications.RETRY_FIRST_DELAY
+    assert broken.last_error is not None and "nr_no_such_table" in broken.last_error
+
+    monkeypatch.setattr(notifications, "manager_addresses", real_manager_addresses)
+    assert (await _sweep(db, mailer, now + notifications.RETRY_FIRST_DELAY))["sent"] == 1
 
 
 @pytest.mark.asyncio

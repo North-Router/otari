@@ -337,6 +337,18 @@ async def _claim(session: AsyncSession, tried: set[uuid.UUID], now: datetime) ->
     return await session.scalar(query.limit(1))
 
 
+async def _reclaim(session: AsyncSession, row_id: uuid.UUID) -> NrNotification | None:
+    """Load and lock one row again after a rollback, or ``None`` if another sweep has it or it is no longer pending."""
+    query = (
+        select(NrNotification)
+        .where(NrNotification.id == row_id, NrNotification.state == "pending")
+        .execution_options(populate_existing=True)
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        query = query.with_for_update(skip_locked=True)
+    return await session.scalar(query)
+
+
 async def _skip_reason(session: AsyncSession, row: NrNotification, settings: BillingSettings) -> str | None:
     """Why a balance mail is no longer worth sending, or ``None`` to send it.
 
@@ -435,12 +447,21 @@ async def sweep(
         if row is None:
             await session.commit()
             return result.view(more=False)
-        tried.add(row.id)
+        row_id = row.id
+        tried.add(row_id)
         try:
             state, detail = await _deliver(session, row, mailer, settings)
         except Exception as exc:
-            logger.exception("Billing notification %s could not be prepared", row.id)
+            logger.exception("Billing notification %s could not be prepared", row_id)
             state, detail = "retry", f"{type(exc).__name__}: {exc}"
+            # A database error aborts the transaction on PostgreSQL, and recording the
+            # retry in it would fail on every sweep, leaving the row first in line for
+            # good. Roll back, then load and lock the row again in a new transaction.
+            await session.rollback()
+            reclaimed = await _reclaim(session, row_id)
+            if reclaimed is None:
+                continue
+            row = reclaimed
         if state == "retry":
             if _schedule_retry(row, now):
                 state = "pending"
