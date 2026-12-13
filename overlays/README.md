@@ -382,21 +382,14 @@ That stores Stripe's rate, or the Bank of Canada's if Stripe fails, without the
 change limit. FX Quotes is a Stripe preview API. Confirm the account can call it
 and which preview version to pin before relying on it.
 
-### Converting existing balances
+### Balances from before `nr_0004_cad_fx`
 
-Balances from before `nr_0004_cad_fx` are USD figures. Run once, after the
-migration and the first refresh, before purchases open:
-
-```bash
-NORTHROUTER_DATABASE_URL=postgresql+asyncpg://... \
-    uv run python overlays/scripts/convert_balances_to_cad.py [--rate 1.3712] [--yes]
-```
-
-It multiplies each balance and live free-credit lot by the rate (the newest
-stored one unless `--rate` is given) as ordinary ledger entries described
-"Balance converted to CAD at 1 USD = x CAD", one transaction per
-organization. It is a dry run without `--yes`, and a second run changes
-nothing.
+A one-time cutover script for restating USD-unit balances as CAD credits was
+removed after NorthRouter's deployment determined that every pre-existing
+balance was CAD-native, so no conversion applies. If a deployment ever does
+carry USD-unit balances across this migration, the script is preserved in git
+history (added in `d864bcf85`, removed in this change); restore it from there
+rather than rewriting it.
 
 ## Buying credits with Stripe
 
