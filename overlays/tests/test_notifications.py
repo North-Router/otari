@@ -508,6 +508,37 @@ def test_every_overlay_mail_renders_against_the_current_layout() -> None:
     assert "{{" not in alert.html and "a\nb" in alert.text
 
 
+def test_an_organization_name_or_alert_title_that_looks_like_a_placeholder_is_shown_as_written() -> None:
+    mailer = cast(Mailer, FakeMailer())
+    settings = current_settings()
+    name = "Acme {{X}} {{HEADLINE}}"
+    payloads = {
+        "credits_added": {"credits": "50", "balance": "62.4"},
+        "low_balance": {"balance": "4", "threshold": "5"},
+        "credits_exhausted": {"balance": "0.25", "floor": "1"},
+    }
+    for kind, payload in payloads.items():
+        message = notifications.customer_message(kind, name, payload, mailer, settings)
+        assert name in message.subject and name in message.text and name in message.html, kind
+    low = notifications.customer_message("low_balance", name, payloads["low_balance"], mailer, settings)
+    assert low.subject == "Acme {{X}} {{HEADLINE}} is low on credits"
+
+    title = "Drift on {{X}} {{DETAILS}}"
+    alert = notifications.operator_message({"title": title, "lines": ["a"]}, mailer)
+    assert alert.subject == f"[North Router billing] {title}"
+    assert title in alert.text and title in alert.html
+
+
+@pytest.mark.asyncio
+async def test_mail_for_an_organization_whose_name_looks_like_a_placeholder_is_sent(db: AsyncSession) -> None:
+    org_id, _org_row, owner = await _org(db, "20", name="Acme {{X}}")
+    await _spend(db, org_id, "16")
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["sent"] == 1
+    [(to, message)] = mailer.sent
+    assert (to, message.subject) == (str(owner.email), "Acme {{X}} is low on credits")
+
+
 # The caller's choices
 
 

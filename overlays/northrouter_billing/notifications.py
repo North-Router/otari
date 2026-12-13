@@ -193,12 +193,17 @@ def _load_layout(name: str) -> str:
 def render(
     template: str, *, subject: str, values: dict[str, str], preheader: str, asset_root: str | None
 ) -> MailMessage:
-    """Render an overlay body inside core's mail layout, as core's ``render_email`` does for its own."""
-    rendered_subject = sanitize_header_value(_fill(subject, values, template=f"{template} subject"))
+    """Render an overlay body inside core's mail layout, as core's ``render_email`` does for its own.
+
+    ``subject`` and ``preheader`` are used as given and are not filled: they hold
+    text such as an organization's name or an alert title, which may contain
+    ``{{...}}``. Filling them would raise for an unknown name or substitute a known one.
+    """
+    rendered_subject = sanitize_header_value(subject)
     html_document = _load_layout("_layout.html").replace("{{BODY}}", _load_overlay(f"{template}.html").rstrip("\n"))
     html_values = {name: escape(value) for name, value in values.items()}
     html_values["SUBJECT"] = escape(rendered_subject)
-    html_values["PREHEADER"] = _preheader(_fill(preheader, values, template=f"{template} preheader"))
+    html_values["PREHEADER"] = _preheader(preheader)
     html_values["MARK"] = _mark(asset_root)
     html_values["FONT_FACES"] = _font_faces(asset_root)
     text_document = _load_layout("_layout.txt").replace("{{BODY}}", _load_overlay(f"{template}.txt").rstrip("\n"))
