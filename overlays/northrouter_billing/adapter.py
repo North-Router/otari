@@ -273,13 +273,19 @@ def _single_currency(model: Conversion, tools: Conversion) -> Conversion | None:
 
 
 async def _record_charge_fx(
-    session: AsyncSession, refs: list[str], conversion: Conversion | None, billed: BilledModel | None
+    session: AsyncSession, refs: list[str], conversion: Conversion, billed: BilledModel | None
 ) -> None:
     """Write the rate and attribution onto every ledger row of one charge.
 
     A charge drawn from several lots spans several rows; the source amount is
     split across them in proportion to their credits, the last row taking the
     remainder, so the rows still add up to exactly what core priced.
+
+    ``conversion`` is required: rows are inserted unstamped and stamped here, in
+    the same transaction, and every consume ref of a charge reaches this function
+    (the tools' part through its own call) — keep it that way when adding writers.
+    A CHECK on the table cannot express the invariant (insert precedes the stamp),
+    so the signature states the guarantee; nothing enforces it at runtime.
     """
     rows = list(
         await session.scalars(
@@ -297,8 +303,6 @@ async def _record_charge_fx(
             row.provider = billed.provider
             row.instance = billed.instance
             row.model = billed.model
-        if conversion is None:
-            continue
         row.source_currency = conversion.source_currency
         row.fx_rate = conversion.rate
         row.fx_rate_id = conversion.rate_id
