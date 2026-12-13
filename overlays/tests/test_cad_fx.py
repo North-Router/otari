@@ -897,11 +897,63 @@ async def test_my_spend_sums_credits_per_group_with_source_amounts_and_rates(db:
 
 
 @pytest.mark.asyncio
-async def test_refresh_needs_the_service_token_and_a_stripe_key(db: AsyncSession) -> None:
+@pytest.mark.usefixtures("usd_pricing")
+async def test_refresh_needs_the_service_token_and_a_configured_source(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_FX_FALLBACK", "none")
+    configure_from_environment()
     async with _service_client(db) as client:
         assert (await client.post("/api/v1/nr/billing/fx/refresh")).status_code == 401
         response = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
     assert response.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_refresh_uses_the_bank_of_canada_when_stripe_is_not_configured(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No Stripe key is not a dead end: the keyless Bank of Canada is the primary source."""
+    asked = _bank_of_canada(monkeypatch, "1.3790")
+    async with _service_client(db) as client:
+        response = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["source"] == "bank_of_canada" and body["failures"] == []
+    assert asked[0]["from_currencies"] == ["USD"]
+    [stored] = body["rates"]
+    assert (stored["base_rate"], stored["source"], stored["written"]) == ("1.3790000000", "bank_of_canada", True)
+    latest = await latest_rate(db, "USD")
+    assert latest is not None and (latest.base_rate, latest.source) == (Decimal("1.3790"), "bank_of_canada")
+    assert not (await db.scalars(select(NrNotification))).all(), "BoC as the configured primary is not an outage"
+
+
+@pytest.mark.asyncio
+async def test_a_cad_only_deployment_needs_no_rate_source(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing to convert answers 200 with no rates, ahead of the no-source 503."""
+    monkeypatch.setenv("NORTHROUTER_FX_FALLBACK", "none")
+    monkeypatch.setenv("NORTHROUTER_PRICE_CURRENCY_DEFAULT", "CAD")
+    monkeypatch.setenv("NORTHROUTER_TOOL_PRICE_CURRENCY", "CAD")
+    configure_from_environment()
+    async with _service_client(db) as client:
+        response = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+    assert response.status_code == 200 and response.json() == {"rates": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_no_key_and_a_failing_bank_of_canada_is_a_bad_gateway_without_a_fallback_alert(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BoC as the primary failing is a 502, and no Stripe-outage alert is owed for a key that was never set."""
+    _bank_of_canada(monkeypatch, None)
+    async with _service_client(db) as client:
+        response = await client.post("/api/v1/nr/billing/fx/refresh", headers=SERVICE)
+    assert response.status_code == 502
+    assert "bank_of_canada" in response.json()["detail"]
+    alerts = (await db.scalars(select(NrNotification))).all()
+    assert not any(alert.dedupe_key.startswith("operator:fx-fallback:") for alert in alerts)
 
 
 @pytest.mark.asyncio

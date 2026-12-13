@@ -4,7 +4,7 @@ The overlay keeps a prepaid balance of credits per Otari organization and gates
 deployment-paid requests on it. One credit is one Canadian dollar. Providers
 price calls in the currency they bill (mostly USD); the overlay converts each
 hold and charge into credits at the newest exchange rate it has stored from
-Stripe, and records the rate on the debit (see [Credits and exchange
+Stripe or the Bank of Canada, and records the rate on the debit (see [Credits and exchange
 rates](#credits-and-exchange-rates)). Organizations buy credits by card through
 Stripe Checkout, and refunds and disputes in Stripe take them back (see [Buying
 credits with Stripe](#buying-credits-with-stripe)). Operators can also credit,
@@ -53,15 +53,15 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_ORG_CONCURRENCY_LIMIT` | Deployment-paid model calls one organization may have in flight at once. Defaults to 8. |
 | `NORTHROUTER_MIN_AVAILABLE` | Balance, in credits, below which deployment-paid requests are refused with `402 insufficient_funds`. Defaults to 1.00. The older `NORTHROUTER_MIN_AVAILABLE_USD` is still read when this is unset. |
 | `NORTHROUTER_MAX_GRANT` | Largest single grant or reversal accepted, in credits, and the largest purchase a checkout can start. A paid purchase is credited even if this is lowered after its checkout started. Defaults to 10000. `NORTHROUTER_MAX_GRANT_USD` is still read when this is unset. |
-| `NORTHROUTER_STRIPE_SECRET_KEY` | A Stripe secret or restricted key. Exchange rates are refreshed from Stripe with it. Unset, `POST /fx/refresh` answers `503`, and calls priced in anything but CAD are refused once no rate is stored. |
+| `NORTHROUTER_STRIPE_SECRET_KEY` | A Stripe secret or restricted key. Exchange rates are refreshed from Stripe with it, and credit purchases need it. Unset, `POST /fx/refresh` falls back to the Bank of Canada (unless `NORTHROUTER_FX_FALLBACK=none`), and purchases stay unavailable. |
 | `NORTHROUTER_FX_STRIPE_API_VERSION` | The `Stripe-Version` the FX Quotes call sends. FX Quotes is a Stripe preview API served only under a preview version; defaults to `2026-11-18.preview`. |
 | `NORTHROUTER_PRICE_CURRENCY_DEFAULT` | The currency a provider instance's prices are in unless `PUT /price-currencies/{provider}` says otherwise. Defaults to `USD`. |
 | `NORTHROUTER_TOOL_PRICE_CURRENCY` | The currency gateway-run tools (web search) are priced in. Defaults to `USD`. |
-| `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of Stripe's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
+| `NORTHROUTER_FX_MARGIN_PERCENT` | Added on top of the source's base rate before it is applied, 0 to 10. Customers see it in `/me/fx`. Defaults to 0. |
 | `NORTHROUTER_FX_MAX_AGE_MINUTES` | A rate not reconfirmed for longer than this is still applied, but reported `stale`. Defaults to 90: with the refresh every 30 minutes, two runs in a row have failed. |
 | `NORTHROUTER_FX_REFUSE_AFTER_HOURS` | A rate not reconfirmed for longer than this is no longer applied to new calls: the funds gates refuse calls priced in that currency until a refresh lands. A call already served is still charged at it. 1 to 720, longer than `NORTHROUTER_FX_MAX_AGE_MINUTES`; defaults to 24. |
 | `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
-| `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe fails or its rate is refused: `bank_of_canada` (the default) or `none`. |
+| `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe is not configured, fails, or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
@@ -339,7 +339,9 @@ the overlay converts each hold and each charge:
 
 `POST /fx/refresh` asks Stripe's FX Quotes API (`POST /v1/fx_quotes`,
 `lock_duration=none`, which Stripe does not charge for) for every currency in
-use into CAD. It stores Stripe's `base_rate` (before Stripe's own FX fee) plus
+use into CAD. Without `NORTHROUTER_STRIPE_SECRET_KEY` it asks the Bank of
+Canada (below) instead, and no fallback alert is sent. It stores Stripe's
+`base_rate` (before Stripe's own FX fee) plus
 `NORTHROUTER_FX_MARGIN_PERCENT`. An unchanged rate only reconfirms the newest
 row, and a new row is written at least hourly. Run it every 30 minutes from
 cron: the rate only feeds price estimates and the conversion of each call, and
@@ -350,7 +352,7 @@ from the stored one is refused. A real move that big within one refresh is
 rare, but an inverted or malformed quote would look like that. The first rate
 for a currency has nothing to compare with, so check it by eye.
 
-If Stripe fails, or its rate is refused, the refresh asks the Bank of Canada
+If Stripe is not configured, fails, or its rate is refused, the refresh asks the Bank of Canada
 instead: its Valet API's daily rate `FX{currency}CAD`, which needs no key. It is
 published on business days only, and one older than seven days is not used. Its
 rate is held to the same change limit, and stored with `source` set to
@@ -361,7 +363,7 @@ any source that failed:
 {"rates": [...], "source": "bank_of_canada", "failures": [{"source": "stripe", "error": "..."}]}
 ```
 
-A refresh that falls back to the Bank of Canada also owes an
+A refresh that falls back to the Bank of Canada after asking Stripe also owes an
 [operator alert](#billing-mail) naming Stripe's error and the rates stored. It is
 sent once per Stripe outage: the alert is keyed by when Stripe last confirmed a
 rate, so later refreshes in the same outage add nothing, and Stripe failing again
@@ -378,7 +380,7 @@ curl -fsS -X POST https://api.northrouter.ca/api/v1/nr/billing/fx/refresh \
   -H 'Content-Type: application/json' -d '{"accept_change": true}'
 ```
 
-That stores Stripe's rate, or the Bank of Canada's if Stripe fails, without the
+That stores the source's rate, Stripe's or the Bank of Canada's, without the
 change limit. FX Quotes is a Stripe preview API. Confirm the account can call it
 and which preview version to pin before relying on it.
 
