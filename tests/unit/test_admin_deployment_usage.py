@@ -261,7 +261,8 @@ def _row_in(workspace_id: uuid.UUID, model: str) -> UsageLog:
 
 
 def test_the_organization_id_query_param_narrows_the_admin_read(tmp_path: Path) -> None:
-    """The route's ``organization_id`` reaches ``UsageFilters.organization_id``: the read narrows to that organization's workspaces."""
+    """The route's ``organization_id`` reaches ``UsageFilters.organization_id``:
+    the read narrows to that organization's workspaces."""
     beta_workspace = uuid.uuid4()
     with TestClient(create_app(_config(tmp_path))) as client:
         # One master-key call provisions the tenancy root, so the organizations
