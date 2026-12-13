@@ -2,7 +2,8 @@
 
 The stamp keeps ``credits`` what the balance actually paid, and the estimate answers
 the other question — what the same spending would cost at today's rate — without the
-two numbers ever being confused for each other.
+two numbers ever being confused for each other. ``nr_0011`` then re-meters the stamped
+rows at the newest stored rate, after which the two numbers tell the same story.
 """
 
 import importlib.util
@@ -93,6 +94,39 @@ async def _unstamp(db: AsyncSession) -> int:
 
     def run(session: Any) -> int:
         return module.unstamp_legacy_usd_source(session.connection())
+
+    return await db.run_sync(run)
+
+
+def _remeter_module() -> Any:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "northrouter_billing"
+        / "alembic"
+        / "versions"
+        / "nr_0011_remeter_legacy_usd.py"
+    )
+    spec = importlib.util.spec_from_file_location("nr_0011_remeter_legacy_usd", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def _remeter(db: AsyncSession) -> tuple[Decimal | None, int, dict[Any, Decimal]]:
+    module = _remeter_module()
+
+    def run(session: Any) -> tuple[Decimal | None, int, dict[Any, Decimal]]:
+        return module.remeter_legacy_usd(session.connection())
+
+    return await db.run_sync(run)
+
+
+async def _unremeter(db: AsyncSession) -> int:
+    module = _remeter_module()
+
+    def run(session: Any) -> int:
+        return module.unremeter_legacy_usd(session.connection())
 
     return await db.run_sync(run)
 
@@ -473,3 +507,145 @@ async def test_spend_estimate_adds_cad_source_at_face_value(db: AsyncSession) ->
     assert group["credits"] == "1.760000"
     # US$0.76 at today's rate plus C$1.00 at face value.
     assert group["estimated_cad"] == "2.042112"
+
+
+@pytest.mark.asyncio
+async def test_remeter_restates_stamped_amounts_at_the_newest_rate_and_leaves_the_rest(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    legacy = _legacy_entry(org.id, "0.760000")
+    rate_id = uuid.uuid4()
+    # A genuine post-cutover charge names its rate row, even at a rate of 1.
+    converted = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.000000"),
+        ref="live:usd",
+        source_currency="USD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=Decimal("1"),
+        fx_rate_id=rate_id,
+    )
+    native = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("2.000000"),
+        ref="live:cad",
+        source_currency="CAD",
+        source_amount=Decimal("2.000000"),
+        fx_rate=Decimal("1"),
+    )
+    db.add_all([legacy, converted, native])
+    await db.commit()
+    await _store_rate(db)
+    assert await _stamp(db) == 1
+
+    rate, remetered, deltas = await _remeter(db)
+    assert (rate, remetered) == (USD_CAD, 1)
+    assert sum(deltas.values()) == Decimal("0.282112")  # 1.042112 - 0.76
+
+    rows = {
+        row.ref: row
+        for row in await db.scalars(
+            select(NrLedgerEntry).execution_options(populate_existing=True).order_by(NrLedgerEntry.ref)
+        )
+    }
+    remetered_row = rows[legacy.ref]
+    assert remetered_row.amount == Decimal("1.042112")  # US$0.76 at 1.3712, now in credits
+    assert remetered_row.fx_rate == USD_CAD  # the row records the rate applied
+    assert remetered_row.fx_rate_id is None  # still the downgrade signature
+    assert (remetered_row.source_currency, remetered_row.source_amount) == ("USD", Decimal("0.760000"))
+    # The genuine post-cutover charge and the CAD-native row are not stamps; neither moved.
+    assert (rows["live:usd"].amount, rows["live:usd"].fx_rate_id) == (Decimal("1.000000"), rate_id)
+    assert (rows["live:cad"].amount, rows["live:cad"].fx_rate) == (Decimal("2.000000"), Decimal("1"))
+
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("49.717888")  # 50 - the delta, to the last place
+
+
+@pytest.mark.asyncio
+async def test_remeter_fails_closed_when_no_rate_is_stored(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    assert await _stamp(db) == 1
+
+    # Rows that need re-metering and no stored rate: refuse rather than guess one.
+    with pytest.raises(RuntimeError, match="no USD->CAD exchange rate"):
+        await _remeter(db)
+
+
+@pytest.mark.asyncio
+async def test_remeter_without_stamped_rows_needs_no_rate(db: AsyncSession) -> None:
+    # The migration chain runs on a fresh database; an empty ledger has nothing to re-meter.
+    assert await _remeter(db) == (None, 0, {})
+
+
+@pytest.mark.asyncio
+async def test_remeter_allows_a_balance_to_end_negative(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("0.100000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _store_rate(db)
+    await _stamp(db)
+
+    await _remeter(db)
+
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    # 0.10 - 0.282112. Uniform accounting is the product decision: the shortfall shows.
+    assert balance.balance == Decimal("-0.182112")
+
+
+@pytest.mark.asyncio
+async def test_unremeter_restores_amounts_and_balances_exactly(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    db.add(_legacy_entry(org.id, "5.000000"))
+    await db.commit()
+    await _store_rate(db)
+    await _stamp(db)
+    await _remeter(db)
+
+    assert await _unremeter(db) == 2
+    rows = {
+        row.ref: row
+        for row in await db.scalars(
+            select(NrLedgerEntry).execution_options(populate_existing=True).order_by(NrLedgerEntry.ref)
+        )
+    }
+    for row in rows.values():
+        # Back to the nr_0010 stamp: the debit is the USD figure again, at rate 1.
+        assert row.amount == row.source_amount
+        assert (row.source_currency, row.fx_rate, row.fx_rate_id) == ("USD", Decimal("1"), None)
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.000000")  # both deltas given back, to the last place
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_credits_and_the_estimate_agree_once_legacy_rows_are_re_metered(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000"))
+    db.add(_legacy_entry(org.id, "5.000000", created_at=datetime.now(UTC) - timedelta(days=40)))
+    await db.commit()
+    await _stamp(db)
+    await _remeter(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    # The ledger now says one thing twice: the debit is the USD figure at today's
+    # rate, so credits and estimated_cad agree to the cent.
+    assert spend["total"]["credits"] == "1.042112"
+    assert spend["total"]["estimated_cad"] == "1.042112"
