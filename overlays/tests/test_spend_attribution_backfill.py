@@ -40,8 +40,12 @@ async def test_backfill_restates_billed_columns_once_and_leaves_the_rest(db: Asy
 
     def entry(ref: str, metadata: str | None, provider: str | None = None) -> NrLedgerEntry:
         return NrLedgerEntry(
-            org_id=org.id, type="consume", amount=Decimal("1.000000"), ref=ref,
-            metadata_json=metadata, provider=provider,
+            org_id=org.id,
+            type="consume",
+            amount=Decimal("1.000000"),
+            ref=ref,
+            metadata_json=metadata,
+            provider=provider,
         )
 
     db.add_all(
