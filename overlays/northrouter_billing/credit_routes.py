@@ -296,8 +296,9 @@ async def get_my_spend(
     ``estimated_cad`` restates the source amounts at the newest stored rate, margin
     included — what the same spending would cost today, paid and free together — and
     is null when some source currency has no stored rate or some credits carry no
-    source at all. Spending from before CAD credits was stamped by ``nr_0010`` as
-    USD at rate 1, so its estimate moves with the rate.
+    source at all. Spending from before CAD credits was stamped by ``nr_0010`` and
+    re-metered by ``nr_0011`` at the rate stored then, so its estimate still tracks
+    the newest rate while its recorded debit stays where the rate was.
     Defaults to the last 30 days; at most 366.
     """
     _org_id, org, _role = await _caller_org(identity, db, manager=True)

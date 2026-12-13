@@ -410,14 +410,22 @@ paid.
 meter charging one credit per US dollar under-charged; the migration re-meters
 exactly the rows `nr_0010` stamped at the newest stored USD->CAD rate: `amount`
 becomes what the call costs in credits, `fx_rate` records the rate applied, and the
-original credit figure stays recoverable as `source_amount`. Each org's balance
-moves by the total extra credits its re-metered rows now cost, and a balance that
-ends negative is allowed: uniform accounting is the product decision. `fx_rate_id`
-stays NULL, and the NULL beside an `fx_rate` that is no longer 1 is the downgrade
-signature; a live-written charge always names its rate row, so it can never match.
-The migration refuses to run when stamped rows exist but no rate has ever been
-stored, and its downgrade restores amounts, rate 1 and balances exactly while that
-rate is still the newest one.
+original credit figure stays recoverable as `source_amount`. Only `general`-scope
+rows are re-metered: free-tier lot draws and `absorbed` rows never moved the paid
+balance, so they keep their rate-1 stamp and their lot reconciliation. Each org's
+balance moves by the total extra credits its re-metered rows now cost, and a balance
+that ends negative is allowed: uniform accounting is the product decision. Amounts
+are computed per row in Python and written back with bound updates, so stored
+amounts and balance deltas agree on every backend. `fx_rate_id` stays NULL, and the
+NULL beside an `fx_rate` that is no longer 1 is the downgrade signature; a
+live-written USD charge always names its rate row, so it can never match (hand-
+stamped rows must set `fx_rate_id` to stay out of it). The migration refuses to run
+when stamped rows exist but no rate has ever been stored, logs the rate row it used,
+and its downgrade restores amounts, rate 1 and balances from each row's own figures
+— no rate needed, and it refuses rather than guesses if the candidates carry mixed
+rates. Deploy note: the balance move bypasses `post_ledger`, so no low-balance or
+exhausted mail fires; the migration log names every org whose balance crossed zero
+(`balance crossed zero`) — follow up with those orgs directly.
 
 ## Buying credits with Stripe
 

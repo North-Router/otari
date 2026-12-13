@@ -649,3 +649,225 @@ async def test_spend_credits_and_the_estimate_agree_once_legacy_rows_are_re_mete
     # rate, so credits and estimated_cad agree to the cent.
     assert spend["total"]["credits"] == "1.042112"
     assert spend["total"]["estimated_cad"] == "1.042112"
+
+
+@pytest.mark.asyncio
+async def test_remeter_leaves_scoped_rows_stamped_and_out_of_the_balance(db: AsyncSession) -> None:
+    """Free-tier draws and absorbed rows never moved the paid balance; re-metering them would."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    general = _legacy_entry(org.id, "1.000000")
+    draw = _legacy_entry(org.id, "2.000000", scope="free_tier")
+    absorbed = _legacy_entry(org.id, "3.000000", scope="free_tier")
+    db.add_all([general, draw, absorbed])
+    await db.commit()
+    await _store_rate(db)
+    assert await _stamp(db) == 3
+
+    rate, remetered, deltas = await _remeter(db)
+    assert (rate, remetered) == (USD_CAD, 1)
+    assert deltas == {org.id: Decimal("0.371200")}  # only the general row: 1.3712 - 1.00
+
+    rows = {row.ref: row for row in await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))}
+    assert rows[general.ref].amount == Decimal("1.371200")
+    for scoped in (draw, absorbed):
+        row = rows[scoped.ref]
+        # The scoped rows keep the rate-1 stamp: lot reconciliation stays intact.
+        assert (row.amount, row.source_amount, row.fx_rate) == (
+            row.source_amount,
+            row.source_amount,
+            Decimal("1"),
+        )
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("49.628800")
+
+
+@pytest.mark.asyncio
+async def test_remeter_rounds_half_up_where_sql_would_tie(db: AsyncSession) -> None:
+    """SQLite stores Numeric as float; the Python-computed amount must win on exact ties."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("100.000000"))
+    db.add(org)
+    await db.flush()
+    tie_low = _legacy_entry(org.id, "0.000007")
+    tie_high = _legacy_entry(org.id, "1.000001")
+    db.add_all([tie_low, tie_high])
+    await db.commit()
+    await _store_rate(db, Decimal("1.5"))
+    await _stamp(db)
+
+    rate, remetered, deltas = await _remeter(db)
+    assert (rate, remetered) == (Decimal("1.5"), 2)
+    rows = {row.ref: row for row in await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))}
+    assert rows[tie_low.ref].amount == Decimal("0.000011")  # 0.0000105 half-up, not the float-rounded 0.000010
+    assert rows[tie_high.ref].amount == Decimal("1.500002")  # 1.5000015 half-up, not the float-rounded 1.500001
+    assert deltas[org.id] == Decimal("0.500005")  # the stored changes, summed: 0.000004 + 0.500001
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("99.499995")
+
+
+@pytest.mark.asyncio
+async def test_unremeter_reverses_after_a_newer_rate_arrives(db: AsyncSession) -> None:
+    """The FX cron stores a new rate hourly; the downgrade reads each row's own figures."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _store_rate(db)
+    await _stamp(db)
+    await _remeter(db)
+    await _store_rate(db, Decimal("1.4000"))
+
+    assert await _unremeter(db) == 1
+    row = (await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))).one()
+    assert (row.amount, row.source_amount, row.fx_rate, row.fx_rate_id) == (
+        Decimal("0.760000"),
+        Decimal("0.760000"),
+        Decimal("1"),
+        None,
+    )
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.000000")
+
+
+@pytest.mark.asyncio
+async def test_unremeter_refuses_candidates_with_mixed_rates(db: AsyncSession) -> None:
+    """More than one fx_rate under the signature means something else wrote these rows."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add_all(
+        [
+            NrLedgerEntry(
+                org_id=org.id,
+                type="consume",
+                amount=Decimal("1.371200"),
+                ref="hand:one",
+                source_currency="USD",
+                source_amount=Decimal("1.000000"),
+                fx_rate=USD_CAD,
+            ),
+            NrLedgerEntry(
+                org_id=org.id,
+                type="consume",
+                amount=Decimal("1.400000"),
+                ref="hand:two",
+                source_currency="USD",
+                source_amount=Decimal("1.000000"),
+                fx_rate=Decimal("1.4"),
+            ),
+        ]
+    )
+    await db.commit()
+
+    with pytest.raises(RuntimeError, match="distinct fx_rates"):
+        await _unremeter(db)
+
+
+@pytest.mark.asyncio
+async def test_remeter_keeps_org_deltas_separate(db: AsyncSession) -> None:
+    first = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    second = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add_all([first, second])
+    await db.flush()
+    db.add(_legacy_entry(first.id, "1.000000"))
+    db.add(_legacy_entry(second.id, "2.000000"))
+    await db.commit()
+    await _store_rate(db)
+    await _stamp(db)
+
+    _, remetered, deltas = await _remeter(db)
+    assert remetered == 2
+    assert deltas == {first.id: Decimal("0.371200"), second.id: Decimal("0.742400")}
+    balances = {
+        org.id: org.balance for org in await db.scalars(select(NrOrg).execution_options(populate_existing=True))
+    }
+    assert balances[first.id] == Decimal("49.628800")
+    assert balances[second.id] == Decimal("49.257600")
+
+
+@pytest.mark.asyncio
+async def test_remeter_handles_a_zero_amount_row(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.000000"))
+    await db.commit()
+    await _store_rate(db)
+    await _stamp(db)
+
+    rate, remetered, deltas = await _remeter(db)
+    assert (rate, remetered) == (USD_CAD, 1)
+    assert deltas[org.id] == Decimal("0.000000")
+    row = (await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))).one()
+    assert (row.amount, row.fx_rate) == (Decimal("0.000000"), USD_CAD)
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.000000")
+
+
+@pytest.mark.asyncio
+async def test_remeter_leaves_fx_audit_skipped_rows_alone(db: AsyncSession) -> None:
+    """The rows nr_0010 skipped (NULL source with an fx audit) are not re-metering material either."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    skipped = _fx_audit_entry(org.id, "0.500000", model="some/model")
+    db.add(skipped)
+    await db.commit()
+    await _store_rate(db)
+    assert await _stamp(db) == 0
+
+    assert await _remeter(db) == (None, 0, {})
+    row = (await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))).one()
+    assert (row.source_currency, row.source_amount, row.fx_rate) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_remeter_fails_closed_when_only_a_non_usd_rate_is_stored(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await record_rate(
+        db,
+        from_currency="EUR",
+        base_rate=Decimal("1.2000"),
+        reference_rate=None,
+        reference_provider=None,
+        source="stripe",
+        source_ref="fxq_eur",
+        margin_percent=Decimal("0"),
+        now=datetime.now(UTC),
+    )
+    await db.commit()
+    await _stamp(db)
+
+    with pytest.raises(RuntimeError, match="no USD->CAD exchange rate"):
+        await _remeter(db)
+
+
+@pytest.mark.asyncio
+async def test_full_reversal_chain_returns_rows_to_unstamped(db: AsyncSession) -> None:
+    """nr_0011 downgrade then nr_0010 unstamp: the rows end exactly as history left them."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _store_rate(db)
+    assert await _stamp(db) == 1
+    await _remeter(db)
+    assert await _unremeter(db) == 1
+    assert await _unstamp(db) == 1
+
+    row = (await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))).one()
+    assert (row.source_currency, row.source_amount, row.fx_rate, row.fx_rate_id) == (None, None, None, None)
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.000000")
