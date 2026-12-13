@@ -423,6 +423,8 @@ class NrNotification(BillingBase):
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # When the sweep may try a row again after a failed send; ``None`` means it is due now.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -431,6 +433,7 @@ class NrNotification(BillingBase):
         CheckConstraint(_in_list("kind", NOTIFICATION_KINDS), name="ck_nr_notifications_kind"),
         CheckConstraint(_in_list("state", NOTIFICATION_STATES), name="ck_nr_notifications_state"),
         Index("ix_nr_notifications_state_created", "state", "created_at"),
+        Index("ix_nr_notifications_state_next_attempt", "state", "next_attempt_at"),
     )
 
 

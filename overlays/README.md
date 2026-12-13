@@ -559,9 +559,15 @@ curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" 
 
 It sends up to 50 mails, committing each, and returns
 `{"sent", "skipped", "failed", "retrying", "more"}`; `more` is true when untried
-mail remains. A mail every send of which failed is tried on the next run, and
-marked `failed` after five tries. A mail that reached any recipient is not sent
-again.
+mail that is due remains. When every send of a mail fails, it is tried again
+after one minute, then after a delay that doubles each time (2, 4, 8, 16, 32
+minutes) up to one hour, and then hourly. A mail still undelivered 72 hours after
+it was written is tried once more at that point and then marked `failed`, with
+the last error in `nr_notifications.last_error`. So a mail outage of up to 72
+hours loses no billing mail, and once mail is back, pending mail goes out within
+an hour. A mail that reached any recipient is not sent again. Balance mail is
+checked again when it is finally sent: a low-balance or credits-exhausted mail is
+skipped if the organization topped up in the meantime.
 
 | Mail | Cause | Goes to |
 | --- | --- | --- |

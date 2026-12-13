@@ -160,6 +160,7 @@ async def sweep_notifications(
     """Send pending billing mail. Run from cron every minute; ``more`` says a full batch was sent and more wait.
 
     Each mail is committed as it goes, so a crash part way never sends one twice.
-    One that fails is tried on the next run, up to five times.
+    One that fails is tried again after a delay that starts at a minute and doubles,
+    up to an hour, and is marked ``failed`` once it has gone undelivered for 72 hours.
     """
     return await notifications.sweep(db, Mailer(config), settings)

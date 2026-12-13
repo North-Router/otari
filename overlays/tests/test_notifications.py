@@ -59,8 +59,24 @@ class FakeMailer:
         return sorted(address for address, _message in self.sent)
 
 
-async def _sweep(db: AsyncSession, mailer: FakeMailer) -> dict[str, Any]:
-    return await notifications.sweep(db, cast(Mailer, mailer), current_settings())
+async def _sweep(db: AsyncSession, mailer: FakeMailer, now: datetime | None = None) -> dict[str, Any]:
+    return await notifications.sweep(db, cast(Mailer, mailer), current_settings(), now=now)
+
+
+def _utc(moment: datetime | None) -> datetime:
+    # SQLite hands timestamps back without a time zone.
+    assert moment is not None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+async def _rows(db: AsyncSession) -> list[NrNotification]:
+    query = select(NrNotification).order_by(NrNotification.created_at)
+    return list(await db.scalars(query.execution_options(populate_existing=True)))
+
+
+async def _next_due(db: AsyncSession) -> datetime:
+    """When the earliest pending row may be tried again."""
+    return min(_utc(row.next_attempt_at) for row in await _rows(db) if row.state == "pending")
 
 
 async def _org(
@@ -294,27 +310,121 @@ async def test_without_mail_configured_or_without_recipients_mail_is_skipped(db:
     assert owner.email not in mailer.to()
 
 
+def test_the_retry_delay_doubles_from_a_minute_up_to_an_hour() -> None:
+    delays = [notifications.retry_delay(attempts) for attempts in range(1, 9)]
+    assert delays == [timedelta(minutes=minutes) for minutes in (1, 2, 4, 8, 16, 32, 60, 60)]
+    assert notifications.retry_delay(10_000) == timedelta(hours=1)
+
+
 @pytest.mark.asyncio
-async def test_a_failed_send_is_retried_then_given_up_and_a_partial_one_is_not_resent(db: AsyncSession) -> None:
+async def test_a_failed_send_waits_out_its_delay_before_it_is_tried_again(db: AsyncSession) -> None:
+    org_id, _org_row, _owner = await _org(db, "20")
+    await _spend(db, org_id, "16")
+    [row] = await _rows(db)
+    start = _utc(row.created_at)
+    failing = FakeMailer(refuse={"*"})
+
+    result = await _sweep(db, failing, start)
+    [row] = await _rows(db)
+    assert (result["retrying"], result["more"], row.state, row.attempts) == (1, False, "pending", 1)
+    assert _utc(row.next_attempt_at) == start + timedelta(minutes=1)
+    assert row.last_error == "mailbox unavailable"
+
+    # Before the delay is up, the sweep leaves it alone.
+    result = await _sweep(db, failing, start + timedelta(seconds=30))
+    [row] = await _rows(db)
+    assert result == {"sent": 0, "skipped": 0, "failed": 0, "retrying": 0, "more": False}
+    assert row.attempts == 1
+
+    await _sweep(db, failing, start + timedelta(minutes=1))
+    [row] = await _rows(db)
+    assert row.attempts == 2
+    assert _utc(row.next_attempt_at) == start + timedelta(minutes=3)
+
+
+@pytest.mark.asyncio
+async def test_a_mail_outage_shorter_than_72_hours_loses_no_customer_mail_or_operator_alert(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_OPERATOR_ALERT_EMAILS", "ops@example.ca")
+    configure_from_environment()
     org_id, _org_row, owner = await _org(db, "20")
     await _spend(db, org_id, "16")
-    failing = FakeMailer(refuse={"*"})
-    for attempt in range(1, notifications.MAX_ATTEMPTS + 1):
-        result = await _sweep(db, failing)
-        row = await db.scalar(select(NrNotification).execution_options(populate_existing=True))
-        assert row is not None and row.attempts == attempt
-        if attempt < notifications.MAX_ATTEMPTS:
-            assert (result["retrying"], row.state, result["more"]) == (1, "pending", False)
-    assert row is not None
-    assert (result["failed"], row.state, row.last_error) == (1, "failed", "mailbox unavailable")
+    await notifications.alert_operator(db, key="test:outage", title="A paid purchase was not credited", lines=[])
+    await db.commit()
+    start = min(_utc(row.created_at) for row in await _rows(db))
+    outage_ends = start + timedelta(hours=71)
 
-    other_id, _other, other_owner = await _org(db, "20")
-    admin = await _member(db, other_id, "admin")
-    await _spend(db, other_id, "16")
+    failing = FakeMailer(refuse={"*"})
+    now = start
+    while now < outage_ends:
+        result = await _sweep(db, failing, now)
+        assert result["failed"] == 0
+        now = await _next_due(db)
+    assert {row.state for row in await _rows(db)} == {"pending"}
+
+    working = FakeMailer()
+    result = await _sweep(db, working, now)
+    assert result["sent"] == 2
+    assert working.to() == sorted([str(owner.email), "ops@example.ca"])
+    # Once mail works again, pending mail goes out within the longest delay.
+    assert now - outage_ends <= notifications.RETRY_MAX_DELAY
+    assert {row.state for row in await _rows(db)} == {"sent"}
+
+
+@pytest.mark.asyncio
+async def test_a_mail_undelivered_for_72_hours_is_tried_at_the_deadline_then_given_up(db: AsyncSession) -> None:
+    org_id, _org_row, _owner = await _org(db, "20")
+    await _spend(db, org_id, "16")
+    [row] = await _rows(db)
+    start = _utc(row.created_at)
+    deadline = start + notifications.RETRY_WINDOW
+    failing = FakeMailer(refuse={"*"})
+
+    now = start
+    tried_at: list[datetime] = []
+    while True:
+        result = await _sweep(db, failing, now)
+        tried_at.append(now)
+        [row] = await _rows(db)
+        if row.state != "pending":
+            break
+        now = await _next_due(db)
+
+    assert (result["failed"], row.state, row.last_error) == (1, "failed", "mailbox unavailable")
+    assert tried_at[-1] == deadline and tried_at[-2] < deadline
+    # 0, 1, 3, 7, 15, 31 and 63 minutes, then hourly until 71h03m, then at 72h.
+    assert row.attempts == len(tried_at) == 78
+    assert row.next_attempt_at is None
+    assert (await _sweep(db, failing, deadline + timedelta(days=1)))["failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_balance_mail_is_skipped_if_the_organization_topped_up_while_mail_was_down(db: AsyncSession) -> None:
+    org_id, org, _owner = await _org(db, "20")
+    await _spend(db, org_id, "16")
+    [row] = await _rows(db)
+    start = _utc(row.created_at)
+    await _sweep(db, FakeMailer(refuse={"*"}), start)
+    await _top_up(db, org, "50")
+
+    working = FakeMailer()
+    assert (await _sweep(db, working, await _next_due(db)))["skipped"] == 1
+    [row] = await _rows(db)
+    assert (row.state, row.last_error, working.sent) == ("skipped", "credits were added before it was sent", [])
+
+
+@pytest.mark.asyncio
+async def test_a_mail_that_reached_one_recipient_is_not_resent(db: AsyncSession) -> None:
+    org_id, _org_row, owner = await _org(db, "20")
+    admin = await _member(db, org_id, "admin")
+    await _spend(db, org_id, "16")
     partial = FakeMailer(refuse={str(admin.email)})
     assert (await _sweep(db, partial))["sent"] == 1
-    assert partial.to() == [str(other_owner.email)]
-    assert owner.email not in partial.to()
+    assert partial.to() == [str(owner.email)]
+    [row] = await _rows(db)
+    assert (row.state, row.last_error) == ("sent", "1 of 2 not delivered: mailbox unavailable")
+    assert (await _sweep(db, FakeMailer(), datetime.now(UTC) + timedelta(hours=2)))["sent"] == 0
 
 
 @pytest.mark.asyncio

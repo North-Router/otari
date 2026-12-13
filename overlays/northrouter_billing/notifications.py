@@ -16,13 +16,13 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 from importlib import resources
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -48,8 +48,12 @@ logger = logging.getLogger(__name__)
 CREDITS_ADDED = "credits_added"
 LOW_BALANCE = "low_balance"
 CREDITS_EXHAUSTED = "credits_exhausted"
-# A row whose sends all failed is tried again on later sweeps, then given up on.
-MAX_ATTEMPTS = 5
+# A row whose sends all failed is tried again after a delay that starts at
+# RETRY_FIRST_DELAY and doubles after each failure, up to RETRY_MAX_DELAY. A row
+# still undelivered RETRY_WINDOW after it was written is given up on.
+RETRY_FIRST_DELAY = timedelta(minutes=1)
+RETRY_MAX_DELAY = timedelta(hours=1)
+RETRY_WINDOW = timedelta(hours=72)
 SWEEP_BATCH = 50
 _CENT = Decimal("0.01")
 
@@ -304,10 +308,26 @@ class SweepResult:
         }
 
 
-async def _claim(session: AsyncSession, tried: set[uuid.UUID]) -> NrNotification | None:
+def retry_delay(attempts: int) -> timedelta:
+    """How long the sweep waits before trying a row again after its ``attempts``-th failed send."""
+    # Doubling stops at 2**20 so a large attempt count cannot overflow timedelta; the maximum is reached long before.
+    doublings = min(max(attempts - 1, 0), 20)
+    return min(RETRY_FIRST_DELAY * (1 << doublings), RETRY_MAX_DELAY)
+
+
+def _aware(moment: datetime) -> datetime:
+    # SQLite returns timestamps without a time zone; every timestamp the overlay writes is UTC.
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def _due(now: datetime) -> Any:
+    return or_(col(NrNotification.next_attempt_at).is_(None), col(NrNotification.next_attempt_at) <= now)
+
+
+async def _claim(session: AsyncSession, tried: set[uuid.UUID], now: datetime) -> NrNotification | None:
     query = (
         select(NrNotification)
-        .where(NrNotification.state == "pending", NrNotification.id.not_in(tried))
+        .where(NrNotification.state == "pending", NrNotification.id.not_in(tried), _due(now))
         # Mail never tried goes before mail that failed before, so one bad row holds up nothing.
         .order_by(NrNotification.attempts, NrNotification.created_at)
     )
@@ -379,14 +399,39 @@ async def _deliver(
     return "retry", failures[0] if failures else "not delivered"
 
 
+def _schedule_retry(row: NrNotification, now: datetime) -> bool:
+    """Count a failed send and set when to try again. Returns ``False`` when the row is given up on.
+
+    The last retry is moved to the end of the window, so a row is always tried once
+    at the moment its window closes before it is given up on.
+    """
+    row.attempts += 1
+    give_up_at = _aware(row.created_at) + RETRY_WINDOW
+    if now >= give_up_at:
+        row.next_attempt_at = None
+        return False
+    row.next_attempt_at = min(now + retry_delay(row.attempts), give_up_at)
+    return True
+
+
 async def sweep(
-    session: AsyncSession, mailer: Mailer, settings: BillingSettings, *, limit: int = SWEEP_BATCH
+    session: AsyncSession,
+    mailer: Mailer,
+    settings: BillingSettings,
+    *,
+    limit: int = SWEEP_BATCH,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Send up to ``limit`` pending mails, committing each, so a crash never sends one twice."""
+    """Send up to ``limit`` pending mails that are due, committing each, so a crash never sends one twice.
+
+    A row whose sends all failed is tried again later (see ``retry_delay``) and is
+    marked ``failed`` when a send fails ``RETRY_WINDOW`` or more after the row was written.
+    """
+    now = now or datetime.now(UTC)
     result = SweepResult()
     tried: set[uuid.UUID] = set()
     for _ in range(limit):
-        row = await _claim(session, tried)
+        row = await _claim(session, tried, now)
         if row is None:
             await session.commit()
             return result.view(more=False)
@@ -397,25 +442,42 @@ async def sweep(
             logger.exception("Billing notification %s could not be prepared", row.id)
             state, detail = "retry", f"{type(exc).__name__}: {exc}"
         if state == "retry":
-            row.attempts += 1
-            state = "failed" if row.attempts >= MAX_ATTEMPTS else "pending"
-            if state == "failed":
-                result.failed += 1
-                logger.error("Billing notification %s (%s) gave up: %s", row.id, row.kind, detail)
-            else:
+            if _schedule_retry(row, now):
+                state = "pending"
                 result.retrying += 1
+                logger.warning(
+                    "Billing notification %s (%s) not delivered on attempt %d, next try at %s: %s",
+                    row.id,
+                    row.kind,
+                    row.attempts,
+                    row.next_attempt_at,
+                    detail,
+                )
+            else:
+                state = "failed"
+                result.failed += 1
+                logger.error(
+                    "Billing notification %s (%s) gave up after %d attempts over %s: %s",
+                    row.id,
+                    row.kind,
+                    row.attempts,
+                    RETRY_WINDOW,
+                    detail,
+                )
         elif state == "sent":
             result.sent += 1
-            row.sent_at = datetime.now(UTC)
+            row.sent_at = now
         else:
             result.skipped += 1
             logger.info("Billing notification %s (%s) skipped: %s", row.id, row.kind, detail)
         row.state = state
         row.last_error = detail[:500] if detail else None
         await session.commit()
-    # A row that failed in this sweep waits for the next one rather than counting as more to do now.
+    # A row that failed in this sweep, or is waiting out its retry delay, does not count as more to do now.
     untried = await session.scalar(
-        select(NrNotification.id).where(NrNotification.state == "pending", NrNotification.id.not_in(tried)).limit(1)
+        select(NrNotification.id)
+        .where(NrNotification.state == "pending", NrNotification.id.not_in(tried), _due(now))
+        .limit(1)
     )
     return result.view(more=untried is not None)
 
@@ -429,6 +491,7 @@ __all__ = [
     "balance_changed",
     "enqueue",
     "manager_addresses",
+    "retry_delay",
     "sweep",
     "threshold_for",
 ]
