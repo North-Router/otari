@@ -26,7 +26,7 @@ re-meter needs no rate, which is what lets the chain run on a fresh database.
 
 Amounts are computed row by row in Python (Decimal, half-up to the money scale) and
 written back with bound per-row updates, so the stored amount and the summed balance
-delta agree by construction on every backend — SQL ``ROUND`` over a float-backed
+delta agree by construction on every backend: SQL ``ROUND`` over a float-backed
 SQLite column can land the other way on an exact tie.
 
 ``fx_rate_id`` stays NULL: no new ``nr_fx_rates`` row is applied, and the NULL beside
@@ -69,7 +69,10 @@ _RATE_SCALE = Decimal("0.0000000001")
 # rate 1. A live-written USD charge always names its rate row, so fx_rate_id IS NULL
 # is what keeps the two apart; scoped (free-tier / absorbed) rows never moved the paid
 # balance and stay stamped.
-_TARGET = "type = 'consume' AND scope = 'general' AND source_currency = 'USD' AND fx_rate = 1 AND fx_rate_id IS NULL"
+_TARGET = (
+    "type = 'consume' AND scope = 'general' AND source_currency = 'USD'"
+    " AND fx_rate = 1 AND fx_rate_id IS NULL AND source_amount = amount"
+)
 # The same rows after re-metering: the applied rate is no longer 1. A fresh nr_0010
 # stamp still reads fx_rate = 1 and is excluded.
 _REMETERED = (
@@ -164,14 +167,17 @@ def remeter_legacy_usd(conn: sa.Connection) -> tuple[Decimal | None, int, dict[A
         before = conn.execute(sa.text("SELECT balance FROM nr_orgs WHERE id = :org_id"), bind).scalar()
         # The delta is inlined as exact decimal text and rounded to the money scale,
         # so a float-backed SQLite balance lands on the same figure PostgreSQL keeps.
-        conn.execute(
-            sa.text(f"UPDATE nr_orgs SET balance = ROUND(balance - ({delta:f}), 6) WHERE id = :org_id"),
+        # RETURNING (PostgreSQL, SQLite 3.35+) reports the stored balance itself, so
+        # the log cannot disagree with the row.
+        after = conn.execute(
+            sa.text(
+                f"UPDATE nr_orgs SET balance = ROUND(balance - ({delta:f}), 6) WHERE id = :org_id RETURNING balance"
+            ),
             bind,
-        )
-        if before is not None and _decimal(before) > 0 and _decimal(before) - delta <= 0:
-            print(
-                f"nr_0011: org {org_id} balance crossed zero ({before} -> {_decimal(before) - delta}); no mail is sent"
-            )
+        ).scalar()
+        # Every moved org is logged with before and after: the funds gate refuses at
+        # min_available, not zero, so a zero-only line would miss orgs left unusable.
+        print(f"nr_0011: org {org_id} balance {before} -> {after} (delta {delta}); no mail is sent")
     print(
         f"nr_0011: rate row {provenance['id']} fetched_at={provenance['fetched_at']} "
         f"confirmed_at={provenance['confirmed_at']} source={provenance['source']} margin={provenance['margin']}"

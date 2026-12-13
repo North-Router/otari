@@ -419,13 +419,16 @@ are computed per row in Python and written back with bound updates, so stored
 amounts and balance deltas agree on every backend. `fx_rate_id` stays NULL, and the
 NULL beside an `fx_rate` that is no longer 1 is the downgrade signature; a
 live-written USD charge always names its rate row, so it can never match (hand-
-stamped rows must set `fx_rate_id` to stay out of it). The migration refuses to run
-when stamped rows exist but no rate has ever been stored, logs the rate row it used,
-and its downgrade restores amounts, rate 1 and balances from each row's own figures
-— no rate needed, and it refuses rather than guesses if the candidates carry mixed
-rates. Deploy note: the balance move bypasses `post_ledger`, so no low-balance or
-exhausted mail fires; the migration log names every org whose balance crossed zero
-(`balance crossed zero`) — follow up with those orgs directly.
+stamped rows must set `fx_rate_id` to stay out of it, and only rows whose
+`source_amount` still equals their `amount` (a clean stamp) are touched. The
+migration refuses to run when stamped rows exist but no rate has ever been stored,
+logs the rate row it used, and its downgrade restores amounts, rate 1 and balances
+from each row's own figures: no rate needed, and it refuses rather than guesses if
+the candidates carry mixed rates. Deploy notes: the balance move bypasses
+`post_ledger`, so no low-balance or exhausted mail fires; the migration logs every
+moved org as `org <id> balance <before> -> <after>` and those orgs must be followed
+up with directly. Rows are updated one at a time so stored amounts and deltas agree,
+which costs a round trip per row: on a large pre-CAD ledger, run it in a quiet window.
 
 ## Buying credits with Stripe
 

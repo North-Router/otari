@@ -871,3 +871,67 @@ async def test_full_reversal_chain_returns_rows_to_unstamped(db: AsyncSession) -
     balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
     assert balance is not None
     assert balance.balance == Decimal("50.000000")
+
+
+@pytest.mark.asyncio
+async def test_unremeter_leaves_scoped_rows_alone(db: AsyncSession) -> None:
+    """The downgrade's scope filter matters as much as the upgrade's: scoped rows were never on the balance."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    scoped = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        scope="free_tier",
+        amount=Decimal("1.371200"),
+        ref="scoped:draw",
+        source_currency="USD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=USD_CAD,
+    )
+    general = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.371200"),
+        ref="general:stamp",
+        source_currency="USD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=USD_CAD,
+    )
+    db.add_all([scoped, general])
+    await db.commit()
+
+    assert await _unremeter(db) == 1  # only the general row reverses
+    rows = {row.ref: row for row in await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))}
+    assert (rows["scoped:draw"].amount, rows["scoped:draw"].fx_rate) == (Decimal("1.371200"), USD_CAD)
+    assert (rows["general:stamp"].amount, rows["general:stamp"].fx_rate) == (Decimal("1.000000"), Decimal("1"))
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.371200")  # only the general delta came back
+
+
+@pytest.mark.asyncio
+async def test_remeter_leaves_rows_whose_source_differs_from_amount(db: AsyncSession) -> None:
+    """A hand-stamped row with source_amount != amount is not a clean stamp; leave it for a human."""
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("50.000000"))
+    db.add(org)
+    await db.flush()
+    hand = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.000000"),
+        ref="hand:mismatch",
+        source_currency="USD",
+        source_amount=Decimal("2.000000"),
+        fx_rate=Decimal("1"),
+    )
+    db.add(hand)
+    await db.commit()
+    await _store_rate(db)
+
+    assert await _remeter(db) == (None, 0, {})
+    row = (await db.scalars(select(NrLedgerEntry).execution_options(populate_existing=True))).one()
+    assert (row.amount, row.source_amount, row.fx_rate) == (Decimal("1.000000"), Decimal("2.000000"), Decimal("1"))
+    balance = await db.scalar(select(NrOrg).execution_options(populate_existing=True).where(NrOrg.id == org.id))
+    assert balance is not None
+    assert balance.balance == Decimal("50.000000")
