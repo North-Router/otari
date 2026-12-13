@@ -292,7 +292,11 @@ async def get_my_spend(
     ``credits`` is what the balance paid and ``free_credits`` what free credit
     paid. ``source`` is what core priced the same spending at, per currency, and
     ``average_rate`` the rate those amounts were converted at on average.
-    Spending on calls made before CAD credits carries no source amount.
+    ``estimated_cad`` restates the source amounts at the newest stored rate, margin
+    included — what the same spending would cost today, paid and free together — and
+    is null when some source currency has no stored rate or some credits carry no
+    source at all. Spending from before CAD credits was stamped by ``nr_0010`` as
+    USD at rate 1, so its estimate moves with the rate.
     Defaults to the last 30 days; at most 366.
     """
     _org_id, org, _role = await _caller_org(identity, db, manager=True)
@@ -307,7 +311,7 @@ async def get_my_spend(
         "group_by": group_by,
         "start": start_at.isoformat(),
         "end": end_at.isoformat(),
-        "total": {"credits": str(_ZERO), "free_credits": str(_ZERO)},
+        "total": {"credits": str(_ZERO), "free_credits": str(_ZERO), "estimated_cad": str(_ZERO)},
         "data": [],
     }
     if org is None:
@@ -335,7 +339,8 @@ async def get_my_spend(
     for group_key, is_paid, source_currency, credits, source_amount in rows:
         label = None if group_key is None else str(group_key)
         group = groups.setdefault(
-            label, {"key": label, "credits": _ZERO, "free_credits": _ZERO, "source": {}, "converted": {}}
+            label,
+            {"key": label, "credits": _ZERO, "free_credits": _ZERO, "source": {}, "converted": {}, "sourceless": False},
         )
         credits = _money(Decimal(str(credits)))
         group["credits" if is_paid else "free_credits"] += credits
@@ -344,33 +349,74 @@ async def get_my_spend(
                 Decimal(str(source_amount))
             )
             group["converted"][source_currency] = group["converted"].get(source_currency, _ZERO) + credits
+        elif credits > 0:
+            # Credits with no source cannot be estimated; the group must say so, not undercount.
+            group["sourceless"] = True
 
     total_paid = sum((group["credits"] for group in groups.values()), _ZERO)
     total_free = sum((group["free_credits"] for group in groups.values()), _ZERO)
-    data = [
-        {
-            "key": group["key"],
-            "credits": str(_money(group["credits"])),
-            "free_credits": str(_money(group["free_credits"])),
-            "source": [
-                {
-                    "currency": currency,
-                    "amount": str(_money(amount)),
-                    "average_rate": (
-                        str((group["converted"][currency] / amount).quantize(Decimal("0.0001")))
-                        if amount > 0 and currency != CREDIT_CURRENCY
-                        else None
-                    ),
-                }
-                for currency, amount in sorted(group["source"].items())
-            ],
-        }
-        for group in sorted(
-            groups.values(),
-            key=lambda group: (-(group["credits"] + group["free_credits"]), group["key"] or ""),
+
+    rate_cache: dict[str, Decimal | None] = {}
+
+    async def estimate_cad(group: dict[str, Any]) -> Decimal | None:
+        """What the group's source amounts would cost at the newest stored rates.
+
+        Null when the group holds sourceless credits or a currency with no stored
+        rate. Each currency is read once per request, so groups never mix two rates.
+        """
+        if group["sourceless"]:
+            return None
+        estimate = _ZERO
+        for currency, amount in group["source"].items():
+            if currency == CREDIT_CURRENCY:
+                estimate += amount
+                continue
+            if currency not in rate_cache:
+                rate = await latest_rate(db, currency)
+                rate_cache[currency] = None if rate is None else rate.rate
+            rate_value = rate_cache[currency]
+            if rate_value is None:
+                return None
+            estimate += _money(amount * rate_value)
+        return _money(estimate)
+
+    data: list[dict[str, Any]] = []
+    total_estimate = _ZERO
+    estimate_known = True
+    for group in sorted(
+        groups.values(),
+        key=lambda group: (-(group["credits"] + group["free_credits"]), group["key"] or ""),
+    ):
+        estimate = await estimate_cad(group)
+        if estimate is None:
+            estimate_known = False
+        else:
+            total_estimate = _money(total_estimate + estimate)
+        data.append(
+            {
+                "key": group["key"],
+                "credits": str(_money(group["credits"])),
+                "free_credits": str(_money(group["free_credits"])),
+                "estimated_cad": None if estimate is None else str(estimate),
+                "source": [
+                    {
+                        "currency": currency,
+                        "amount": str(_money(amount)),
+                        "average_rate": (
+                            str((group["converted"][currency] / amount).quantize(Decimal("0.0001")))
+                            if amount > 0 and currency != CREDIT_CURRENCY
+                            else None
+                        ),
+                    }
+                    for currency, amount in sorted(group["source"].items())
+                ],
+            }
         )
-    ]
-    result["total"] = {"credits": str(_money(total_paid)), "free_credits": str(_money(total_free))}
+    result["total"] = {
+        "credits": str(_money(total_paid)),
+        "free_credits": str(_money(total_free)),
+        "estimated_cad": str(total_estimate) if estimate_known else None,
+    }
     result["data"] = data
     return result
 

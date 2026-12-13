@@ -1,0 +1,475 @@
+"""nr_0010 stamps pre-CAD consume rows as USD source at rate 1; ``/me/spend`` adds ``estimated_cad``.
+
+The stamp keeps ``credits`` what the balance actually paid, and the estimate answers
+the other question — what the same spending would cost at today's rate — without the
+two numbers ever being confused for each other.
+"""
+
+import importlib.util
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from conftest import configure_from_environment, seed_tenancy_org
+from gateway.api.deps import get_config, get_db
+from gateway.container import build_container
+from gateway.core.config import GatewayConfig
+from gateway.exceptions import TenancyError
+from gateway.models.tenancy import DashboardSession
+from gateway.models.tenancy import User as TenancyUser
+from gateway.ports.billing_port import NO_TOOLS, BilledModel
+from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
+from northrouter_billing.adapter import NorthRouterBillingAdapter
+from northrouter_billing.credit_routes import credit_router
+from northrouter_billing.fx import record_rate
+from northrouter_billing.models import NrLedgerEntry, NrOrg
+from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
+from northrouter_billing.settings import current_settings
+
+MASTER_KEY = "master-secret-token"
+USD_CAD = Decimal("1.3712")
+
+
+def _stamp_module() -> Any:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "northrouter_billing"
+        / "alembic"
+        / "versions"
+        / "nr_0010_legacy_usd_source.py"
+    )
+    spec = importlib.util.spec_from_file_location("nr_0010_legacy_usd_source", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def usd_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price calls in USD, as production does."""
+    monkeypatch.setenv("NORTHROUTER_PRICE_CURRENCY_DEFAULT", "USD")
+    monkeypatch.setenv("NORTHROUTER_TOOL_PRICE_CURRENCY", "USD")
+    configure_from_environment()
+
+
+async def _store_rate(
+    db: AsyncSession, rate: Decimal = USD_CAD, *, at: datetime | None = None, margin: Decimal = Decimal("0")
+) -> None:
+    await record_rate(
+        db,
+        from_currency="USD",
+        base_rate=rate,
+        reference_rate=None,
+        reference_provider=None,
+        source="stripe",
+        source_ref="fxq_test",
+        margin_percent=margin,
+        now=at or datetime.now(UTC),
+    )
+    await db.commit()
+
+
+async def _stamp(db: AsyncSession) -> int:
+    module = _stamp_module()
+
+    def run(session: Any) -> int:
+        return module.stamp_legacy_usd_source(session.connection())
+
+    return await db.run_sync(run)
+
+
+async def _unstamp(db: AsyncSession) -> int:
+    module = _stamp_module()
+
+    def run(session: Any) -> int:
+        return module.unstamp_legacy_usd_source(session.connection())
+
+    return await db.run_sync(run)
+
+
+def _legacy_entry(
+    org_id: uuid.UUID, amount: str, *, scope: str = "general", created_at: datetime | None = None
+) -> NrLedgerEntry:
+    """A consume row in the shape pre-CAD history has: USD-unit amount, no source columns."""
+    return NrLedgerEntry(
+        org_id=org_id,
+        type="consume",
+        amount=Decimal(amount),
+        ref=f"legacy:{uuid.uuid4()}",
+        scope=scope,
+        created_at=created_at or datetime.now(UTC),
+    )
+
+
+def _fx_audit_entry(org_id: uuid.UUID, amount: str, *, model: str | None = None) -> NrLedgerEntry:
+    """A NULL-source consume row whose metadata carries an fx audit: a stamping failure, not history."""
+    return NrLedgerEntry(
+        org_id=org_id,
+        type="consume",
+        amount=Decimal(amount),
+        ref=f"fxrow:{uuid.uuid4()}",
+        metadata_json='{"fx":{"model":{"source_currency":"USD"}}}',
+        model=model,
+        created_at=datetime.now(UTC),
+    )
+
+
+async def _org_with_owner(db: AsyncSession) -> tuple[NrOrg, TenancyUser]:
+    org_id, owner, _workspace, _key = await seed_tenancy_org(db, role="owner")
+    await grant_funds(
+        org_id,
+        GrantRequest(amount="100", idempotency_key="seed", reason="Seed"),
+        db,
+        "service",
+        current_settings(),
+    )
+    return await NorthRouterBillingAdapter(db).ensure_org(org_id), owner
+
+
+def _app(db: AsyncSession) -> FastAPI:
+    app = FastAPI()
+    app.state.container = build_container("northrouter_billing.overlay:register")
+    app.include_router(billing_router, prefix="/api/v1")
+    app.include_router(credit_router, prefix="/api/v1")
+
+    @app.exception_handler(TenancyError)
+    async def _handle_tenancy_error(_request: Any, exc: TenancyError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    async def _override_db() -> Any:
+        yield db
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_config] = lambda: GatewayConfig(master_key=MASTER_KEY)
+    return app
+
+
+async def _signed_in(db: AsyncSession, user: TenancyUser) -> httpx.AsyncClient:
+    token = f"session-{uuid.uuid4().hex}"
+    db.add(
+        DashboardSession(
+            user_id=user.id, token_hash=hash_session_token(token), expires_at=datetime.now(UTC) + timedelta(hours=1)
+        )
+    )
+    await db.commit()
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=_app(db)), base_url="http://test")
+    client.cookies.set(SESSION_COOKIE_NAME, token)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_stamp_records_usd_source_once_and_leaves_the_rest(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("0.000000"))
+    db.add(org)
+    await db.flush()
+
+    legacy = _legacy_entry(org.id, "0.760000")
+    rate_id = uuid.uuid4()
+    converted = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.371200"),
+        ref="live:usd",
+        source_currency="USD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=USD_CAD,
+        fx_rate_id=rate_id,
+    )
+    native = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.000000"),
+        ref="live:cad",
+        source_currency="CAD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=Decimal("1"),
+    )
+    purchase = NrLedgerEntry(org_id=org.id, type="grant", amount=Decimal("50.000000"), ref="buy:x")
+    db.add_all([legacy, converted, native, purchase])
+    await db.commit()
+
+    assert await _stamp(db) == 1
+    rows = {
+        row.ref: row
+        for row in await db.scalars(
+            select(NrLedgerEntry).execution_options(populate_existing=True).order_by(NrLedgerEntry.ref)
+        )
+    }
+    legacy = rows[legacy.ref]
+    assert (legacy.source_currency, legacy.source_amount, legacy.fx_rate, legacy.fx_rate_id) == (
+        "USD",
+        Decimal("0.760000"),
+        Decimal("1"),
+        None,
+    )
+    assert legacy.amount == Decimal("0.760000")  # the debit itself is untouched
+    converted = rows["live:usd"]
+    assert (converted.source_currency, converted.fx_rate, converted.fx_rate_id) == ("USD", USD_CAD, rate_id)
+    assert rows["live:cad"].source_currency == "CAD"
+    assert rows["buy:x"].source_currency is None  # only consume rows describe a source
+    assert await _stamp(db) == 0  # idempotent
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_reports_stamped_legacy_spend_with_a_today_estimate(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000"))
+    db.add(_legacy_entry(org.id, "5.000000", created_at=datetime.now(UTC) - timedelta(days=40)))
+    await db.commit()
+    assert await _stamp(db) == 2
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    # The window holds one US$0.76 debit: credits stay what the balance paid, the
+    # estimate restates it at today's rate, and the out-of-window row appears nowhere.
+    assert spend["total"] == {
+        "credits": "0.760000",
+        "free_credits": "0.000000",
+        "estimated_cad": "1.042112",
+    }
+    [group] = spend["data"]
+    assert group["key"] is None and group["credits"] == "0.760000"
+    assert group["estimated_cad"] == "1.042112"
+    # Rate 1 is honest: the debit really was 1 credit per dollar; the estimate is the restatement.
+    assert group["source"] == [{"currency": "USD", "amount": "0.760000", "average_rate": "1.0000"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_blends_stamped_legacy_and_converted_spend_in_one_group(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    # A legacy row carrying attribution is the shape nr_0009 leaves behind.
+    stamped_legacy = _legacy_entry(org.id, "0.760000")
+    stamped_legacy.model = "gpt-x"
+    db.add(stamped_legacy)
+    await db.commit()
+    await _stamp(db)
+    await NorthRouterBillingAdapter(db).charge(
+        organization_id=org.otari_org_id,
+        amount=Decimal("1.00"),
+        billed=BilledModel(provider="openai", model="gpt-x", open_weights=False),
+        tools=NO_TOOLS,
+        idempotency_key="post-cad",
+    )
+    await db.commit()
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    [group] = spend["data"]
+    assert group["key"] == "gpt-x"
+    assert group["credits"] == "2.131200"  # 0.76 paid at rate 1 + 1.00 converted at 1.3712
+    assert group["estimated_cad"] == "2.413312"  # US$1.76 at today's rate
+    # The blended average_rate is now honest: it is the rate actually applied, per dollar of source.
+    assert group["source"] == [{"currency": "USD", "amount": "1.760000", "average_rate": "1.2109"}]
+    assert spend["total"]["estimated_cad"] == "2.413312"
+
+
+@pytest.mark.asyncio
+async def test_spend_estimate_is_null_when_a_source_currency_has_no_rate(db: AsyncSession) -> None:
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    # No USD rate has ever been stored: credits stay reported, the estimate refuses to guess.
+    assert spend["total"] == {"credits": "0.760000", "free_credits": "0.000000", "estimated_cad": None}
+    [group] = spend["data"]
+    assert group["credits"] == "0.760000" and group["estimated_cad"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_estimate_uses_the_newest_rate(db: AsyncSession) -> None:
+    await _store_rate(db, Decimal("1.20"), at=datetime.now(UTC) - timedelta(days=1))
+    await _store_rate(db, Decimal("1.40"))
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    assert spend["total"]["estimated_cad"] == "1.064000"  # 0.76 at 1.40, not at 1.20
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_estimate_covers_free_credit_spend(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000", scope="starter"))
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    [group] = spend["data"]
+    assert group["credits"] == "0.000000" and group["free_credits"] == "0.760000"
+    # The estimate covers paid and free spend together, mirroring source.
+    assert group["estimated_cad"] == "1.042112"
+
+
+@pytest.mark.asyncio
+async def test_spend_of_an_org_without_history_reports_a_zero_estimate(db: AsyncSession) -> None:
+    _org, owner = await _org_with_owner(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    assert spend["total"] == {"credits": "0.000000", "free_credits": "0.000000", "estimated_cad": "0.000000"}
+    assert spend["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_stamp_skips_null_source_rows_that_carry_an_fx_audit(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("0.000000"))
+    db.add(org)
+    await db.flush()
+    legacy = _legacy_entry(org.id, "0.760000")
+    legacy.metadata_json = '{"lot_id":"lot-1"}'  # real pre-CAD metadata: non-NULL, no fx audit
+    failed_stamp = _fx_audit_entry(org.id, "1.000000")
+    db.add_all([legacy, failed_stamp])
+    await db.commit()
+
+    assert await _stamp(db) == 1  # the fx-audit row is a mixed-currency row or stamping failure, not history
+    rows = {
+        row.ref: row
+        for row in await db.scalars(
+            select(NrLedgerEntry).execution_options(populate_existing=True).order_by(NrLedgerEntry.ref)
+        )
+    }
+    assert rows[legacy.ref].source_currency == "USD"
+    assert rows[failed_stamp.ref].source_currency is None
+
+
+@pytest.mark.asyncio
+async def test_unstamp_reverts_stamped_rows_and_leaves_live_rows(db: AsyncSession) -> None:
+    org = NrOrg(otari_org_id=uuid.uuid4(), balance=Decimal("0.000000"))
+    db.add(org)
+    await db.flush()
+    legacy = _legacy_entry(org.id, "0.760000")
+    live_usd = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.371200"),
+        ref="live:usd",
+        source_currency="USD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=USD_CAD,
+        fx_rate_id=uuid.uuid4(),
+    )
+    live_cad = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.000000"),
+        ref="live:cad",
+        source_currency="CAD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=Decimal("1"),
+    )
+    db.add_all([legacy, live_usd, live_cad])
+    await db.commit()
+    assert await _stamp(db) == 1
+
+    assert await _unstamp(db) == 1
+    rows = {
+        row.ref: row
+        for row in await db.scalars(
+            select(NrLedgerEntry).execution_options(populate_existing=True).order_by(NrLedgerEntry.ref)
+        )
+    }
+    assert (rows[legacy.ref].source_currency, rows[legacy.ref].source_amount, rows[legacy.ref].fx_rate) == (
+        None,
+        None,
+        None,
+    )
+    assert rows["live:usd"].source_currency == "USD" and rows["live:usd"].fx_rate == USD_CAD
+    assert rows["live:cad"].source_currency == "CAD"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_estimate_is_null_for_a_group_with_sourceless_credits(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    stamped_legacy = _legacy_entry(org.id, "0.760000")
+    stamped_legacy.model = "gpt-a"
+    orphan = _fx_audit_entry(org.id, "1.000000", model="gpt-b")
+    db.add_all([stamped_legacy, orphan])
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    # gpt-b holds credits no source explains: it says null rather than undercounting,
+    # and the total follows; gpt-a keeps its own estimate.
+    assert spend["total"]["credits"] == "1.760000" and spend["total"]["estimated_cad"] is None
+    by_key = {row["key"]: row for row in spend["data"]}
+    assert by_key["gpt-a"]["estimated_cad"] == "1.042112"
+    assert by_key["gpt-b"]["credits"] == "1.000000" and by_key["gpt-b"]["estimated_cad"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_estimate_applies_the_margin(db: AsyncSession) -> None:
+    await _store_rate(db, margin=Decimal("1"))  # applied rate 1.3712 * 1.01 = 1.384912
+    org, owner = await _org_with_owner(db)
+    db.add(_legacy_entry(org.id, "0.760000"))
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    assert spend["total"]["estimated_cad"] == "1.052533"  # 0.76 at the margin-inclusive rate
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("usd_pricing")
+async def test_spend_estimate_adds_cad_source_at_face_value(db: AsyncSession) -> None:
+    await _store_rate(db)
+    org, owner = await _org_with_owner(db)
+    legacy = _legacy_entry(org.id, "0.760000")
+    legacy.model = "gpt-a"
+    native = NrLedgerEntry(
+        org_id=org.id,
+        type="consume",
+        amount=Decimal("1.000000"),
+        ref="live:cad",
+        model="gpt-a",
+        source_currency="CAD",
+        source_amount=Decimal("1.000000"),
+        fx_rate=Decimal("1"),
+    )
+    db.add_all([legacy, native])
+    await db.commit()
+    await _stamp(db)
+
+    async with await _signed_in(db, owner) as client:
+        spend = (await client.get("/api/v1/nr/billing/me/spend", params={"group_by": "model"})).json()
+
+    [group] = spend["data"]
+    assert group["credits"] == "1.760000"
+    # US$0.76 at today's rate plus C$1.00 at face value.
+    assert group["estimated_cad"] == "2.042112"

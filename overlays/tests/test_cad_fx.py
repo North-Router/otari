@@ -885,12 +885,13 @@ async def test_my_spend_sums_credits_per_group_with_source_amounts_and_rates(db:
             "/api/v1/nr/billing/me/spend",
             params={"start": "2026-12-07T00:00:00Z", "end": "2026-12-06T00:00:00Z"},
         )
-    assert by_model["total"] == {"credits": "4.799200", "free_credits": "0.000000"}
+    assert by_model["total"] == {"credits": "4.799200", "free_credits": "0.000000", "estimated_cad": "4.799200"}
     assert [(row["key"], row["credits"]) for row in by_model["data"]] == [
         ("gpt-x", "4.113600"),
         ("claude-y", "0.685600"),
     ]
     assert by_model["data"][0]["source"] == [{"currency": "USD", "amount": "3.000000", "average_rate": "1.3712"}]
+    assert by_model["data"][0]["estimated_cad"] == "4.113600"  # US$3.00 at the newest stored rate
     assert [row["key"] for row in by_user["data"]] == [str(owner.id)]
     assert [row["key"] for row in by_day["data"]] == [datetime.now(UTC).date().isoformat()]
     assert backwards.status_code == 422

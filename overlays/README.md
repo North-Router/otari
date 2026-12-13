@@ -391,6 +391,19 @@ carry USD-unit balances across this migration, the script is preserved in git
 history (added in `d864bcf85`, removed in this change); restore it from there
 rather than rewriting it.
 
+`nr_0010_legacy_usd_source` settles what the old consume rows *mean*. Rows written
+before `nr_0004_cad_fx` hold USD-unit amounts with no source columns, so readers had
+to guess: the dashboard read them as CAD, the spend route read them as USD. The
+migration writes the guess down, stamping each one `source_currency='USD'`,
+`source_amount` equal to its credits and `fx_rate` 1, which is what the debit actually
+was. Amounts are untouched, so the ledger still reconciles. Rows whose metadata carries
+an `fx` audit are skipped and logged: that key predates the CAD switch's fix for
+mixed-currency charges, so such a row is either one of those or a stamping failure,
+and guessing USD at rate 1 is wrong for both. The spend route refuses to estimate a
+group containing them. `GET /me/spend` then reports `estimated_cad`, those source
+amounts restated at the newest stored rate, beside the `credits` the balance actually
+paid.
+
 ## Buying credits with Stripe
 
 An owner or admin picks an amount (`/me/config` lists the presets and bounds) and
