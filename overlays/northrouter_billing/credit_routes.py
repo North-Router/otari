@@ -6,6 +6,7 @@ Exchange-rate maintenance takes the billing service token or the master key.
 
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -384,16 +385,17 @@ async def refresh_exchange_rates(
 ) -> dict[str, Any]:
     """Fetch the rate from every currency calls are priced in into credits. Run from cron.
 
-    Stripe is asked first. If it fails, or its rate moved more than
-    ``NORTHROUTER_FX_MAX_CHANGE_PERCENT`` from the stored one, the Bank of Canada
-    is asked instead (unless ``NORTHROUTER_FX_FALLBACK=none``), its rate held to
-    the same limit, and the operator is alerted once per Stripe outage. Answers
-    ``503`` when Stripe is not configured and ``502`` when no source gave a rate
-    that could be stored; the rates already stored keep being applied. After
-    checking a real move, an operator stores it with ``{"accept_change": true}``.
+    Stripe is asked first when it is configured. If it is not configured, fails,
+    or its rate moved more than ``NORTHROUTER_FX_MAX_CHANGE_PERCENT`` from the
+    stored one, the Bank of Canada is asked instead (unless
+    ``NORTHROUTER_FX_FALLBACK=none``), its rate held to the same limit; when
+    Stripe was configured and failed or was refused, the operator is alerted
+    once per Stripe outage. Answers ``503`` only when no source is configured at
+    all (no Stripe key and ``NORTHROUTER_FX_FALLBACK=none``), and ``502`` when
+    no source gave a rate that could be stored; the rates already stored keep
+    being applied. After checking a real move, an operator stores it with
+    ``{"accept_change": true}``.
     """
-    if settings.stripe_secret_key is None:
-        raise HTTPException(status_code=503, detail="Stripe is not configured; set NORTHROUTER_STRIPE_SECRET_KEY")
     stripe_key = settings.stripe_secret_key
     configured = await db.scalars(select(NrPriceCurrency.currency).distinct())
     currencies = currencies_in_use((settings.price_currency_default, settings.tool_price_currency), configured)
@@ -401,20 +403,29 @@ async def refresh_exchange_rates(
         return {"rates": []}
     accept_change = body is not None and body.accept_change
 
-    async def from_stripe() -> list[fx_source.FxQuote]:
-        return await fx_source.fetch_stripe_rates(
-            secret_key=stripe_key,
-            api_version=settings.fx_stripe_api_version,
-            to_currency=CREDIT_CURRENCY,
-            from_currencies=currencies,
-        )
-
     async def from_bank_of_canada() -> list[fx_source.FxQuote]:
         return await fx_source.fetch_bank_of_canada_rates(to_currency=CREDIT_CURRENCY, from_currencies=currencies)
 
-    sources = [(fx_source.SOURCE, from_stripe)]
+    sources: list[tuple[str, Callable[[], Awaitable[list[fx_source.FxQuote]]]]] = []
+    if stripe_key is not None:
+
+        async def from_stripe() -> list[fx_source.FxQuote]:
+            return await fx_source.fetch_stripe_rates(
+                secret_key=stripe_key,
+                api_version=settings.fx_stripe_api_version,
+                to_currency=CREDIT_CURRENCY,
+                from_currencies=currencies,
+            )
+
+        sources.append((fx_source.SOURCE, from_stripe))
     if settings.fx_fallback == FX_FALLBACK_BANK_OF_CANADA:
         sources.append((fx_source.BANK_OF_CANADA_SOURCE, from_bank_of_canada))
+    if not sources:
+        raise HTTPException(
+            status_code=503,
+            detail="No exchange-rate source is configured: set NORTHROUTER_STRIPE_SECRET_KEY "
+            "or leave NORTHROUTER_FX_FALLBACK at its default.",
+        )
     failures: list[dict[str, str]] = []
     for source, fetch in sources:
         now = datetime.now(UTC)

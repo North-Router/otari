@@ -13,7 +13,7 @@ from northrouter_billing.credit_routes import credit_router
 from northrouter_billing.entitlements import NorthRouterEntitlementAdapter
 from northrouter_billing.notification_routes import notification_router
 from northrouter_billing.routes import billing_router
-from northrouter_billing.settings import CREDIT_CURRENCY, configure, load_settings
+from northrouter_billing.settings import CREDIT_CURRENCY, FX_FALLBACK_BANK_OF_CANADA, configure, load_settings
 from northrouter_billing.stripe_routes import stripe_router
 
 
@@ -37,10 +37,11 @@ def register(container: Container) -> None:
     # Mounted always; each route answers 404 until Stripe is configured, so purchases deploy dark.
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=stripe_router))
     priced_abroad = {settings.price_currency_default, settings.tool_price_currency} != {CREDIT_CURRENCY}
-    if settings.stripe_secret_key is None and priced_abroad:
+    if settings.stripe_secret_key is None and settings.fx_fallback != FX_FALLBACK_BANK_OF_CANADA and priced_abroad:
         logger.warning(
-            "NorthRouter billing: NORTHROUTER_STRIPE_SECRET_KEY is not set, so exchange rates cannot be refreshed; "
-            "calls priced in a currency other than CAD are refused until a rate is stored."
+            "NorthRouter billing: no exchange-rate source is configured (NORTHROUTER_STRIPE_SECRET_KEY is unset "
+            "and NORTHROUTER_FX_FALLBACK is none), so exchange rates cannot be refreshed; calls priced in a "
+            "currency other than CAD are refused until a rate is stored."
         )
     if settings.purchases_enabled:
         logger.info(
