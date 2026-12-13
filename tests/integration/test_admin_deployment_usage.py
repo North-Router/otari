@@ -263,7 +263,8 @@ def test_the_tenant_reads_still_scope_to_the_callers_own_organization(client: Te
 
 
 def test_a_tenant_read_cannot_be_widened_by_the_organization_param(client: TestClient, world: _World) -> None:
-    """The tenant route has no ``organization_id`` filter: the unknown param is ignored, and the Beta-scoped caller still reads Beta only."""
+    """The tenant route has no ``organization_id`` filter: the unknown param is
+    ignored, and the Beta-scoped caller still reads Beta only."""
     code, body = _as(client, world.operator_cookie, f"{API_ROOT}/usage?organization_id={world.alpha}")
     assert code == status.HTTP_200_OK, body
     assert isinstance(body, list)

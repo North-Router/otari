@@ -1115,5 +1115,3 @@ async def test_price_currencies_are_set_listed_and_cleared_by_the_service(db: As
         }
         missing = await client.delete("/api/v1/nr/billing/price-currencies/sovereign@yyz", headers=SERVICE)
     assert missing.status_code == 404
-
-
