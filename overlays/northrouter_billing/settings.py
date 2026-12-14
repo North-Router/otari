@@ -44,9 +44,12 @@ DEFAULT_STRIPE_API_VERSION = "2026-06-24.dahlia"
 STRIPE_MIN_CAD = Decimal("0.50")
 # What a purchase's service fee assumes Stripe keeps: the card rate for a card issued outside
 # Canada (2.9% + 0.8%) plus Stripe Tax on Checkout (0.5%), all charged on the total, tax
-# included, and a fixed C$0.30 per card payment.
+# included, and a fixed amount per payment: C$0.30 for the card and C$0.07 for Radar, which
+# screens every card payment for fraud.
 DEFAULT_STRIPE_FEE_PERCENT = Decimal("4.2")
-DEFAULT_STRIPE_FEE_FIXED_CAD = Decimal("0.30")
+STRIPE_CARD_FEE_FIXED_CAD = Decimal("0.30")
+STRIPE_RADAR_FEE_CAD = Decimal("0.07")
+DEFAULT_STRIPE_FEE_FIXED_CAD = STRIPE_CARD_FEE_FIXED_CAD + STRIPE_RADAR_FEE_CAD
 MAX_STRIPE_FEE_PERCENT = Decimal("20")
 MAX_STRIPE_FEE_FIXED_CAD = Decimal("5")
 # Keeps a defaulted expiry within the one year an explicit one is allowed.
@@ -105,7 +108,7 @@ class BillingSettings:
     stripe_fee_percent: Decimal = DEFAULT_STRIPE_FEE_PERCENT
     """The share of a payment's total, tax included, the service fee assumes Stripe keeps."""
     stripe_fee_fixed: Decimal = DEFAULT_STRIPE_FEE_FIXED_CAD
-    """The fixed amount per payment, in CAD, the service fee assumes Stripe keeps."""
+    """The fixed amount per payment, in CAD, the service fee assumes Stripe keeps: the card fee plus Radar's."""
     stripe_tax_code: str | None = None
     """The Stripe product tax code for credits, or ``None`` for the account's default."""
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD

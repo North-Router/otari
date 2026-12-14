@@ -70,7 +70,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX` | Stripe Tax on every purchase. Defaults on; switch it off only in a sandbox whose Stripe Tax is not set up. |
 | `NORTHROUTER_STRIPE_INVOICE_CREATION` | A Stripe invoice for every purchase, which Stripe bills for. Defaults off: the customer still gets Stripe's receipt, and `/me/config` reports `invoices_enabled: false` so the dashboard hides the invoice links. |
-| `NORTHROUTER_STRIPE_FEE_PERCENT`, `NORTHROUTER_STRIPE_FEE_FIXED_CAD` | What the [service fee](#the-service-fee) assumes Stripe keeps from a payment: a percentage of the total, tax included, 0 to 20, and a fixed amount in CAD, 0 to 5, to the cent. Default `4.2` and `0.30`. Set both to 0 for no fee. |
+| `NORTHROUTER_STRIPE_FEE_PERCENT`, `NORTHROUTER_STRIPE_FEE_FIXED_CAD` | What the [service fee](#the-service-fee) assumes Stripe keeps from a payment: a percentage of the total, tax included, 0 to 20, and a fixed amount in CAD, 0 to 5, to the cent. Default `4.2` and `0.37` (the C$0.30 card fee plus C$0.07 for Radar). Set both to 0 for no fee. |
 | `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
 | `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
@@ -498,7 +498,8 @@ payment. The defaults cover the most a card payment through Checkout costs:
 | Card, issued in Canada | 2.9% + C$0.30 |
 | Card, issued elsewhere | + 0.8% |
 | Stripe Tax on Checkout | 0.5% |
-| `p`, `f` | 4.2%, C$0.30 |
+| Radar fraud screening, per payment | C$0.07 |
+| `p`, `f` | 4.2%, C$0.37 |
 
 Of a subtotal `S` (credits plus fee) taxed at `t`, the customer pays `S(1 + t)`.
 Stripe keeps `p * S(1 + t) + f`, the tax `S * t` is remitted, and North Router
@@ -518,18 +519,18 @@ extra cent. With the defaults the divisor is `1 - 0.042 * 1.15 = 0.9517`:
 
 | Credits | Service fee | Charged before tax | Total in Ontario (13% HST) |
 | --- | --- | --- | --- |
-| 5.00 | 0.58 | 5.58 | 6.31 |
-| 10.00 | 0.84 | 10.84 | 12.25 |
-| 25.00 | 1.60 | 26.60 | 30.06 |
-| 100.00 | 5.41 | 105.41 | 119.11 |
-| 500.00 | 25.71 | 525.71 | 594.05 |
+| 5.00 | 0.66 | 5.66 | 6.40 |
+| 10.00 | 0.91 | 10.91 | 12.33 |
+| 25.00 | 1.67 | 26.67 | 30.14 |
+| 100.00 | 5.48 | 105.48 | 119.19 |
+| 500.00 | 25.78 | 525.78 | 594.13 |
 
 Checkout shows two lines, "North Router credits" and "Service fee", both taxed
 the same way (`NORTHROUTER_STRIPE_TAX_CODE` applies to both), and Stripe adds
 the tax line. The session metadata carries `credits` and `service_fee`, and the
 recorded checkout keeps the credits and the amount before tax, which fulfilment
 checks. `GET /me/purchase-quote?amount_cad=5` answers
-`{"currency": "CAD", "credits": "5.00", "service_fee": "0.58", "subtotal": "5.58"}`
+`{"currency": "CAD", "credits": "5.00", "service_fee": "0.66", "subtotal": "5.66"}`
 without calling Stripe, checked against the same bounds as a purchase, so the
 dashboard can show the charge before the customer leaves for Stripe.
 `/me/config` carries the same for each preset in `preset_quotes`, and the
