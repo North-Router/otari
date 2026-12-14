@@ -346,6 +346,7 @@ class NrStripeCheckout(BillingBase):
     client_key: Mapped[str] = mapped_column(String(128), nullable=False)
     credits: Mapped[Decimal] = mapped_column(UsdAmount(), nullable=False)
     amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    """What the session charges before tax, in cents: the credits plus the service fee."""
     livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

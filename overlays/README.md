@@ -68,7 +68,9 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
 | `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
-| `NORTHROUTER_STRIPE_AUTOMATIC_TAX`, `NORTHROUTER_STRIPE_INVOICE_CREATION` | Stripe Tax and a Stripe invoice on every purchase. Both default on; switch tax off only in a sandbox whose Stripe Tax is not set up. |
+| `NORTHROUTER_STRIPE_AUTOMATIC_TAX` | Stripe Tax on every purchase. Defaults on; switch it off only in a sandbox whose Stripe Tax is not set up. |
+| `NORTHROUTER_STRIPE_INVOICE_CREATION` | A Stripe invoice for every purchase, which Stripe bills for. Defaults off: the customer still gets Stripe's receipt, and `/me/config` reports `invoices_enabled: false` so the dashboard hides the invoice links. |
+| `NORTHROUTER_STRIPE_FEE_PERCENT`, `NORTHROUTER_STRIPE_FEE_FIXED_CAD` | What the [service fee](#the-service-fee) assumes Stripe keeps from a payment: a percentage of the total, tax included, 0 to 20, and a fixed amount in CAD, 0 to 5, to the cent. Default `4.2` and `0.30`. Set both to 0 for no fee. |
 | `NORTHROUTER_STRIPE_TAX_CODE` | The product tax code for credits (`txcd_` and eight digits). Unset, Stripe uses the account's default. |
 | `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
@@ -157,6 +159,7 @@ capability:
 | `POST /fx/refresh` | Service token or master key |
 | `GET /price-currencies` | Service token or master key |
 | `PUT /price-currencies/{provider}`, `DELETE /price-currencies/{provider}` | Service token or master key |
+| `GET /me/purchase-quote?amount_cad=` | Dashboard session of any active member |
 | `POST /me/checkout-sessions` | Dashboard session of an owner/admin with a verified address |
 | `GET /me/checkout-sessions/{id}` | Dashboard session of an owner/admin of the organization that started it |
 | `GET /me/purchases?limit=&cursor=` | Dashboard session of an owner/admin |
@@ -403,9 +406,11 @@ nothing.
 An owner or admin picks an amount (`/me/config` lists the presets and bounds) and
 the dashboard calls `POST /me/checkout-sessions {"amount_cad": "50",
 "idempotency_key": "..."}`. The overlay finds or creates the organization's
-Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax and an
-invoice, 31-minute expiry) and returns its `url`; the dashboard sends the browser
-there. One credit is bought per Canadian dollar before tax.
+Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax, an
+invoice only when `NORTHROUTER_STRIPE_INVOICE_CREATION` is on, 31-minute expiry)
+and returns its `url`; the dashboard sends the browser there. One credit is one
+Canadian dollar, and the session charges the credits plus a
+[service fee](#the-service-fee), before tax.
 
 Only an owner or admin with a verified email address, in an organization that
 an operator has allowed and that is not suspended, can buy. `/me/config` says
@@ -438,12 +443,69 @@ arrives first.
 
 A session is credited only when Stripe says it is complete and paid, in CAD, in
 the key's mode, for the organization named in both its metadata and
-`client_reference_id`, and when the credits recorded at creation equal the
-amount charged before tax. The overlay must also have recorded the session when
-it made it, for the same organization, amount and mode, so a session made any
+`client_reference_id`, and when the credits and service fee recorded at creation
+add up to the amount charged before tax. The overlay must also have recorded the
+session when it made it, for the same organization, credits, amount and mode, so a session made any
 other way on the Stripe account (a Payment Link, or one made in the Stripe
 Dashboard) is never credited. Anything else credits nothing, is logged as an
 error and raises an operator alert.
+
+### The service fee
+
+Stripe keeps part of every payment, so a purchase of 5 credits that charged
+C$5.00 would leave North Router less than C$5.00 to back them. Each purchase
+therefore charges a service fee on top of the credits, worked out so that once
+Stripe has taken its fees and the tax has been passed on, North Router keeps at
+least the credits it grants. Only the credits are granted; the fee is not.
+
+Stripe keeps a percentage `p` of the total, tax included, and a fixed `f` per
+payment. The defaults cover the most a card payment through Checkout costs:
+
+| Stripe fee | Rate |
+| --- | --- |
+| Card, issued in Canada | 2.9% + C$0.30 |
+| Card, issued elsewhere | + 0.8% |
+| Stripe Tax on Checkout | 0.5% |
+| `p`, `f` | 4.2%, C$0.30 |
+
+Of a subtotal `S` (credits plus fee) taxed at `t`, the customer pays `S(1 + t)`.
+Stripe keeps `p * S(1 + t) + f`, the tax `S * t` is remitted, and North Router
+keeps `S - p * S(1 + t) - f`. Setting that equal to the credits `C`:
+
+```text
+S = (C + f) / (1 - p * (1 + t))
+fee = S - C
+```
+
+`S` is rounded up to the cent. Checkout works out the tax only after the
+customer gives an address, so `t` is the highest Canadian sales tax, 15% (HST),
+when Stripe Tax is on, and 0 when it is off. With the defaults the divisor is
+`1 - 0.042 * 1.15 = 0.9517`:
+
+| Credits | Service fee | Charged before tax | Total in Ontario (13% HST) |
+| --- | --- | --- | --- |
+| 5.00 | 0.57 | 5.57 | 6.29 |
+| 10.00 | 0.83 | 10.83 | 12.24 |
+| 25.00 | 1.59 | 26.59 | 30.05 |
+| 100.00 | 5.40 | 105.40 | 119.10 |
+| 500.00 | 25.70 | 525.70 | 594.04 |
+
+Checkout shows two lines, "North Router credits" and "Service fee", both taxed
+the same way (`NORTHROUTER_STRIPE_TAX_CODE` applies to both), and Stripe adds
+the tax line. The session metadata carries `credits` and `service_fee`, and the
+recorded checkout keeps the credits and the amount before tax, which fulfilment
+checks. `GET /me/purchase-quote?amount_cad=5` answers
+`{"currency": "CAD", "credits": "5.00", "service_fee": "0.57", "subtotal": "5.57"}`
+without calling Stripe, checked against the same bounds as a purchase, so the
+dashboard can show the charge before the customer leaves for Stripe.
+`/me/config` carries the same for each preset in `preset_quotes`, and the
+inputs in `service_fee` (`percent`, `fixed`, `tax_allowance_percent`).
+`/me/purchases` adds each purchase's `service_fee`; a purchase made before the
+fee shows `0.00`.
+
+A refund is prorated on the total paid, fee and tax included, so a full refund
+takes back every credit. Stripe does not return its own fees on a refund, so
+North Router absorbs the fee of a refunded purchase.
 
 ### Allowing purchases
 
@@ -495,7 +557,8 @@ Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
 in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
 Session), and `/me/purchases/{id}/receipt` and `/me/purchases/{id}/invoice`
 redirect the browser to Stripe's current receipt and invoice for it, read from
-Stripe when the link is followed. Stripe's links are never stored. A free-credit
+Stripe when the link is followed. Stripe's links are never stored. A purchase
+made while invoices were off has none, and its invoice link answers `404`. A free-credit
 grant's row carries `expires_at`, when its lot expires. Refunds are made by an
 operator in the Stripe Dashboard; there is no refund route.
 

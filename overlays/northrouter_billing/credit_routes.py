@@ -43,7 +43,7 @@ from northrouter_billing.models import (
     NrPriceCurrency,
     _money,
 )
-from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX
+from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX, SALES_TAX_ALLOWANCE_PERCENT, quote_purchase
 from northrouter_billing.routes import (
     _HIDDEN_LEDGER_TYPES,
     SettingsDep,
@@ -127,6 +127,13 @@ async def get_my_billing_config(
         "purchase_blocked_reason": blocked,
         "automatic_tax": settings.stripe_automatic_tax,
         "presets": [str(_money(value)) for value in settings.purchase_presets],
+        "preset_quotes": [quote_purchase(value, settings).view() for value in settings.purchase_presets],
+        "service_fee": {
+            "percent": str(settings.stripe_fee_percent.normalize()),
+            "fixed": f"{settings.stripe_fee_fixed:.2f}",
+            "tax_allowance_percent": str(SALES_TAX_ALLOWANCE_PERCENT) if settings.stripe_automatic_tax else "0",
+        },
+        "invoices_enabled": settings.stripe_invoice_creation,
         "min_purchase": str(_money(settings.purchase_min)),
         "max_purchase": str(_money(settings.purchase_max)),
         "min_available": str(_money(settings.min_available)),

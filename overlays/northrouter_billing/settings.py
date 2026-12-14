@@ -42,6 +42,13 @@ DEFAULT_PURCHASE_MAX = Decimal("500")
 DEFAULT_STRIPE_API_VERSION = "2026-06-24.dahlia"
 # Stripe's smallest charge in CAD.
 STRIPE_MIN_CAD = Decimal("0.50")
+# What a purchase's service fee assumes Stripe keeps: the card rate for a card issued outside
+# Canada (2.9% + 0.8%) plus Stripe Tax on Checkout (0.5%), all charged on the total, tax
+# included, and a fixed C$0.30 per card payment.
+DEFAULT_STRIPE_FEE_PERCENT = Decimal("4.2")
+DEFAULT_STRIPE_FEE_FIXED_CAD = Decimal("0.30")
+MAX_STRIPE_FEE_PERCENT = Decimal("20")
+MAX_STRIPE_FEE_FIXED_CAD = Decimal("5")
 # Keeps a defaulted expiry within the one year an explicit one is allowed.
 MAX_FREE_CREDIT_EXPIRY_DAYS = 365
 
@@ -93,7 +100,12 @@ class BillingSettings:
     stripe_purchases_switch: bool = False
     """Whether purchases are switched on; they also need the key and a webhook secret."""
     stripe_automatic_tax: bool = True
-    stripe_invoice_creation: bool = True
+    stripe_invoice_creation: bool = False
+    """Whether Checkout issues a Stripe invoice for each purchase, which Stripe bills for; the receipt is free."""
+    stripe_fee_percent: Decimal = DEFAULT_STRIPE_FEE_PERCENT
+    """The share of a payment's total, tax included, the service fee assumes Stripe keeps."""
+    stripe_fee_fixed: Decimal = DEFAULT_STRIPE_FEE_FIXED_CAD
+    """The fixed amount per payment, in CAD, the service fee assumes Stripe keeps."""
     stripe_tax_code: str | None = None
     """The Stripe product tax code for credits, or ``None`` for the account's default."""
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
@@ -129,6 +141,7 @@ class BillingSettings:
             f"stripe_purchases_switch={self.stripe_purchases_switch}, "
             f"stripe_automatic_tax={self.stripe_automatic_tax}, "
             f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r}, "
+            f"stripe_fee_percent={self.stripe_fee_percent}, stripe_fee_fixed={self.stripe_fee_fixed}, "
             f"low_balance_default={self.low_balance_default}, "
             f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>)"
         )
@@ -313,6 +326,14 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     # amounts and presets that are always refused.
     if purchases_switch and purchase_max > max_grant:
         raise ValueError(f"NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be above {max_grant_name}")
+    fee_percent = _decimal(env, "NORTHROUTER_STRIPE_FEE_PERCENT", DEFAULT_STRIPE_FEE_PERCENT)
+    if not Decimal("0") <= fee_percent <= MAX_STRIPE_FEE_PERCENT:
+        raise ValueError(f"NORTHROUTER_STRIPE_FEE_PERCENT must be between 0 and {MAX_STRIPE_FEE_PERCENT}")
+    fee_fixed = _decimal(env, "NORTHROUTER_STRIPE_FEE_FIXED_CAD", DEFAULT_STRIPE_FEE_FIXED_CAD)
+    if not Decimal("0") <= fee_fixed <= MAX_STRIPE_FEE_FIXED_CAD or fee_fixed != fee_fixed.quantize(Decimal("0.01")):
+        raise ValueError(
+            f"NORTHROUTER_STRIPE_FEE_FIXED_CAD must be between 0 and {MAX_STRIPE_FEE_FIXED_CAD}, to the cent"
+        )
     tax_code = env.get("NORTHROUTER_STRIPE_TAX_CODE", "").strip() or None
     if tax_code is not None and not re.fullmatch(r"txcd_\d{8}", tax_code):
         raise ValueError("NORTHROUTER_STRIPE_TAX_CODE must be a Stripe tax code (txcd_ and eight digits)")
@@ -358,7 +379,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         stripe_webhook_secrets=webhook_secrets,
         stripe_purchases_switch=purchases_switch,
         stripe_automatic_tax=_flag(env, "NORTHROUTER_STRIPE_AUTOMATIC_TAX", True),
-        stripe_invoice_creation=_flag(env, "NORTHROUTER_STRIPE_INVOICE_CREATION", True),
+        stripe_invoice_creation=_flag(env, "NORTHROUTER_STRIPE_INVOICE_CREATION", False),
+        stripe_fee_percent=fee_percent,
+        stripe_fee_fixed=fee_fixed,
         stripe_tax_code=tax_code,
         low_balance_default=low_balance_default,
         operator_alert_emails=alert_emails,

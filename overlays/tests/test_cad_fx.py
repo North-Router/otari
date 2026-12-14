@@ -775,6 +775,13 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_b
         "purchase_blocked_reason": "unavailable",
         "automatic_tax": True,
         "presets": ["10.000000", "25.000000", "100.000000"],
+        "preset_quotes": [
+            {"credits": "10.00", "service_fee": "0.83", "subtotal": "10.83"},
+            {"credits": "25.00", "service_fee": "1.59", "subtotal": "26.59"},
+            {"credits": "100.00", "service_fee": "5.40", "subtotal": "105.40"},
+        ],
+        "service_fee": {"percent": "4.2", "fixed": "0.30", "tax_allowance_percent": "15"},
+        "invoices_enabled": False,
         "min_purchase": "5.000000",
         "max_purchase": "500.000000",
         "min_available": "1.000000",

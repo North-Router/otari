@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import func, select
@@ -45,6 +45,12 @@ logger = logging.getLogger(__name__)
 
 PRINCIPAL = "stripe"
 PRODUCT_NAME = "North Router credits"
+SERVICE_FEE_NAME = "Service fee"
+SERVICE_FEE_DESCRIPTION = "Covers the payment processing and tax calculation fees Stripe charges on this purchase."
+# The highest sales tax in Canada (HST in New Brunswick, Newfoundland and Labrador, and Prince
+# Edward Island). Stripe's percentage is charged on the tax too, and Checkout works out the tax
+# only once the customer gives an address, so the fee assumes the most it could be.
+SALES_TAX_ALLOWANCE_PERCENT = Decimal("15")
 PURCHASE_REASON = "Credit purchase (Stripe)"
 # A purchase's credits land under this grant key followed by its Checkout Session id.
 PURCHASE_GRANT_PREFIX = "stripe:cs:"
@@ -90,6 +96,39 @@ class FulfilOutcome:
     balance_after: Decimal | None = None
     granted: bool = False
     detail: str | None = None
+
+
+@dataclass(frozen=True)
+class PurchaseQuote:
+    """What a purchase of ``credits`` charges before tax: the credits plus the service fee."""
+
+    credits: Decimal
+    service_fee: Decimal
+    subtotal: Decimal
+
+    def view(self) -> dict[str, str]:
+        return {
+            "credits": f"{self.credits:.2f}",
+            "service_fee": f"{self.service_fee:.2f}",
+            "subtotal": f"{self.subtotal:.2f}",
+        }
+
+
+def quote_purchase(credits: Decimal, settings: BillingSettings) -> PurchaseQuote:
+    """The charge before tax that leaves North Router ``credits`` once Stripe has taken its fees.
+
+    Stripe keeps ``p`` of the total, tax included, plus ``f`` per payment, and the tax is
+    passed on, so of a subtotal ``S`` taxed at ``t`` North Router keeps
+    ``S(1 + t) - p * S(1 + t) - f - S * t``, which is ``S - p * S(1 + t) - f``. Setting that
+    to the credits and solving: ``S = (credits + f) / (1 - p(1 + t))``, rounded up to the
+    cent, with ``t`` the highest Canadian sales tax when Stripe Tax is on and 0 when it is off.
+    """
+    credits = _money(credits)
+    percent = settings.stripe_fee_percent / 100
+    tax = SALES_TAX_ALLOWANCE_PERCENT / 100 if settings.stripe_automatic_tax else Decimal(0)
+    exact = (credits + settings.stripe_fee_fixed) / (1 - percent * (1 + tax))
+    subtotal = _money(exact.quantize(_CENT, rounding=ROUND_CEILING))
+    return PurchaseQuote(credits=credits, service_fee=_money(subtotal - credits), subtotal=subtotal)
 
 
 def to_minor(amount: Decimal) -> int:
@@ -236,8 +275,8 @@ async def create_checkout(
     the key once the clock has moved on.
     """
     now = datetime.now(UTC)
-    credits = _money(amount)
-    minor = to_minor(credits)
+    quote = quote_purchase(amount, settings)
+    credits = quote.credits
     await lock_checkouts(db, org_id=org.id, user_id=user_id)
     existing = await db.scalar(
         select(NrStripeCheckout).where(
@@ -247,37 +286,33 @@ async def create_checkout(
         )
     )
     if existing is not None:
-        return _reuse_checkout(existing, minor, now)
+        return _reuse_checkout(existing, credits, now)
     await check_rate_limits(db, org, user_id, now)
     customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),
         "user_id": str(user_id),
         "credits": f"{credits:.2f}",
+        "service_fee": f"{quote.service_fee:.2f}",
     }
     product: dict[str, Any] = {
         "name": PRODUCT_NAME,
         "description": f"{credits:.2f} credits for {organization_name}. One credit is one Canadian dollar.",
     }
+    fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME, "description": SERVICE_FEE_DESCRIPTION}
     if settings.stripe_tax_code is not None:
         product["tax_code"] = settings.stripe_tax_code
+        fee_product["tax_code"] = settings.stripe_tax_code
+    line_items = [_line_item(to_minor(credits), product)]
+    if quote.service_fee > 0:
+        line_items.append(_line_item(to_minor(quote.service_fee), fee_product))
     expires_at = now + CHECKOUT_LIFETIME
     params: dict[str, Any] = {
         "mode": "payment",
         "customer": customer,
         "client_reference_id": str(org.otari_org_id),
         "payment_method_types": ["card"],
-        "line_items": [
-            {
-                "quantity": 1,
-                "price_data": {
-                    "currency": "cad",
-                    "unit_amount": minor,
-                    "tax_behavior": "exclusive",
-                    "product_data": product,
-                },
-            }
-        ],
+        "line_items": line_items,
         "metadata": metadata,
         "payment_intent_data": {"metadata": metadata, "description": PRODUCT_NAME},
         "success_url": _with_query(billing_url, "checkout=success&session_id={CHECKOUT_SESSION_ID}"),
@@ -325,7 +360,7 @@ async def create_checkout(
             "user_id": user_id,
             "client_key": client_key,
             "credits": credits,
-            "amount_minor": minor,
+            "amount_minor": to_minor(quote.subtotal),
             "livemode": settings.stripe_livemode,
             "url": url,
             "created_at": now,
@@ -336,9 +371,21 @@ async def create_checkout(
     return {"id": session_id, "url": url, "expires_at": expiry.isoformat()}
 
 
-def _reuse_checkout(checkout: NrStripeCheckout, minor: int, now: datetime) -> dict[str, Any]:
-    """The session a repeated key already made, if it is for the same amount and can still be paid."""
-    if checkout.amount_minor != minor:
+def _line_item(unit_amount: int, product: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "quantity": 1,
+        "price_data": {
+            "currency": "cad",
+            "unit_amount": unit_amount,
+            "tax_behavior": "exclusive",
+            "product_data": product,
+        },
+    }
+
+
+def _reuse_checkout(checkout: NrStripeCheckout, credits: Decimal, now: datetime) -> dict[str, Any]:
+    """The session a repeated key already made, if it is for the same credits and can still be paid."""
+    if _money(checkout.credits) != credits:
         raise PurchaseRefused(409, CHECKOUT_DIFFERENT_AMOUNT)
     if checkout.fulfilled_at is not None:
         raise PurchaseRefused(409, CHECKOUT_ALREADY_PAID)
@@ -357,6 +404,20 @@ def _credits_from_metadata(metadata: Mapping[str, Any]) -> Decimal | None:
     except InvalidOperation:
         return None
     return _money(value) if value.is_finite() and value > 0 else None
+
+
+def _fee_from_metadata(metadata: Mapping[str, Any]) -> Decimal | None:
+    """The service fee a session charged; a session made before there was one has none."""
+    raw = metadata.get("service_fee")
+    if raw is None:
+        return _ZERO
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return _money(value) if value.is_finite() and value >= 0 else None
 
 
 def _uuid(value: Any) -> uuid.UUID | None:
@@ -384,6 +445,7 @@ async def _checkout_problem(
     settings: BillingSettings,
     session_id: str,
     organization_id: uuid.UUID | None,
+    credits: Decimal,
     subtotal: int,
 ) -> str | None:
     """Why a paid session does not match the checkout this overlay recorded for it, or ``None`` when it does.
@@ -397,6 +459,8 @@ async def _checkout_problem(
     org = await db.get(NrOrg, checkout.org_id)
     if org is None or org.otari_org_id != organization_id:
         return "the session names a different organization from its recorded checkout"
+    if _money(checkout.credits) != credits:
+        return "the credits do not match its recorded checkout"
     if checkout.amount_minor != subtotal:
         return "the amount charged before tax does not match its recorded checkout"
     if checkout.livemode != settings.stripe_livemode:
@@ -418,6 +482,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         return FulfilOutcome("rejected", detail="livemode does not match the configured key")
     metadata = session.get("metadata") or {}
     credits = _credits_from_metadata(metadata)
+    service_fee = _fee_from_metadata(metadata)
     status = session.get("status")
     if status == "expired":
         return FulfilOutcome("expired", credits=credits)
@@ -435,17 +500,21 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     problem: str | None = None
     if str(session.get("currency") or "").lower() != "cad":
         problem = "session currency is not CAD"
-    elif credits is None or organization_id is None:
+    elif credits is None or service_fee is None or organization_id is None:
         problem = "session metadata is incomplete"
-    elif not isinstance(subtotal, int) or not isinstance(total, int) or subtotal != to_minor(credits):
-        problem = "credits in metadata do not match the amount charged before tax"
+    elif (
+        not isinstance(subtotal, int)
+        or not isinstance(total, int)
+        or subtotal != to_minor(credits) + to_minor(service_fee)
+    ):
+        problem = "credits and service fee in metadata do not match the amount charged before tax"
     # NORTHROUTER_MAX_GRANT is not checked here: the purchase limits were checked when the
     # session was made and the customer has paid, so lowering a limit during checkout
     # must not leave a paid purchase uncredited.
     elif payment_intent is None:
         problem = "paid session has no payment"
-    if problem is None and isinstance(subtotal, int):
-        problem = await _checkout_problem(db, settings, session_id, organization_id, subtotal)
+    if problem is None and isinstance(subtotal, int) and credits is not None:
+        problem = await _checkout_problem(db, settings, session_id, organization_id, credits, subtotal)
     if problem is not None or credits is None or organization_id is None or payment_intent is None:
         logger.error("Stripe checkout %s was not credited: %s", session_id, problem)
         await _alert_not_credited(db, session, problem or "the session does not add up")
