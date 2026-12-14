@@ -31,6 +31,7 @@ from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.main import create_app
 from gateway.models.api_keys import APIKey
 from gateway.models.tenancy import DashboardSession, Organization, OrganizationMember, User, Workspace
+from gateway.repositories.tenancy.organization_member_repository import OrganizationMemberRepository
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
 from gateway.services.tenancy import OrganizationService
 
@@ -48,14 +49,18 @@ _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 def _seed_rows() -> list[object]:
     """Alpha holds two active members, an ended and a pending one, two workspaces and three keys.
 
-    Beta holds one workspace and nothing else. Gamma holds nothing at all. The
+    Beta holds one workspace and one key. Gamma holds one active member, one
+    workspace and one key, so every page of the list carries non-zero counts
+    and a count attributed to the wrong organization cannot pass. The
     organizations are created out of their alphabetical order, so the order the
     list answers in is the creation order and not the name's.
     """
     alpha_one = Workspace(id=uuid.uuid4(), name="Alpha one", organization_id=_ALPHA)
     alpha_two = Workspace(id=uuid.uuid4(), name="Alpha two", organization_id=_ALPHA)
     beta_one = Workspace(id=uuid.uuid4(), name="Beta one", organization_id=_BETA)
+    gamma_one = Workspace(id=uuid.uuid4(), name="Gamma one", organization_id=_GAMMA)
     users = [User(id=uuid.uuid4(), email=f"person{n}@alpha.test", active_organization_id=_ALPHA) for n in range(4)]
+    gamma_user = User(id=uuid.uuid4(), email="only@gamma.test", active_organization_id=_GAMMA)
     statuses = ["active", "active", "suspended", "invited"]
     return [
         Organization(id=_BETA, name="Beta", slug="beta", created_at=_EPOCH + timedelta(days=1)),
@@ -64,14 +69,19 @@ def _seed_rows() -> list[object]:
         alpha_one,
         alpha_two,
         beta_one,
+        gamma_one,
         *users,
+        gamma_user,
         *(
             OrganizationMember(organization_id=_ALPHA, user_id=user.id, role="member", status=status)
             for user, status in zip(users, statuses, strict=True)
         ),
+        OrganizationMember(organization_id=_GAMMA, user_id=gamma_user.id, role="member", status="active"),
         _key(alpha_one.id),
         _key(alpha_one.id, is_active=False),
         _key(alpha_two.id),
+        _key(beta_one.id),
+        _key(gamma_one.id),
     ]
 
 
@@ -82,8 +92,8 @@ def _key(workspace_id: uuid.UUID, *, is_active: bool = True) -> APIKey:
 
 _EXPECTED = {
     _ALPHA: {"member_count": 2, "workspace_count": 2, "key_count": 3},
-    _BETA: {"member_count": 0, "workspace_count": 1, "key_count": 0},
-    _GAMMA: {"member_count": 0, "workspace_count": 0, "key_count": 0},
+    _BETA: {"member_count": 0, "workspace_count": 1, "key_count": 1},
+    _GAMMA: {"member_count": 1, "workspace_count": 1, "key_count": 1},
 }
 
 
@@ -141,15 +151,40 @@ async def test_a_page_carries_its_rows_but_counts_the_whole_deployment(session: 
     first = await service.list_all_organizations_with_counts(limit=2)
     assert [row.id for row in first.data] == [_ALPHA, _BETA]
     assert first.count == 3
-    assert {row.member_count for row in first.data} == {2, 0}
+    for row in first.data:
+        counts = {"member_count": row.member_count, "workspace_count": row.workspace_count, "key_count": row.key_count}
+        assert counts == _EXPECTED[row.id], row
 
     second = await service.list_all_organizations_with_counts(skip=2, limit=2)
     assert [row.id for row in second.data] == [_GAMMA]
     assert second.count == 3
+    gamma = second.data[0]
+    assert {
+        "member_count": gamma.member_count,
+        "workspace_count": gamma.workspace_count,
+        "key_count": gamma.key_count,
+    } == _EXPECTED[_GAMMA]
 
     past_the_end = await service.list_all_organizations_with_counts(skip=5)
     assert past_the_end.data == []
     assert past_the_end.count == 3
+
+
+@pytest.mark.asyncio
+async def test_member_count_is_the_roster_minus_pending_invitations(session: AsyncSession) -> None:
+    """The documented contract: the admin count is what the tenant roster lists, minus pending invitations."""
+    rows = _seed_rows()
+    session.add_all(rows[:3])
+    await session.flush()
+    session.add_all(rows[3:])
+    await session.commit()
+
+    listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts()
+    alpha = next(row for row in listed.data if row.id == _ALPHA)
+    _, roster_total = await OrganizationMemberRepository(session).get_by_organization_with_users(_ALPHA)
+    invited = 1  # the seeded Alpha roster: two active, one suspended (unlisted), one invited
+    assert roster_total == 3
+    assert alpha.member_count == roster_total - invited
 
 
 # =============================================================================
@@ -243,6 +278,8 @@ def test_the_route_refuses_everyone_who_is_not_an_operator(tmp_path: Path) -> No
     with TestClient(create_app(_config(tmp_path))) as client:
         # No credential at all: the master-key check answers 401 before the gate.
         assert client.get(_PATH).status_code == 401
+        # The gate runs before query validation, so a bad limit stays a 401.
+        assert client.get(_PATH, params={"limit": 1001}).status_code == 401
 
         # A workspace key is not the master key, so the credential check refuses
         # it before the operator gate is reached.

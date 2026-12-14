@@ -19,7 +19,13 @@ class DeploymentOrganizationPublic(BaseModel):
     name: str
     slug: str
     created_at: datetime
-    member_count: int = Field(description="Active memberships, as the organization's member roster counts them.")
+    member_count: int = Field(
+        description=(
+            "Active memberships only; pending invitations and ended memberships are excluded, "
+            "so this can read lower than the organization's own roster "
+            "(GET /api/v1/organizations/me/members), which lists invited members too."
+        )
+    )
     workspace_count: int = Field(description="Workspaces in the organization.")
     key_count: int = Field(description="API keys in the organization's workspaces, in any state.")
 

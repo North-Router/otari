@@ -14315,7 +14315,7 @@ export interface components {
             key_count: number;
             /**
              * Member Count
-             * @description Active memberships, as the organization's member roster counts them.
+             * @description Active memberships only; pending invitations and ended memberships are excluded, so this can read lower than the organization's own roster (GET /api/v1/organizations/me/members), which lists invited members too.
              */
             member_count: number;
             /** Name */

@@ -494,6 +494,11 @@ class OrganizationService:
         self.workspace_rows = WorkspaceRepository(db)
         self.invitations = InvitationRepository(db)
         self.domains = OrganizationDomainRepository(db)
+        # Deliberate cross-domain read for the deployment-wide admin org list:
+        # only the api-keys repository may query APIKey, so the count comes from
+        # its module. Accepted debt until tenancy splits into domains; see the
+        # PR body of North-Router/otari#48.
+        self.key_rows = ApiKeyRepository(db)
 
     # ------------------------------------------------------------------
     # Context resolution and authorization
@@ -792,7 +797,7 @@ class OrganizationService:
         page_ids = [organization.id for organization in organizations]
         members = await self.members.count_active_by_organization(page_ids)
         workspaces = await self.workspace_rows.count_by_organization(page_ids)
-        keys = await ApiKeyRepository(self.db).count_by_organization(page_ids)
+        keys = await self.key_rows.count_by_organization(page_ids)
         rows = [
             DeploymentOrganizationPublic(
                 id=organization.id,
