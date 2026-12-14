@@ -71,16 +71,18 @@ class ApiKeyRepository(BaseRepository[APIKey, Never, Never]):
         result = await self.db.execute(select(APIKey.workspace_id).where(APIKey.id == key_id))
         return result.scalar_one_or_none()
 
-    async def count_by_organization(self) -> dict[uuid.UUID, int]:
-        """Count every key, in any state, per organization in one query. An organization with none is absent.
+    async def count_by_organization(self, organization_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, int]:
+        """Count keys, in any state, for the given organizations in one query. An organization with none is absent.
 
         A key's organization is its workspace's, as ``GET /api/v1/keys`` reads it.
         """
+        if not organization_ids:
+            return {}
         organization_id = organization_group_column()
         result = await self.db.execute(
-            join_to_organization(
-                select(organization_id, func.count()).select_from(APIKey), APIKey.workspace_id
-            ).group_by(organization_id)
+            join_to_organization(select(organization_id, func.count()).select_from(APIKey), APIKey.workspace_id)
+            .where(organization_id.in_(organization_ids))
+            .group_by(organization_id)
         )
         return {organization: count for organization, count in result.all()}
 

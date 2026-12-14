@@ -25,7 +25,7 @@ class DeploymentOrganizationPublic(BaseModel):
 
 
 class DeploymentOrganizationsPublic(BaseModel):
-    """Every organization on the deployment, oldest first."""
+    """One page of the deployment's organizations, oldest first; count is the deployment total."""
 
     data: list[DeploymentOrganizationPublic]
     count: int

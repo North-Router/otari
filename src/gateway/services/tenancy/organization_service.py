@@ -777,16 +777,22 @@ class OrganizationService:
             return True
         return await self.invitations.lock_live_pending_for_user(user_id, now=datetime.now(UTC))
 
-    async def list_all_organizations_with_counts(self) -> DeploymentOrganizationsPublic:
-        """List every organization on the deployment, oldest first, with its member, workspace and key counts.
+    async def list_all_organizations_with_counts(
+        self, *, skip: int = 0, limit: int = 100
+    ) -> DeploymentOrganizationsPublic:
+        """List one page of organizations on the deployment, oldest first, with member, workspace and key counts.
 
-        Deployment-wide and unscoped, so only an operator surface may call it. Each count is one grouped query,
-        so the read costs four queries whatever the number of organizations.
+        Deployment-wide and unscoped, so only an operator surface may call it.
+        ``count`` is every organization on the deployment, not the page size.
+        Each count is one grouped query scoped to the page, so a request costs
+        four queries whatever the number of organizations on the page.
         """
-        organizations = await self.organizations.list_all()
-        members = await self.members.count_active_by_organization()
-        workspaces = await self.workspace_rows.count_by_organization()
-        keys = await ApiKeyRepository(self.db).count_by_organization()
+        organizations = await self.organizations.list_all(skip=skip, limit=limit)
+        total = await self.organizations.count_all()
+        page_ids = [organization.id for organization in organizations]
+        members = await self.members.count_active_by_organization(page_ids)
+        workspaces = await self.workspace_rows.count_by_organization(page_ids)
+        keys = await ApiKeyRepository(self.db).count_by_organization(page_ids)
         rows = [
             DeploymentOrganizationPublic(
                 id=organization.id,
@@ -799,7 +805,7 @@ class OrganizationService:
             )
             for organization in organizations
         ]
-        return DeploymentOrganizationsPublic(data=rows, count=len(rows))
+        return DeploymentOrganizationsPublic(data=rows, count=total)
 
     async def has_organization(self, organization_id: uuid.UUID) -> bool:
         """Return whether an organization with this ID exists."""

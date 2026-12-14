@@ -11,7 +11,9 @@ deployment operator with 404, so a member of one organization cannot read the
 names of the others.
 """
 
-from fastapi import APIRouter, Depends
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query
 
 from gateway.api.deps import (
     OrganizationServiceDep,
@@ -30,15 +32,19 @@ router = APIRouter(
 
 
 @router.get("")
-async def list_deployment_organizations(organizations: OrganizationServiceDep) -> DeploymentOrganizationsPublic:
-    """List every organization on this deployment, oldest first, with its member, workspace and key counts.
+async def list_deployment_organizations(
+    organizations: OrganizationServiceDep,
+    skip: Annotated[int, Query(ge=0, description="Number of records to skip")] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of records to return")] = 100,
+) -> DeploymentOrganizationsPublic:
+    """List this deployment's organizations, oldest first, with their member, workspace and key counts.
 
     Deployment-wide, so it is not the caller's own memberships that
     ``GET /api/v1/organizations/me/memberships`` lists: every organization
     appears, including one the caller does not belong to and one with no usage.
     ``member_count`` counts active memberships, ``workspace_count`` every
-    workspace, and ``key_count`` every key in its workspaces in any state. Not
-    paginated: a deployment holds tens of organizations, not thousands. Refused
-    with 404 to anyone who is not a deployment operator.
+    workspace, and ``key_count`` every key in its workspaces in any state.
+    ``count`` is every organization on the deployment, not the page size.
+    Refused with 404 to anyone who is not a deployment operator.
     """
-    return await organizations.list_all_organizations_with_counts()
+    return await organizations.list_all_organizations_with_counts(skip=skip, limit=limit)

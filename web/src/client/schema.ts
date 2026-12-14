@@ -92,15 +92,15 @@ export interface paths {
         };
         /**
          * List Deployment Organizations
-         * @description List every organization on this deployment, oldest first, with its member, workspace and key counts.
+         * @description List this deployment's organizations, oldest first, with their member, workspace and key counts.
          *
          *     Deployment-wide, so it is not the caller's own memberships that
          *     ``GET /api/v1/organizations/me/memberships`` lists: every organization
          *     appears, including one the caller does not belong to and one with no usage.
          *     ``member_count`` counts active memberships, ``workspace_count`` every
-         *     workspace, and ``key_count`` every key in its workspaces in any state. Not
-         *     paginated: a deployment holds tens of organizations, not thousands. Refused
-         *     with 404 to anyone who is not a deployment operator.
+         *     workspace, and ``key_count`` every key in its workspaces in any state.
+         *     ``count`` is every organization on the deployment, not the page size.
+         *     Refused with 404 to anyone who is not a deployment operator.
          */
         get: operations["admin-list_deployment_organizations"];
         put?: never;
@@ -14330,7 +14330,7 @@ export interface components {
         };
         /**
          * DeploymentOrganizationsPublic
-         * @description Every organization on the deployment, oldest first.
+         * @description One page of the deployment's organizations, oldest first; count is the deployment total.
          */
         DeploymentOrganizationsPublic: {
             /** Count */
@@ -27766,7 +27766,12 @@ export interface operations {
     };
     "admin-list_deployment_organizations": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Number of records to skip */
+                skip?: number;
+                /** @description Maximum number of records to return */
+                limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -27780,6 +27785,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeploymentOrganizationsPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

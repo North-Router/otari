@@ -5,7 +5,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -48,12 +48,17 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         ).all()
         return {organization_id: name for organization_id, name in rows}
 
-    async def list_all(self) -> list[Organization]:
-        """Return every organization on the deployment, oldest first."""
+    async def list_all(self, *, skip: int = 0, limit: int = 100) -> list[Organization]:
+        """Return one page of organizations on the deployment, oldest first."""
         result = await self.db.execute(
-            select(Organization).order_by(col(Organization.created_at), col(Organization.id))
+            select(Organization).order_by(col(Organization.created_at), col(Organization.id)).offset(skip).limit(limit)
         )
         return list(result.scalars().all())
+
+    async def count_all(self) -> int:
+        """Count every organization on the deployment."""
+        result = await self.db.execute(select(func.count()).select_from(Organization))
+        return int(result.scalar_one())
 
     async def get_by_slug(self, slug: str) -> Organization | None:
         """Return the organization with this slug, or None."""

@@ -129,6 +129,29 @@ async def test_every_organization_is_listed_oldest_first_with_its_counts(session
         assert counts == _EXPECTED[row.id], row
 
 
+@pytest.mark.asyncio
+async def test_a_page_carries_its_rows_but_counts_the_whole_deployment(session: AsyncSession) -> None:
+    rows = _seed_rows()
+    session.add_all(rows[:3])
+    await session.flush()
+    session.add_all(rows[3:])
+    await session.commit()
+    service = OrganizationService(session, membership_listener=None)
+
+    first = await service.list_all_organizations_with_counts(limit=2)
+    assert [row.id for row in first.data] == [_ALPHA, _BETA]
+    assert first.count == 3
+    assert {row.member_count for row in first.data} == {2, 0}
+
+    second = await service.list_all_organizations_with_counts(skip=2, limit=2)
+    assert [row.id for row in second.data] == [_GAMMA]
+    assert second.count == 3
+
+    past_the_end = await service.list_all_organizations_with_counts(skip=5)
+    assert past_the_end.data == []
+    assert past_the_end.count == 3
+
+
 # =============================================================================
 # The route
 # =============================================================================
@@ -189,6 +212,30 @@ def test_the_master_key_lists_every_organization_with_its_counts(tmp_path: Path)
     }
     created = [row["created_at"] for row in body["data"]]
     assert created == sorted(created)
+
+
+def test_the_route_pages_without_losing_the_deployment_total(tmp_path: Path) -> None:
+    header = {"Otari-Key": MASTER_KEY}
+    with TestClient(create_app(_config(tmp_path))) as client:
+        assert client.get(f"{API_ROOT}/organizations/me", headers=header).status_code == 200
+
+        def seed(db: Session) -> None:
+            rows = _seed_rows()
+            db.add_all(rows[:3])
+            db.flush()
+            db.add_all(rows[3:])
+
+        _write(tmp_path, seed)
+
+        page = client.get(_PATH, headers=header, params={"limit": 1})
+        beyond = client.get(_PATH, headers=header, params={"skip": 10, "limit": 1})
+        refused = client.get(_PATH, headers=header, params={"limit": 1001})
+
+    assert page.status_code == 200 and beyond.status_code == 200
+    assert len(page.json()["data"]) == 1
+    assert page.json()["count"] == 4
+    assert beyond.json()["data"] == [] and beyond.json()["count"] == 4
+    assert refused.status_code == 422
 
 
 def test_the_route_refuses_everyone_who_is_not_an_operator(tmp_path: Path) -> None:
