@@ -63,7 +63,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
 | `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe fails or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
-| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. Each preset is to the cent. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
@@ -473,29 +473,31 @@ Stripe keeps `p * S(1 + t) + f`, the tax `S * t` is remitted, and North Router
 keeps `S - p * S(1 + t) - f`. Setting that equal to the credits `C`:
 
 ```text
-S = (C + f) / (1 - p * (1 + t))
+S = (C + f) / (1 - p * (1 + t)), rounded up to the cent, plus 0.01
 fee = S - C
 ```
 
-`S` is rounded up to the cent. Checkout works out the tax only after the
-customer gives an address, so `t` is the highest Canadian sales tax, 15% (HST),
-when Stripe Tax is on, and 0 when it is off. With the defaults the divisor is
-`1 - 0.042 * 1.15 = 0.9517`:
+Checkout works out the tax only after the customer gives an address, so `t` is
+the highest Canadian sales tax, 15% (HST), when Stripe Tax is on, and 0 when it
+is off. Stripe rounds its card fee and its Stripe Tax fee to the cent
+separately, so together they can come to a cent more than `p` of the total; the
+extra cent covers that. With both fee settings at 0 there is no fee, and no
+extra cent. With the defaults the divisor is `1 - 0.042 * 1.15 = 0.9517`:
 
 | Credits | Service fee | Charged before tax | Total in Ontario (13% HST) |
 | --- | --- | --- | --- |
-| 5.00 | 0.57 | 5.57 | 6.29 |
-| 10.00 | 0.83 | 10.83 | 12.24 |
-| 25.00 | 1.59 | 26.59 | 30.05 |
-| 100.00 | 5.40 | 105.40 | 119.10 |
-| 500.00 | 25.70 | 525.70 | 594.04 |
+| 5.00 | 0.58 | 5.58 | 6.31 |
+| 10.00 | 0.84 | 10.84 | 12.25 |
+| 25.00 | 1.60 | 26.60 | 30.06 |
+| 100.00 | 5.41 | 105.41 | 119.11 |
+| 500.00 | 25.71 | 525.71 | 594.05 |
 
 Checkout shows two lines, "North Router credits" and "Service fee", both taxed
 the same way (`NORTHROUTER_STRIPE_TAX_CODE` applies to both), and Stripe adds
 the tax line. The session metadata carries `credits` and `service_fee`, and the
 recorded checkout keeps the credits and the amount before tax, which fulfilment
 checks. `GET /me/purchase-quote?amount_cad=5` answers
-`{"currency": "CAD", "credits": "5.00", "service_fee": "0.57", "subtotal": "5.57"}`
+`{"currency": "CAD", "credits": "5.00", "service_fee": "0.58", "subtotal": "5.58"}`
 without calling Stripe, checked against the same bounds as a purchase, so the
 dashboard can show the charge before the customer leaves for Stripe.
 `/me/config` carries the same for each preset in `preset_quotes`, and the

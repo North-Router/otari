@@ -50,6 +50,9 @@ SERVICE_FEE_NAME = "Service fee"
 # Edward Island). Stripe's percentage is charged on the tax too, and Checkout works out the tax
 # only once the customer gives an address, so the fee assumes the most it could be.
 SALES_TAX_ALLOWANCE_PERCENT = Decimal("15")
+# Stripe rounds its card fee and its Stripe Tax fee to the cent separately, so together they can
+# come to a cent more than the formula's one percentage. A cent more on every fee covers that.
+SERVICE_FEE_ROUNDING_CENT = Decimal("0.01")
 PURCHASE_REASON = "Credit purchase (Stripe)"
 # A purchase's credits land under this grant key followed by its Checkout Session id.
 PURCHASE_GRANT_PREFIX = "stripe:cs:"
@@ -121,12 +124,17 @@ def quote_purchase(credits: Decimal, settings: BillingSettings) -> PurchaseQuote
     ``S(1 + t) - p * S(1 + t) - f - S * t``, which is ``S - p * S(1 + t) - f``. Setting that
     to the credits and solving: ``S = (credits + f) / (1 - p(1 + t))``, rounded up to the
     cent, with ``t`` the highest Canadian sales tax when Stripe Tax is on and 0 when it is off.
+    One cent more covers Stripe rounding its two fees separately. With both fee settings at 0
+    there is no fee at all.
     """
     credits = _money(credits)
     percent = settings.stripe_fee_percent / 100
     tax = SALES_TAX_ALLOWANCE_PERCENT / 100 if settings.stripe_automatic_tax else Decimal(0)
     exact = (credits + settings.stripe_fee_fixed) / (1 - percent * (1 + tax))
-    subtotal = _money(exact.quantize(_CENT, rounding=ROUND_CEILING))
+    subtotal = exact.quantize(_CENT, rounding=ROUND_CEILING)
+    if subtotal > credits:
+        subtotal += SERVICE_FEE_ROUNDING_CENT
+    subtotal = _money(subtotal)
     return PurchaseQuote(credits=credits, service_fee=_money(subtotal - credits), subtotal=subtotal)
 
 

@@ -183,7 +183,7 @@ def _positive_int(environ: Mapping[str, str], name: str, default: int, maximum: 
 
 def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: Decimal) -> tuple[Decimal, ...]:
     raw = environ.get(name, "").strip()
-    error = f"{name} must be a comma-separated list of amounts within the purchase minimum and maximum"
+    error = f"{name} must be a comma-separated list of amounts, to the cent, within the purchase minimum and maximum"
     values: tuple[Decimal, ...]
     if not raw:
         values = DEFAULT_PURCHASE_PRESETS
@@ -193,7 +193,9 @@ def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: D
         except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError(error) from exc
     presets = tuple(sorted({_money(value) for value in values}))
-    if not presets or any(not minimum <= value <= maximum for value in presets):
+    if not presets or any(
+        not minimum <= value <= maximum or value != value.quantize(Decimal("0.01")) for value in presets
+    ):
         raise ValueError(error)
     return presets
 

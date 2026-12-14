@@ -190,6 +190,7 @@ def test_settings_default_to_usd_prices_and_the_agreed_purchase_options() -> Non
         ({"NORTHROUTER_STRIPE_MAX_PURCHASE_CAD": "4"}, "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD"),
         ({"NORTHROUTER_STRIPE_PRESETS_CAD": "10,1000"}, "NORTHROUTER_STRIPE_PRESETS_CAD"),
         ({"NORTHROUTER_STRIPE_PRESETS_CAD": "ten"}, "NORTHROUTER_STRIPE_PRESETS_CAD"),
+        ({"NORTHROUTER_STRIPE_PRESETS_CAD": "10.005,25"}, "NORTHROUTER_STRIPE_PRESETS_CAD"),
     ],
 )
 def test_settings_refuse_malformed_credit_settings(environment: dict[str, str], name: str) -> None:
@@ -776,9 +777,9 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_b
         "automatic_tax": True,
         "presets": ["10.000000", "25.000000", "100.000000"],
         "preset_quotes": [
-            {"credits": "10.00", "service_fee": "0.83", "subtotal": "10.83"},
-            {"credits": "25.00", "service_fee": "1.59", "subtotal": "26.59"},
-            {"credits": "100.00", "service_fee": "5.40", "subtotal": "105.40"},
+            {"credits": "10.00", "service_fee": "0.84", "subtotal": "10.84"},
+            {"credits": "25.00", "service_fee": "1.60", "subtotal": "26.60"},
+            {"credits": "100.00", "service_fee": "5.41", "subtotal": "105.41"},
         ],
         "service_fee": {"percent": "4.2", "fixed": "0.30", "tax_allowance_percent": "15"},
         "invoices_enabled": False,
@@ -787,6 +788,18 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_b
         "min_available": "1.000000",
         "billing_url": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_billing_config_shows_a_round_fee_percentage_without_an_exponent(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_PERCENT", "10")
+    configure_from_environment()
+    _org_id, member, _workspace, _key = await seed_tenancy_org(db, role="member")
+    async with await _signed_in(db, member) as client:
+        response = await client.get("/api/v1/nr/billing/me/config")
+    assert response.json()["service_fee"]["percent"] == "10"
 
 
 @pytest.mark.asyncio

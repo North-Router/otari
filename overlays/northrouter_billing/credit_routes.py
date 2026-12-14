@@ -129,7 +129,7 @@ async def get_my_billing_config(
         "presets": [str(_money(value)) for value in settings.purchase_presets],
         "preset_quotes": [quote_purchase(value, settings).view() for value in settings.purchase_presets],
         "service_fee": {
-            "percent": str(settings.stripe_fee_percent.normalize()),
+            "percent": format(settings.stripe_fee_percent.normalize(), "f"),
             "fixed": f"{settings.stripe_fee_fixed:.2f}",
             "tax_allowance_percent": str(SALES_TAX_ALLOWANCE_PERCENT) if settings.stripe_automatic_tax else "0",
         },
