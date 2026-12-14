@@ -241,7 +241,7 @@ async def test_low_balance_mail_goes_to_owners_and_admins_who_want_it(db: AsyncS
     assert mailer.to() == sorted([str(owner.email), str(admin.email)])
     message = mailer.sent[0][1]
     assert message.subject == "Acme <Research> is low on credits"
-    assert "C$4.00" in message.text and "C$5.00" in message.text
+    assert "$4.00" in message.text and "$5.00" in message.text and "C$" not in message.text
     assert "https://app.example.ca/account#notifications" in message.text
     assert "Acme &lt;Research&gt;" in message.html and "<Research>" not in message.html
     assert "{{" not in message.html and "{{" not in message.text
@@ -503,7 +503,7 @@ def test_every_overlay_mail_renders_against_the_current_layout() -> None:
         assert "{{" not in message.html and "{{" not in message.text, kind
         assert "North Router" in message.text and "Acme" in message.subject
     added = notifications.customer_message("credits_added", "Acme", payloads["credits_added"], mailer, settings)
-    assert added.subject == "C$50.00 of credits added to Acme" and "C$62.40" in added.text
+    assert added.subject == "$50.00 of credits added to Acme" and "$62.40" in added.text
     alert = notifications.operator_message({"title": "T", "lines": ["a", "b"]}, mailer)
     assert "{{" not in alert.html and "a\nb" in alert.text
 

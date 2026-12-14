@@ -59,8 +59,8 @@ _CENT = Decimal("0.01")
 
 
 def credits_text(amount: Decimal) -> str:
-    """Credits as a customer reads them: ``C$1,234.50``."""
-    return f"C${_money(amount).quantize(_CENT, rounding=ROUND_HALF_UP):,.2f}"
+    """Credits as a customer reads them: ``$1,234.50``. A bare ``$`` is CAD, as on the dashboard."""
+    return f"${_money(amount).quantize(_CENT, rounding=ROUND_HALF_UP):,.2f}"
 
 
 def threshold_for(org: NrOrg, settings: BillingSettings) -> Decimal:
