@@ -496,8 +496,9 @@ class OrganizationService:
         self.domains = OrganizationDomainRepository(db)
         # Deliberate cross-domain read for the deployment-wide admin org list:
         # only the api-keys repository may query APIKey, so the count comes from
-        # its module. Accepted debt until tenancy splits into domains; see the
-        # PR body of North-Router/otari#48.
+        # its module. Accepted debt: when services/tenancy splits into a
+        # DOMAINS.md domain, inject a key-count port through
+        # api/deps/organizations.py instead.
         self.key_rows = ApiKeyRepository(db)
 
     # ------------------------------------------------------------------
@@ -790,7 +791,7 @@ class OrganizationService:
         Deployment-wide and unscoped, so only an operator surface may call it.
         ``count`` is every organization on the deployment, not the page size.
         Each count is one grouped query scoped to the page, so a request costs
-        four queries whatever the number of organizations on the page.
+        five queries whatever the number of organizations on the page.
         """
         organizations = await self.organizations.list_all(skip=skip, limit=limit)
         total = await self.organizations.count_all()

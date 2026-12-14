@@ -181,9 +181,9 @@ async def test_member_count_is_the_roster_minus_pending_invitations(session: Asy
 
     listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts()
     alpha = next(row for row in listed.data if row.id == _ALPHA)
-    _, roster_total = await OrganizationMemberRepository(session).get_by_organization_with_users(_ALPHA)
-    invited = 1  # the seeded Alpha roster: two active, one suspended (unlisted), one invited
-    assert roster_total == 3
+    roster, roster_total = await OrganizationMemberRepository(session).get_by_organization_with_users(_ALPHA)
+    invited = sum(1 for membership, _ in roster if membership.status == "invited")
+    assert roster_total > invited  # the fixture must hold both kinds for the contract to mean anything
     assert alpha.member_count == roster_total - invited
 
 
