@@ -48,6 +48,13 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         ).all()
         return {organization_id: name for organization_id, name in rows}
 
+    async def list_all(self) -> list[Organization]:
+        """Return every organization on the deployment, oldest first."""
+        result = await self.db.execute(
+            select(Organization).order_by(col(Organization.created_at), col(Organization.id))
+        )
+        return list(result.scalars().all())
+
     async def get_by_slug(self, slug: str) -> Organization | None:
         """Return the organization with this slug, or None."""
         result = await self.db.execute(select(Organization).where(col(Organization.slug) == slug))

@@ -83,6 +83,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Deployment Organizations
+         * @description List every organization on this deployment, oldest first, with its member, workspace and key counts.
+         *
+         *     Deployment-wide, so it is not the caller's own memberships that
+         *     ``GET /api/v1/organizations/me/memberships`` lists: every organization
+         *     appears, including one the caller does not belong to and one with no usage.
+         *     ``member_count`` counts active memberships, ``workspace_count`` every
+         *     workspace, and ``key_count`` every key in its workspaces in any state. Not
+         *     paginated: a deployment holds tens of organizations, not thousands. Refused
+         *     with 404 to anyone who is not a deployment operator.
+         */
+        get: operations["admin-list_deployment_organizations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/usage": {
         parameters: {
             query?: never;
@@ -14266,6 +14294,51 @@ export interface components {
             terms_url: string | null;
         };
         /**
+         * DeploymentOrganizationPublic
+         * @description One organization on the deployment, with how much it holds.
+         */
+        DeploymentOrganizationPublic: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Key Count
+             * @description API keys in the organization's workspaces, in any state.
+             */
+            key_count: number;
+            /**
+             * Member Count
+             * @description Active memberships, as the organization's member roster counts them.
+             */
+            member_count: number;
+            /** Name */
+            name: string;
+            /** Slug */
+            slug: string;
+            /**
+             * Workspace Count
+             * @description Workspaces in the organization.
+             */
+            workspace_count: number;
+        };
+        /**
+         * DeploymentOrganizationsPublic
+         * @description Every organization on the deployment, oldest first.
+         */
+        DeploymentOrganizationsPublic: {
+            /** Count */
+            count: number;
+            /** Data */
+            data: components["schemas"]["DeploymentOrganizationPublic"][];
+        };
+        /**
          * DeploymentProviderMigrationPublic
          * @description The deployment providers the retired dashboard page stored, and how each moves onto a hosted provider.
          */
@@ -27687,6 +27760,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "admin-list_deployment_organizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentOrganizationsPublic"];
                 };
             };
         };

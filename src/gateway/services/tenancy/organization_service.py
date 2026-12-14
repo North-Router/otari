@@ -114,6 +114,7 @@ from gateway.models.tenancy import (
     WorkspacesPublic,
 )
 from gateway.ports.growth_signal_port import GrowthAction, GrowthSignalPort
+from gateway.repositories.api_keys import ApiKeyRepository
 from gateway.repositories.organizations import BootstrapMarkerRepository
 from gateway.repositories.tenancy import (
     InvitationRepository,
@@ -135,6 +136,7 @@ from gateway.repositories.users_repository import (
     live_attribution_user_ids,
     owned_by_organization,
 )
+from gateway.schemas.organizations import DeploymentOrganizationPublic, DeploymentOrganizationsPublic
 from gateway.services.mail import Mailer
 
 if TYPE_CHECKING:
@@ -774,6 +776,30 @@ class OrganizationService:
         if await self.members.get_first_active_for_user(user_id, lock=True) is not None:
             return True
         return await self.invitations.lock_live_pending_for_user(user_id, now=datetime.now(UTC))
+
+    async def list_all_organizations_with_counts(self) -> DeploymentOrganizationsPublic:
+        """List every organization on the deployment, oldest first, with its member, workspace and key counts.
+
+        Deployment-wide and unscoped, so only an operator surface may call it. Each count is one grouped query,
+        so the read costs four queries whatever the number of organizations.
+        """
+        organizations = await self.organizations.list_all()
+        members = await self.members.count_active_by_organization()
+        workspaces = await self.workspace_rows.count_by_organization()
+        keys = await ApiKeyRepository(self.db).count_by_organization()
+        rows = [
+            DeploymentOrganizationPublic(
+                id=organization.id,
+                name=organization.name,
+                slug=organization.slug,
+                created_at=organization.created_at,
+                member_count=members.get(organization.id, 0),
+                workspace_count=workspaces.get(organization.id, 0),
+                key_count=keys.get(organization.id, 0),
+            )
+            for organization in organizations
+        ]
+        return DeploymentOrganizationsPublic(data=rows, count=len(rows))
 
     async def has_organization(self, organization_id: uuid.UUID) -> bool:
         """Return whether an organization with this ID exists."""

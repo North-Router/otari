@@ -391,6 +391,15 @@ class OrganizationMemberRepository(
         )
         return result.scalar_one()
 
+    async def count_active_by_organization(self) -> dict[uuid.UUID, int]:
+        """Count every organization's active memberships in one query. An organization with none is absent."""
+        result = await self.db.execute(
+            select(col(OrganizationMember.organization_id), func.count())
+            .where(col(OrganizationMember.status) == "active")
+            .group_by(col(OrganizationMember.organization_id))
+        )
+        return {organization_id: count for organization_id, count in result.all()}
+
     async def count_active_owners(self, organization_id: uuid.UUID) -> int:
         """Count an organization's active owners.
 

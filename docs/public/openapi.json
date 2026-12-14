@@ -8331,6 +8331,77 @@
         "title": "DeploymentBootstrap",
         "type": "object"
       },
+      "DeploymentOrganizationPublic": {
+        "description": "One organization on the deployment, with how much it holds.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "key_count": {
+            "description": "API keys in the organization's workspaces, in any state.",
+            "title": "Key Count",
+            "type": "integer"
+          },
+          "member_count": {
+            "description": "Active memberships, as the organization's member roster counts them.",
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "workspace_count": {
+            "description": "Workspaces in the organization.",
+            "title": "Workspace Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "slug",
+          "created_at",
+          "member_count",
+          "workspace_count",
+          "key_count"
+        ],
+        "title": "DeploymentOrganizationPublic",
+        "type": "object"
+      },
+      "DeploymentOrganizationsPublic": {
+        "description": "Every organization on the deployment, oldest first.",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/DeploymentOrganizationPublic"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "DeploymentOrganizationsPublic",
+        "type": "object"
+      },
       "DeploymentProviderMigrationPublic": {
         "description": "The deployment providers the retired dashboard page stored, and how each moves onto a hosted provider.",
         "properties": {
@@ -37199,6 +37270,36 @@
           }
         ],
         "summary": "Unblock Email",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/organizations": {
+      "get": {
+        "description": "List every organization on this deployment, oldest first, with its member, workspace and key counts.\n\nDeployment-wide, so it is not the caller's own memberships that\n``GET /api/v1/organizations/me/memberships`` lists: every organization\nappears, including one the caller does not belong to and one with no usage.\n``member_count`` counts active memberships, ``workspace_count`` every\nworkspace, and ``key_count`` every key in its workspaces in any state. Not\npaginated: a deployment holds tens of organizations, not thousands. Refused\nwith 404 to anyone who is not a deployment operator.",
+        "operationId": "admin-list_deployment_organizations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentOrganizationsPublic"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "XApiKeyAuth": []
+          }
+        ],
+        "summary": "List Deployment Organizations",
         "tags": [
           "admin"
         ]

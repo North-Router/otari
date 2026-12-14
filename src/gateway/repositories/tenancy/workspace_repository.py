@@ -173,6 +173,13 @@ class WorkspaceRepository(BaseRepository[Workspace, WorkspaceCreate, WorkspaceUp
         )
         return list(result.scalars().all()), count
 
+    async def count_by_organization(self) -> dict[uuid.UUID, int]:
+        """Count every organization's workspaces in one query. An organization with none is absent."""
+        result = await self.db.execute(
+            select(col(Workspace.organization_id), func.count()).group_by(col(Workspace.organization_id))
+        )
+        return {organization_id: count for organization_id, count in result.all()}
+
     async def get_ids_by_organization(self, organization_id: uuid.UUID) -> list[uuid.UUID]:
         """Return the ID of every workspace in an organization."""
         result = await self.db.execute(
