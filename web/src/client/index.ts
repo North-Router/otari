@@ -320,7 +320,6 @@ export type CreateOrganizationSpendCeiling =
   Schemas["OrganizationScopedBudgetCreate"]
 export type UpdateOrganizationSpendCeiling =
   Schemas["OrganizationScopedBudgetUpdate"]
-export type MyBudget = Schemas["MyBudgetPublic"]
 // The ceilings on the caller themselves, which anyone in the organization reads.
 export type OwnSpendCeiling = Schemas["OwnSpendCeilingPublic"]
 export type OwnSpendCeilings = Schemas["OwnSpendCeilingsPublic"]
