@@ -48,6 +48,7 @@ from northrouter_billing.purchases import (
     fulfil_session,
     is_ours,
     parse_purchase_amount,
+    quote_purchase,
 )
 from northrouter_billing.routes import SettingsDep, require_billing_service
 from northrouter_billing.settings import BillingSettings
@@ -126,6 +127,27 @@ def _outcome_view(session_id: str, outcome: FulfilOutcome, credits: Decimal) -> 
         "credits": str(_money(outcome.credits if outcome.credits is not None else credits)),
         "balance_after": str(outcome.balance_after) if outcome.balance_after is not None else None,
     }
+
+
+@stripe_router.get("/me/purchase-quote")
+async def get_purchase_quote(
+    identity: Annotated[TenancyUser, Depends(get_current_identity)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    settings: SettingsDep,
+    amount_cad: Annotated[str, Query(min_length=1, max_length=32)],
+) -> dict[str, Any]:
+    """What buying ``amount_cad`` credits charges before tax: the credits, the service fee and their sum.
+
+    Checkout charges exactly this, and Stripe adds the sales tax for the customer's address.
+    """
+    if not settings.purchases_enabled:
+        raise HTTPException(status_code=404, detail=_NO_PURCHASES)
+    await _caller_org(identity, db, manager=False)
+    try:
+        amount = parse_purchase_amount(amount_cad, settings)
+    except PurchaseRefused as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return {"currency": "CAD", **quote_purchase(amount, settings).view()}
 
 
 @stripe_router.post("/me/checkout-sessions")
@@ -239,6 +261,8 @@ def _purchase_row(session: Mapping[str, Any], disputed: bool | None = None) -> d
         "amount_total": _amount(session.get("amount_total")),
         "amount_refunded": _amount(refunded),
         "credits": metadata.get("credits"),
+        # A purchase made before the service fee carries none.
+        "service_fee": metadata.get("service_fee", "0.00"),
         "status": status,
         "receipt_url": charge.get("receipt_url"),
         "invoice_number": invoice.get("number"),

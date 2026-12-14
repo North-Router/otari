@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -48,7 +48,12 @@ from northrouter_billing.models import (
     NrStripeEvent,
     NrStripePayment,
 )
-from northrouter_billing.purchases import CHECKOUTS_PER_USER_PER_HOUR, NOT_CREDITED_ADVICE, fulfil_session
+from northrouter_billing.purchases import (
+    CHECKOUTS_PER_USER_PER_HOUR,
+    NOT_CREDITED_ADVICE,
+    fulfil_session,
+    quote_purchase,
+)
 from northrouter_billing.routes import GrantRequest, billing_router, grant_funds
 from northrouter_billing.settings import current_settings, load_settings
 from northrouter_billing.stripe_client import StripeClient, StripeError, encode_form
@@ -187,6 +192,11 @@ class FakeStripe:
 
     def _create_session(self, form: dict[str, str]) -> dict[str, Any]:
         session_id = self._id("cs")
+        subtotal = sum(
+            int(value) * int(form.get(name.replace("[price_data][unit_amount]", "[quantity]"), "1"))
+            for name, value in form.items()
+            if name.startswith("line_items[") and name.endswith("[price_data][unit_amount]")
+        )
         session = {
             "id": session_id,
             "object": "checkout.session",
@@ -195,8 +205,8 @@ class FakeStripe:
             "payment_status": "unpaid",
             "livemode": self.livemode,
             "currency": form["line_items[0][price_data][currency]"],
-            "amount_subtotal": int(form["line_items[0][price_data][unit_amount]"]),
-            "amount_total": int(form["line_items[0][price_data][unit_amount]"]),
+            "amount_subtotal": subtotal,
+            "amount_total": subtotal,
             "total_details": {"amount_tax": 0},
             "customer": form["customer"],
             "client_reference_id": form["client_reference_id"],
@@ -205,6 +215,7 @@ class FakeStripe:
             },
             "payment_intent": None,
             "invoice": None,
+            "invoice_creation": {"enabled": form.get("invoice_creation[enabled]") == "true"},
             "created": next(self._clock),
             "expires_at": int(form["expires_at"]),
             "url": f"https://checkout.stripe.test/c/pay/{session_id}",
@@ -232,7 +243,7 @@ class FakeStripe:
             payment_intent=payment_intent,
             amount_total=session["amount_subtotal"] + tax,
             total_details={"amount_tax": tax},
-            invoice=self._id("in"),
+            invoice=self._id("in") if session["invoice_creation"]["enabled"] else None,
         )
         return session
 
@@ -299,11 +310,27 @@ class FakeStripe:
 
 @pytest.fixture
 def stripe_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Purchases on, with no service fee so a test's amounts are the credits; ``service_fee_on`` adds it."""
     monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", SECRET_KEY)
+    monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_PERCENT", "0")
+    monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_FIXED_CAD", "0")
+    monkeypatch.setenv("NORTHROUTER_STRIPE_INVOICE_CREATION", "true")
     monkeypatch.setenv("NORTHROUTER_STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET)
     monkeypatch.setenv("NORTHROUTER_STRIPE_PURCHASES_ENABLED", "true")
     monkeypatch.setenv("NORTHROUTER_BILLING_URL", BILLING_URL)
     monkeypatch.setattr(stripe_client_module, "_RETRY_DELAYS", (0.0, 0.0))
+    configure_from_environment()
+
+
+@pytest.fixture
+def service_fee_on(stripe_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Purchases on with the default service fee and no invoices, as a deployment runs them."""
+    for name in (
+        "NORTHROUTER_STRIPE_FEE_PERCENT",
+        "NORTHROUTER_STRIPE_FEE_FIXED_CAD",
+        "NORTHROUTER_STRIPE_INVOICE_CREATION",
+    ):
+        monkeypatch.delenv(name)
     configure_from_environment()
 
 
@@ -616,6 +643,7 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     assert form["line_items[0][price_data][currency]"] == "cad"
     assert form["line_items[0][price_data][unit_amount]"] == "2550"
     assert form["line_items[0][price_data][tax_behavior]"] == "exclusive"
+    assert "line_items[1][price_data][unit_amount]" not in form, "no service fee line when the fee is 0"
     assert form["metadata[organization_id]"] == str(org_id) == form["client_reference_id"]
     assert form["metadata[credits]"] == "25.50" and form["metadata[user_id]"] == str(owner.id)
     assert form["payment_intent_data[metadata][organization_id]"] == str(org_id)
@@ -628,6 +656,162 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     assert key.endswith(f":{owner.id}:dashboard-key-0001"), "the client's key is scoped to its organization and person"
     row = await db.get(NrStripeCheckout, created["id"])
     assert row is not None and row.credits == Decimal("25.5") and row.amount_minor == 2550
+
+
+# The service fee
+
+
+@pytest.mark.parametrize(
+    ("credits", "fee", "subtotal"),
+    [("5", "0.58", "5.58"), ("10", "0.84", "10.84"), ("25", "1.60", "26.60"), ("100", "5.41", "105.41")],
+)
+def test_the_service_fee_is_the_default_stripe_fees_grossed_up_for_tax(credits: str, fee: str, subtotal: str) -> None:
+    settings = load_settings({"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN})
+    assert (settings.stripe_fee_percent, settings.stripe_fee_fixed) == (Decimal("4.2"), Decimal("0.30"))
+    quote = quote_purchase(Decimal(credits), settings)
+    assert (quote.credits, quote.service_fee, quote.subtotal) == (Decimal(credits), Decimal(fee), Decimal(subtotal))
+
+
+def test_north_router_keeps_at_least_the_credits_whatever_the_tax_rate() -> None:
+    settings = load_settings({"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN})
+    cent = Decimal("0.01")
+    percent = settings.stripe_fee_percent / 100
+    stripe_tax = Decimal("0.005")
+    # Every cent from 5 to 500: the amounts that come out a cent short are scattered.
+    for credits in (Decimal(cents) / 100 for cents in range(500, 50001)):
+        quote = quote_purchase(credits, settings)
+        # Every Canadian rate, from none to HST at 15%.
+        for rate in ("0", "0.05", "0.11", "0.12", "0.13", "0.14", "0.14975", "0.15"):
+            tax = (quote.subtotal * Decimal(rate)).quantize(cent, rounding=ROUND_HALF_UP)
+            total = quote.subtotal + tax
+            # Stripe may round the card fee and the Stripe Tax fee as one, or each to the cent on its own.
+            as_one = (total * percent + settings.stripe_fee_fixed).quantize(cent, rounding=ROUND_HALF_UP)
+            card = (total * (percent - stripe_tax) + settings.stripe_fee_fixed).quantize(cent, rounding=ROUND_HALF_UP)
+            separately = card + (total * stripe_tax).quantize(cent, rounding=ROUND_HALF_UP)
+            for stripe_keeps in (as_one, separately):
+                kept = total - tax - stripe_keeps
+                assert kept >= credits, (credits, rate, quote)
+                # Beyond the credits it keeps the tax allowance it did not need and up to three cents of rounding.
+                assert kept - credits <= percent * Decimal("0.15") * quote.subtotal + 3 * cent, (credits, rate)
+
+
+def test_the_service_fee_follows_its_settings_and_whether_tax_is_collected() -> None:
+    base = {"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN}
+    untaxed = load_settings({**base, "NORTHROUTER_STRIPE_AUTOMATIC_TAX": "false"})
+    assert quote_purchase(Decimal("5"), untaxed).subtotal == Decimal("5.55")
+    domestic = load_settings({**base, "NORTHROUTER_STRIPE_FEE_PERCENT": "3.4"})
+    assert quote_purchase(Decimal("5"), domestic).subtotal == Decimal("5.53")
+    free = load_settings({**base, "NORTHROUTER_STRIPE_FEE_PERCENT": "0", "NORTHROUTER_STRIPE_FEE_FIXED_CAD": "0"})
+    assert quote_purchase(Decimal("5"), free).service_fee == Decimal("0")
+    for name, value in (
+        ("NORTHROUTER_STRIPE_FEE_PERCENT", "21"),
+        ("NORTHROUTER_STRIPE_FEE_PERCENT", "-1"),
+        ("NORTHROUTER_STRIPE_FEE_FIXED_CAD", "0.305"),
+        ("NORTHROUTER_STRIPE_FEE_FIXED_CAD", "6"),
+    ):
+        with pytest.raises(ValueError, match=name):
+            load_settings({**base, name: value})
+
+
+def test_invoices_are_off_unless_switched_on() -> None:
+    base = {"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN}
+    assert load_settings(base).stripe_invoice_creation is False
+    assert load_settings({**base, "NORTHROUTER_STRIPE_INVOICE_CREATION": "true"}).stripe_invoice_creation is True
+
+
+@pytest.mark.asyncio
+async def test_checkout_charges_the_credits_and_the_service_fee_on_two_lines_and_credits_only_the_credits(
+    service_fee_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        config = (await client.get(f"{BASE}/me/config")).json()
+        quoted = (await client.get(f"{BASE}/me/purchase-quote", params={"amount_cad": "5"})).json()
+        session_id = (await _buy(client, "5"))["id"]
+        form = fake.forms[-1]
+        fake.pay(session_id, tax=73)
+        confirmed = (await client.get(f"{BASE}/me/checkout-sessions/{session_id}")).json()
+        (row,) = (await client.get(f"{BASE}/me/purchases")).json()["data"]
+        invoice = await client.get(f"{BASE}/me/purchases/{session_id}/invoice")
+    assert config["invoices_enabled"] is False
+    assert config["service_fee"] == {"percent": "4.2", "fixed": "0.30", "tax_allowance_percent": "15"}
+    assert config["preset_quotes"][0] == {"credits": "10.00", "service_fee": "0.84", "subtotal": "10.84"}
+    assert quoted == {"currency": "CAD", "credits": "5.00", "service_fee": "0.58", "subtotal": "5.58"}
+    assert form["line_items[0][price_data][unit_amount]"] == "500"
+    assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
+    assert form["line_items[1][price_data][unit_amount]"] == "58"
+    assert form["line_items[1][price_data][product_data][name]"] == "Service fee"
+    assert "line_items[1][price_data][product_data][description]" not in form
+    assert form["line_items[1][price_data][tax_behavior]"] == "exclusive"
+    assert form["metadata[credits]"] == "5.00" and form["metadata[service_fee]"] == "0.58"
+    assert "invoice_creation[enabled]" not in form
+    checkout = await db.get(NrStripeCheckout, session_id)
+    assert checkout is not None and checkout.credits == Decimal("5") and checkout.amount_minor == 558
+    assert confirmed["status"] == "paid" and await _balance(db, org_id) == Decimal("5")
+    payment = await db.get(NrStripePayment, session_id)
+    assert payment is not None and (payment.amount_subtotal_minor, payment.amount_total_minor) == (558, 631)
+    assert (row["credits"], row["service_fee"], row["amount_subtotal"], row["amount_total"]) == (
+        "5.00",
+        "0.58",
+        "5.58",
+        "6.31",
+    )
+    assert row["invoice_url"] is None and row["invoice_pdf"] is None and row["invoice_number"] is None
+    assert invoice.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_full_refund_of_a_purchase_with_a_service_fee_takes_back_every_credit(
+    service_fee_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, _owner_user, client, session_id = await _paid_purchase(db, fake, amount="5", tax=73)
+    async with aclosing(client):
+        half = fake.refund(session_id, 315)
+        await _deliver(client, fake.event("refund.created", half))
+        # 3.15 of the 6.31 paid, fee and tax included, bought 3.15 / 6.31 of the 5 credits.
+        assert await _balance(db, org_id) == Decimal("2.503962")
+        rest = fake.refund(session_id, 316)
+        await _deliver(client, fake.event("refund.created", rest))
+    assert await _balance(db, org_id) == Decimal("0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "problem"),
+    [
+        ({"service_fee": "0.50"}, "do not match the amount charged before tax"),
+        ({"service_fee": "-0.58", "credits": "6.16"}, "metadata is incomplete"),
+        # Credits moved into the fee's place still add up, but not to the checkout that was recorded.
+        ({"service_fee": "0.00", "credits": "5.58"}, "credits do not match its recorded checkout"),
+    ],
+)
+async def test_a_session_whose_service_fee_does_not_add_up_credits_nothing(
+    service_fee_on: None, db: AsyncSession, fake: FakeStripe, metadata: dict[str, str], problem: str
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        session_id = (await _buy(client, "5"))["id"]
+    paid = fake.pay(session_id)
+    outcome = await fulfil_session(db, current_settings(), {**paid, "metadata": {**paid["metadata"], **metadata}})
+    assert outcome.status == "rejected" and problem in (outcome.detail or "")
+    assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_quote_is_checked_like_a_purchase(
+    service_fee_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _org_id, member = await _owner(db, role="member")
+    async with await _signed_in(db, member, fake) as client:
+        ok = await client.get(f"{BASE}/me/purchase-quote", params={"amount_cad": "25"})
+        low = await client.get(f"{BASE}/me/purchase-quote", params={"amount_cad": "1"})
+        odd = await client.get(f"{BASE}/me/purchase-quote", params={"amount_cad": "5.001"})
+        monkeypatch.setenv("NORTHROUTER_STRIPE_PURCHASES_ENABLED", "false")
+        configure_from_environment()
+        off = await client.get(f"{BASE}/me/purchase-quote", params={"amount_cad": "25"})
+    assert ok.status_code == 200 and ok.json()["subtotal"] == "26.60"
+    assert (low.status_code, odd.status_code, off.status_code) == (422, 422, 404)
+    assert len(fake.requests) == 0, "a quote never asks Stripe"
 
 
 @pytest.mark.asyncio
