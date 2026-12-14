@@ -734,6 +734,7 @@ async def test_checkout_charges_the_credits_and_the_service_fee_on_two_lines_and
     assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
     assert form["line_items[1][price_data][unit_amount]"] == "57"
     assert form["line_items[1][price_data][product_data][name]"] == "Service fee"
+    assert "line_items[1][price_data][product_data][description]" not in form
     assert form["line_items[1][price_data][tax_behavior]"] == "exclusive"
     assert form["metadata[credits]"] == "5.00" and form["metadata[service_fee]"] == "0.57"
     assert "invoice_creation[enabled]" not in form

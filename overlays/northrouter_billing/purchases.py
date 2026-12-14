@@ -46,7 +46,6 @@ logger = logging.getLogger(__name__)
 PRINCIPAL = "stripe"
 PRODUCT_NAME = "North Router credits"
 SERVICE_FEE_NAME = "Service fee"
-SERVICE_FEE_DESCRIPTION = "Covers the payment processing and tax calculation fees Stripe charges on this purchase."
 # The highest sales tax in Canada (HST in New Brunswick, Newfoundland and Labrador, and Prince
 # Edward Island). Stripe's percentage is charged on the tax too, and Checkout works out the tax
 # only once the customer gives an address, so the fee assumes the most it could be.
@@ -299,7 +298,7 @@ async def create_checkout(
         "name": PRODUCT_NAME,
         "description": f"{credits:.2f} credits for {organization_name}. One credit is one Canadian dollar.",
     }
-    fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME, "description": SERVICE_FEE_DESCRIPTION}
+    fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME}
     if settings.stripe_tax_code is not None:
         product["tax_code"] = settings.stripe_tax_code
         fee_product["tax_code"] = settings.stripe_tax_code
