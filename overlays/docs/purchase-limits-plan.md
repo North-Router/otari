@@ -1,0 +1,258 @@
+# Purchase limits by account history
+
+Status: proposal for review. No code yet. File paths are in
+`overlays/northrouter_billing/` unless they say otherwise.
+
+## Problem
+
+Once an operator allows purchases for an organization, there is no limit on
+how much it can buy in total. The only limits today are:
+
+- A per-checkout amount between C$5 and C$500, the same for every
+  organization (`NORTHROUTER_STRIPE_MIN_PURCHASE_CAD` and
+  `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`, checked in `parse_purchase_amount` in
+  `purchases.py`).
+- Hourly checkout counts: 10 per person and 30 per organization
+  (`CHECKOUTS_PER_USER_PER_HOUR` and `CHECKOUTS_PER_ORG_PER_HOUR` in
+  `purchases.py`).
+
+That allows one organization to buy C$500 × 30 = C$15,000 an hour, with no
+daily or monthly cap.
+
+The main risk is a purchase with a stolen card. The buyer spends the credits on
+inference right away. North Router pays the upstream providers for that
+inference. The cardholder's dispute arrives one to eight weeks later. When it
+does, the credits are already spent and North Router also pays the dispute
+fee. The loss from one such account is whatever it could buy and spend before
+the first dispute arrived.
+
+Other risks:
+
+- One person creates many organizations, to use the limit of each one.
+- Card testing: many small payments to check stolen cards. The C$5 minimum, the
+  hourly checkout counts and Stripe Radar already cover most of this.
+- A real customer disputes a charge ("friendly fraud"). This is rarer and
+  usually for smaller amounts.
+
+## Goal
+
+Limit the money at risk for each organization until it has a payment history.
+Raise the limit automatically as purchases settle without disputes. Let
+operators set any organization's limit by hand.
+
+A customer must not be able to raise their own limit just by spending quickly.
+Only purchases that are old enough to have been disputed count towards a
+higher limit.
+
+## Decisions so far
+
+| Question | Decision |
+| --- | --- |
+| Do new organizations get tier 0 automatically? | **No, not yet.** Purchases stay off until an operator allows them (`purchases_allowed`, as today). Tiers apply on top of that. Automatic tier 0 for every verified organization comes later, after testing. |
+| Tier amounts | **Open.** The amounts below are placeholders, to be reviewed and tested. |
+| Settling period | **14 days proposed, open for feedback.** |
+| What customers see | **Only their current limit** and how much of it is left. The rules for reaching a higher limit are not shown. |
+| Radar early fraud warnings | **Alert operators only.** No automatic suspension or refund. |
+
+## Options considered
+
+| | Approach | Fraud protection | Customer experience | Effort |
+| --- | --- | --- | --- | --- |
+| A | A per-purchase maximum for each tier, nothing else. | Weak. A customer can start several checkouts in a row. | Good. | Small. |
+| **B (proposed)** | Tiers with a per-purchase maximum and a total over a rolling window. Automatic promotion based on settled purchases. Operator overrides. | Strong. Limits the money at risk per organization. | Good for small customers. Large customers need an operator override or have to wait. | Medium. |
+| C | B, plus a daily cap on how fast new organizations can spend purchased credits. | Strongest. Early fraud warnings would usually arrive before the credits are spent. | Worse. | Large. It changes the funds gate that every inference call goes through. |
+| D | Fully manual: an operator raises every limit. | Strong. | Poor, and does not scale. | Small. |
+
+This plan proposes B. C can be added later if fraud gets through B.
+
+## Design
+
+### Tiers
+
+Placeholder amounts in CAD, to be reviewed:
+
+| Tier | Reached when settled purchases are at least | Per purchase | Total in the window |
+| --- | --- | --- | --- |
+| 0 | (starting tier) | $50 | $100 |
+| 1 | $50 | $200 | $500 |
+| 2 | $300 | $500 | $2,000 |
+| 3 | $1,500 | $2,000 | $10,000 |
+
+An operator override can set any amounts (see below).
+
+Amounts are in credits (before the service fee and tax), the same unit as the
+`credits` on `nr_stripe_checkouts`.
+
+### Settled purchases (used for promotion)
+
+The credits of every purchase credited at least *S* days ago (proposed:
+*S* = 14), minus the credits its refunds removed (`credits_granted` −
+`credits_reversed` on `nr_stripe_payments`). A disputed purchase never counts,
+even after the dispute is won. Operator grants and free credits never count.
+
+The age is taken from `nr_stripe_payments.created_at`, which is when the
+purchase was credited. That is usually a few seconds after payment.
+
+### The window total (used to limit purchases)
+
+A checkout is refused if either of these is true:
+
+- The amount is above the organization's per-purchase maximum.
+- The amount, plus the credits of the organization's purchases in the last *W*
+  days (proposed: *W* = 30), plus the credits of its checkout sessions that are
+  still open, is above the organization's window total.
+
+Rules for the count:
+
+- Purchases count at their full `credits_granted`. A refund does not free up
+  room in the window.
+- Open sessions are rows in `nr_stripe_checkouts` with no `fulfilled_at` and
+  an `expires_at` in the future. Without this, someone could open several
+  sessions that each fit in the remaining room and then pay all of them.
+- The count runs after `lock_checkouts`, like the hourly limits, so it is
+  exact on PostgreSQL. On SQLite it is approximate, as the hourly limits are
+  today.
+- *W* must be at least *S*. Then the window total of tier 0 is the most a new
+  organization can buy before any of its purchases settle.
+
+### Working out the tier
+
+The tier is worked out each time it is needed: when a checkout starts, for
+`/me/config`, and for the operator read. It is read from
+`nr_stripe_payments`, filtered by organization. Nothing stores the current
+tier, so there is no stored value to fall out of date, and no cron.
+
+An organization is held at tier 0, and is not promoted, while any of its
+purchases is disputed (`nr_stripe_payments.disputed`). It stays there after a
+lost dispute, until an operator sets an override. Today a dispute already
+removes the credits and suspends the organization (`apply_dispute` in
+`purchases.py`). That does not change.
+
+### Configuration
+
+- **The tier ladder:** a default in code. `NORTHROUTER_PURCHASE_TIERS` can
+  replace it with JSON, checked at startup in `settings.py`, like the other
+  billing settings. Changing it needs a restart.
+- **`NORTHROUTER_PURCHASE_SETTLE_DAYS`** (*S*, default 14) and
+  **`NORTHROUTER_PURCHASE_WINDOW_DAYS`** (*W*, default 30), with a startup
+  check that *W* ≥ *S*.
+- **Startup checks:** every per-purchase maximum is at or below
+  `NORTHROUTER_MAX_GRANT`, as `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` must be
+  today. Tiers rise in both amounts. The ladder replaces
+  `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` as the per-purchase maximum. To be
+  decided in review: keep that variable as an overall ceiling, or remove it.
+- `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD` and the presets stay as they are.
+
+### Operator overrides
+
+All these routes use the service token or master key, like
+`PUT /orgs/{id}/purchases`:
+
+- `GET /orgs/{id}/purchase-limits`: the automatic tier and why the
+  organization has it (settled credits, any disputes), the override if there
+  is one, the limits in force, the window used and left, and the history of
+  overrides.
+- `PUT /orgs/{id}/purchase-limits`: set an override. The body gives either a
+  `tier` or explicit `per_purchase_max` and `window_max`, an optional
+  `expires_at`, and a required `reason`. The override replaces the automatic
+  tier until it expires or is removed, so an operator can raise a limit (for
+  example, a known customer on day one) or lower it (pin at tier 0).
+- `DELETE /orgs/{id}/purchase-limits`: remove the override and go back to the
+  automatic tier. Needs a `reason`.
+- `PUT /orgs/{id}/purchases` stays the on/off switch, unchanged.
+
+Storage, in migration `nr_0012_purchase_limits`:
+
+- `nr_orgs` gets nullable columns for the active override: tier or amounts,
+  and expiry.
+- A new table `nr_purchase_limit_events` records every override set or
+  removed: values, reason, principal and time. It follows `nr_status_events`.
+
+Curl examples go in `overlays/README.md`. There is no operator UI.
+
+### What customers see
+
+`/me/config`:
+
+- `max_purchase` becomes specific to the organization: the smaller of the
+  per-purchase maximum and the room left in the window. The Dashboard's
+  `AddCreditsDialog.razor` already reads it.
+- A new `purchase_limit` object gives `window_days`, `window_max`,
+  `window_used`, `window_remaining` and `room_frees_at`. `room_frees_at` is the
+  date the oldest purchase in the window leaves it.
+- A new `purchase_blocked_reason` value, `limit_reached`, applies when the
+  room left is below the minimum purchase.
+- Tier names and promotion rules are not returned.
+
+Dashboard:
+
+- Presets above `max_purchase` are greyed out.
+- One sentence states the limit. For example: "Your organization can add up
+  to $100 every 30 days. You can add $50 more now, and more from 12 January."
+  The general line "Limits rise as your account builds history" may be added.
+  No amounts or dates for promotion are shown.
+- A "Request a higher limit" action calls a new `POST
+  /me/purchase-limit-requests` (owners and admins, rate-limited). It sends an
+  operator alert through the existing outbox, with the organization, the
+  person, the current limits and an optional note.
+- Credits already bought can always be spent. These limits only affect buying.
+
+The checkout route refuses a purchase over the limit with `422` and a sentence
+like the one above. The dialog already shows Otari's sentence as it is.
+
+### Operator alerts
+
+These all use the existing alert outbox (`notifications.py`) and
+`NORTHROUTER_OPERATOR_ALERT_EMAILS`. None of them changes an organization's
+status or limits.
+
+- **Radar early fraud warning** (`radar.early_fraud_warning.created`). This
+  is a new webhook event, and it is added to the README's event list. The
+  alert gives the organization, the purchase, the fraud type, how many of the
+  purchase's credits are still unspent, and what to consider: suspend, refund
+  in the Stripe Dashboard, or lower the limit. These warnings usually arrive
+  days or weeks before the dispute.
+- **Card used by another organization.** When a purchase is credited, the
+  overlay stores its card fingerprint (new column on `nr_stripe_payments`,
+  read from the payment's charge). It alerts when that card has paid for
+  another organization that has a dispute or an early fraud warning. Stripe
+  Checkout cannot refuse the card before payment without Radar for Fraud
+  Teams, so this is an alert after the fact. It is the main way to notice one
+  person using many organizations.
+- **Limit increase requested**, from the Dashboard action above.
+- **Window limit reached** (optional). Sent once per organization per window.
+  During testing, it shows operators which customers to raise by hand.
+
+## Phases
+
+Each phase is a draft PR, tested locally on SQLite and PostgreSQL 17.
+
+1. **Limits in otari.** Settings and startup checks, working out the tier, the
+   checkout check (including open sessions), `/me/config` changes, the
+   operator routes, the migration and README. Tests include two checkouts at
+   once on PostgreSQL, and an override that expires.
+2. **Dashboard.** The limit sentence, greyed-out presets, the `limit_reached`
+   reason, and the request action with its route.
+3. **Fraud alerts.** Early fraud warnings, card fingerprints and the
+   cross-organization alert, and optionally the limit-reached alert.
+4. **Later, after testing:** automatic tier 0 for every verified organization
+   (a setting that changes the default of `purchases_allowed`), and an email
+   to the customer when their limit rises.
+
+## Open questions for review
+
+1. **Tier amounts.** Are the placeholders close? They depend on inference
+   margins and on how much a typical customer buys in a month.
+2. **Settling period *S*.** 14 days is proposed. A shorter period lets
+   customers climb faster but gives disputes less time to arrive. Most
+   card-fraud disputes arrive within a few weeks, but a cardholder can dispute
+   for up to 120 days.
+3. **Window length *W*.** 30 days is proposed. It must be at least *S*.
+4. **`NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`.** Keep it as an overall ceiling
+   above the tiers, or remove it?
+5. **After a lost dispute.** Proposed: the organization stays at tier 0 until
+   an operator sets an override. Is that right, or should an operator
+   reactivating the organization also reset its limit?
+6. **Usage as a signal.** Should promotion also require the organization to
+   have spent some of its credits, not only bought them? This would make it
+   harder to buy, wait and then move up a tier, at the cost of one more query.
