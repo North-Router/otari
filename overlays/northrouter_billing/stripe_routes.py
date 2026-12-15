@@ -43,6 +43,7 @@ from northrouter_billing.purchases import (
     FulfilOutcome,
     PurchaseRefused,
     apply_dispute,
+    apply_early_fraud_warning,
     apply_refund,
     create_checkout,
     fulfil_session,
@@ -213,7 +214,7 @@ async def confirm_checkout_session(
     if checkout is None or org is None or checkout.org_id != org.id or checkout.livemode != settings.stripe_livemode:
         raise HTTPException(status_code=404, detail="Purchase not found")
     try:
-        session = await stripe.get(f"/v1/checkout/sessions/{session_id}")
+        session = await stripe.get(f"/v1/checkout/sessions/{session_id}", _WITH_CHARGE)
     except StripeError as exc:
         if exc.is_not_found:
             # Stripe reached and answered: this key's account has no such session.
@@ -427,6 +428,10 @@ def verify_signature(payload: bytes, header: str | None, secrets: tuple[str, ...
         raise SignatureError("no signature matches")
 
 
+# A session read with its charge, which carries the card's fingerprint.
+_WITH_CHARGE = {"expand": ["payment_intent.latest_charge"]}
+
+
 def _event_time(event: Mapping[str, Any]) -> datetime:
     created = event.get("created")
     return datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
@@ -448,7 +453,7 @@ async def handle_event(
         return "ignored", "event has no object"
 
     if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
-        session = await client.get(f"/v1/checkout/sessions/{obj_id}")
+        session = await client.get(f"/v1/checkout/sessions/{obj_id}", _WITH_CHARGE)
         outcome = await fulfil_session(db, settings, session)
         if outcome.status == "paid":
             return "applied", "credited" if outcome.granted else "already credited"
@@ -477,6 +482,9 @@ async def handle_event(
             effective_at=_event_time(event),
         )
         return "applied", detail
+    if event_type == "radar.early_fraud_warning.created":
+        warning = await client.get(f"/v1/radar/early_fraud_warnings/{obj_id}")
+        return "applied", await apply_early_fraud_warning(db, client, settings, warning)
     return "ignored", "event type not handled"
 
 

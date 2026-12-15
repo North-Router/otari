@@ -431,12 +431,20 @@ class NrStripePayment(BillingBase):
     dispute_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     """When the payment was first disputed. Unlike ``disputed`` it stays set when a dispute is won,
     so a disputed purchase never counts towards a higher purchase limit."""
+    card_fingerprint: Mapped[str | None] = mapped_column(String(255))
+    """Stripe's fingerprint of the card that paid: the same card has the same fingerprint in every
+    organization, so an operator is told when a card tied to fraud pays for another one."""
+    early_fraud_warning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When Radar first sent an early fraud warning for the payment. It changes no status or limit."""
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
 
-    __table_args__ = (Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),
+        Index("ix_nr_stripe_payments_card_fingerprint", "card_fingerprint"),
+    )
 
 
 class NrNotification(BillingBase):

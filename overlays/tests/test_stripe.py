@@ -78,6 +78,7 @@ class FakeStripe:
         self.charges: dict[str, dict[str, Any]] = {}
         self.refunds: dict[str, dict[str, Any]] = {}
         self.disputes: dict[str, dict[str, Any]] = {}
+        self.warnings: dict[str, dict[str, Any]] = {}
         self.requests: list[httpx.Request] = []
         self.forms: list[dict[str, str]] = []
         self.idempotent: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
@@ -156,6 +157,10 @@ class FakeStripe:
             if "charge" in query:
                 rows = [row for row in rows if row["charge"] == query["charge"]]
             return self._list(rows, query)
+        if method == "GET" and parts[:2] == ["v1", "charges"] and len(parts) == 3:
+            return self.charges.get(parts[2])
+        if method == "GET" and parts[:3] == ["v1", "radar", "early_fraud_warnings"] and len(parts) == 4:
+            return self.warnings.get(parts[3])
         if method == "GET" and parts[:2] == ["v1", "disputes"] and len(parts) == 3:
             return self.disputes.get(parts[2])
         if method == "GET" and path == "/v1/disputes":
@@ -224,18 +229,23 @@ class FakeStripe:
         self.sessions[session_id] = session
         return session
 
-    def pay(self, session_id: str, *, tax: int = 0) -> dict[str, Any]:
-        """The customer pays: the session completes with a payment, charge, invoice and receipt."""
+    def pay(self, session_id: str, *, tax: int = 0, card: str | None = None) -> dict[str, Any]:
+        """The customer pays: the session completes with a payment, charge, invoice and receipt.
+
+        ``card`` is the card's fingerprint; by default each payment uses a card of its own.
+        """
         session = self.sessions[session_id]
         payment_intent = self._id("pi")
+        charge_id = self._id("ch")
         charge = {
-            "id": self._id("ch"),
+            "id": charge_id,
             "object": "charge",
             "payment_intent": payment_intent,
             "amount": session["amount_subtotal"] + tax,
             "amount_refunded": 0,
             "disputed": False,
             "receipt_url": f"https://pay.stripe.com/receipts/{payment_intent}",
+            "payment_method_details": {"type": "card", "card": {"fingerprint": card or f"fp_{charge_id}"}},
         }
         self.charges[charge["id"]] = charge
         session.update(
@@ -291,6 +301,21 @@ class FakeStripe:
         }
         self.disputes[dispute["id"]] = dispute
         return dispute
+
+    def early_fraud_warning(self, session_id: str, *, fraud_type: str = "stolen_card") -> dict[str, Any]:
+        charge = self.charge_for(session_id)
+        warning = {
+            "id": self._id("issfr"),
+            "object": "radar.early_fraud_warning",
+            "livemode": self.livemode,
+            "actionable": True,
+            "charge": charge["id"],
+            "payment_intent": charge["payment_intent"],
+            "fraud_type": fraud_type,
+            "created": next(self._clock),
+        }
+        self.warnings[warning["id"]] = warning
+        return warning
 
     def reinstate(self, dispute: dict[str, Any]) -> None:
         dispute["balance_transactions"].append({"amount": dispute["amount"], "created": next(self._clock)})

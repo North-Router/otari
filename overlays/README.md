@@ -71,7 +71,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
-| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, a Radar early fraud warning, a card tied to fraud paying for another organization, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX` | Stripe Tax on every purchase. Defaults on; switch it off only in a sandbox whose Stripe Tax is not set up. |
 | `NORTHROUTER_STRIPE_INVOICE_CREATION` | A Stripe invoice for every purchase, which Stripe bills for. Defaults off: the customer still gets Stripe's receipt, and `/me/config` reports `invoices_enabled: false` so the dashboard hides the invoice links. |
 | `NORTHROUTER_STRIPE_FEE_PERCENT`, `NORTHROUTER_STRIPE_FEE_FIXED_CAD` | What the [service fee](#the-service-fee) assumes Stripe keeps from a payment: a percentage of the total, tax included, 0 to 20, and a fixed amount in CAD, 0 to 5, to the cent. Default `4.2` and `0.37` (the C$0.30 card fee plus C$0.07 for Radar). Set both to 0 for no fee. |
@@ -675,6 +675,37 @@ it, and logged. `PUT /orgs/{id}/purchases` stays the on/off switch. Migration
 `dispute_opened_at`, which it sets for purchases still marked disputed; a
 dispute won before it ran cannot be told apart and counts again.
 
+### Fraud alerts
+
+These alerts go to `NORTHROUTER_OPERATOR_ALERT_EMAILS` through the mail outbox.
+None of them changes an organization's status or limit: they say what to look
+at, and the operator decides.
+
+| Alert | Sent when | Says |
+| --- | --- | --- |
+| Radar warned that a purchase may be fraudulent | Stripe sends `radar.early_fraud_warning.created` for a credit purchase. Once per warning. | The organization and its status, the purchase, the fraud type, whether it can still be refunded to avoid a dispute, the purchase's credits still unspent (at most), and the other organizations the same card paid for. |
+| A card tied to fraud paid for another organization | A purchase is credited with a card that paid for another organization's purchase that was disputed or had an early fraud warning. Once per purchase. | The new purchase and its credits still unspent, and the earlier purchases with that card. |
+
+The fraud alerts suggest suspending the organization (`POST
+/orgs/{id}/status`), refunding the purchase in the Stripe Dashboard (a refund
+before a dispute avoids the dispute fee, and takes the refunded credits back),
+or lowering its limit (`PUT /orgs/{id}/purchase-limits`). A dispute's own alert
+also lists the other organizations its card paid for. Early fraud warnings
+usually arrive days or weeks before a dispute.
+
+Purchased credits join the organization's general balance, so what is left of
+one purchase is not recorded. "Still unspent" is an upper bound: the lesser of
+what the purchase added, net of refunds, and the balance.
+
+The card is recognised by Stripe's card fingerprint, which is the same for a
+card in every organization. It is read from the payment's charge when the
+purchase is credited and stored in `nr_stripe_payments.card_fingerprint`. A
+purchase credited before migration `nr_0013_fraud_alerts` has none until a
+dispute or warning arrives for it, when it is read from the charge. Stripe
+Checkout cannot refuse a card before payment without Radar for Fraud Teams, so
+a card tied to fraud is reported after it has paid. The migration also adds
+`early_fraud_warning_at`, when the first warning arrived.
+
 ### Webhook
 
 Register `https://api.northrouter.ca/api/v1/nr/billing/stripe/webhook` in the
@@ -684,6 +715,7 @@ it, subscribed to:
 - `checkout.session.completed`, `checkout.session.async_payment_succeeded`
 - `refund.created`, `refund.updated`, `refund.failed`, `charge.refunded`
 - `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`
+- `radar.early_fraud_warning.created`
 
 Each event is verified against the signing secret (five-minute tolerance), then
 recorded in `nr_stripe_events` and applied in one transaction. A repeat of an
@@ -699,6 +731,7 @@ from Stripe rather than trusting the event body, so events may arrive in any ord
 | Refund failed or cancelled | Restores what that refund removed. |
 | Dispute funds withdrawn | Removes the disputed share and suspends the organization. An organization an operator already suspended keeps the operator's suspension. |
 | Dispute funds reinstated | Restores those credits. Lifts the suspension only when a dispute imposed it and none of the organization's other purchases is still disputed. An operator's suspension stays. A lost dispute keeps its purchase disputed, so after one an operator reactivates the organization. |
+| Radar early fraud warning created | Records the warning on its purchase and [alerts the operator](#fraud-alerts). Changes nothing else. |
 
 Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
 in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
@@ -784,7 +817,7 @@ skipped if the organization topped up in the meantime.
 | Credits added | A Stripe purchase credited | Owners and admins |
 | Low balance | A charge takes the balance to or below the organization's threshold | Owners and admins |
 | Credits exhausted | A charge takes the balance below `NORTHROUTER_MIN_AVAILABLE`, where calls are refused | Owners and admins |
-| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
+| Operator alert | A paid purchase not credited, a dispute withdrawing funds, a Radar early fraud warning, a card tied to fraud paying for another organization, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
 
 Customer mail goes to the organization's active owners and admins with a
 verified address, read when the mail is sent, less anyone who turned that kind

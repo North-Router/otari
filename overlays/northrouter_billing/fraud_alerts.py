@@ -1,0 +1,193 @@
+"""Operator alerts about possible card fraud.
+
+None of these alerts changes an organization's status or purchase limit; they tell an
+operator what to look at. They go through the alert outbox, in the caller's transaction.
+
+- A Radar early fraud warning on a purchase.
+- A card already tied to a dispute or an early fraud warning paying for another
+  organization, which is how one person using several organizations shows.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from northrouter_billing import notifications
+from northrouter_billing.models import NrOrg, NrStripePayment
+from northrouter_billing.purchase_limits import dollars
+from northrouter_billing.stripe_client import StripeClient, object_id
+
+logger = logging.getLogger(__name__)
+
+# How many other purchases with the same card an alert lists.
+SAME_CARD_LISTED = 20
+
+_FLAGGED = or_(NrStripePayment.dispute_opened_at.is_not(None), NrStripePayment.early_fraud_warning_at.is_not(None))
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def charge_fingerprint(charge: Any) -> str | None:
+    """The card fingerprint of a charge, or ``None`` for a charge not paid by card."""
+    card = _mapping(_mapping(_mapping(charge).get("payment_method_details")).get("card"))
+    fingerprint = card.get("fingerprint")
+    return fingerprint[:255] if isinstance(fingerprint, str) and fingerprint else None
+
+
+def session_fingerprint(session: Mapping[str, Any]) -> str | None:
+    """The card fingerprint of a Checkout Session read with ``payment_intent.latest_charge`` expanded."""
+    return charge_fingerprint(_mapping(session.get("payment_intent")).get("latest_charge"))
+
+
+async def remember_card(client: StripeClient, payment: NrStripePayment, charge: Any) -> None:
+    """Fill in the card of a payment credited without it, from its charge (an id or the charge itself)."""
+    if payment.card_fingerprint is not None:
+        return
+    if not isinstance(charge, Mapping):
+        charge_id = object_id(charge)
+        if charge_id is None:
+            return
+        charge = await client.get(f"/v1/charges/{charge_id}")
+    payment.card_fingerprint = charge_fingerprint(charge)
+
+
+def unspent_at_most(payment: NrStripePayment, org: NrOrg) -> Decimal:
+    """An upper bound on the purchase's credits still unspent.
+
+    Purchased credits join the organization's general balance, so what is left of one
+    purchase is not recorded: it is at most what the purchase added, net of reversals,
+    and at most the balance.
+    """
+    net = Decimal(payment.credits_granted) - Decimal(payment.credits_reversed)
+    return max(Decimal("0"), min(net, Decimal(org.balance)))
+
+
+async def same_card_elsewhere(
+    db: AsyncSession, payment: NrStripePayment, *, flagged_only: bool = False
+) -> list[tuple[NrStripePayment, NrOrg]]:
+    """Other organizations' purchases paid by the payment's card, oldest first."""
+    if payment.card_fingerprint is None:
+        return []
+    query = (
+        select(NrStripePayment, NrOrg)
+        .join(NrOrg, NrOrg.id == NrStripePayment.org_id)
+        .where(
+            NrStripePayment.card_fingerprint == payment.card_fingerprint,
+            NrStripePayment.org_id != payment.org_id,
+            NrStripePayment.livemode.is_(payment.livemode),
+        )
+        .order_by(NrStripePayment.created_at)
+        .limit(SAME_CARD_LISTED)
+    )
+    if flagged_only:
+        query = query.where(_FLAGGED)
+    return [(row, org) for row, org in (await db.execute(query)).all()]
+
+
+def _day(value: datetime | None) -> str:
+    return value.date().isoformat() if value is not None else "unknown"
+
+
+def _flags(payment: NrStripePayment) -> str:
+    flags = []
+    if payment.dispute_opened_at is not None:
+        flags.append(f"disputed {_day(payment.dispute_opened_at)}")
+    if payment.early_fraud_warning_at is not None:
+        flags.append(f"early fraud warning {_day(payment.early_fraud_warning_at)}")
+    return f" ({', '.join(flags)})" if flags else ""
+
+
+def _purchase_line(payment: NrStripePayment, org: NrOrg) -> str:
+    return (
+        f"- Organization {org.otari_org_id}: {dollars(Decimal(payment.credits_granted))} on "
+        f"{_day(payment.created_at)}, PaymentIntent {payment.payment_intent_id}, "
+        f"organization {org.status}{_flags(payment)}"
+    )
+
+
+async def same_card_lines(db: AsyncSession, payment: NrStripePayment) -> list[str]:
+    """Lines for an alert about a payment: the other organizations its card paid for, if any."""
+    if payment.card_fingerprint is None:
+        return ["", "The card that paid is not known, so other organizations it paid for cannot be listed."]
+    others = await same_card_elsewhere(db, payment)
+    if not others:
+        return ["", "This card has not paid for any other organization."]
+    return [
+        "",
+        "The same card also paid for these organizations' purchases:",
+        *(_purchase_line(row, org) for row, org in others),
+    ]
+
+
+async def alert_card_reused(db: AsyncSession, payment: NrStripePayment, org: NrOrg) -> bool:
+    """Alert when a card tied to a dispute or early fraud warning pays for another organization."""
+    flagged = await same_card_elsewhere(db, payment, flagged_only=True)
+    if not flagged:
+        return False
+    logger.warning(
+        "Stripe payment %s on organization %s used a card tied to fraud on another organization",
+        payment.payment_intent_id,
+        org.otari_org_id,
+    )
+    return await notifications.alert_operator(
+        db,
+        key=f"card-reused:{payment.checkout_session_id}",
+        title="A card tied to fraud paid for another organization",
+        lines=[
+            f"Organization: {org.otari_org_id}",
+            f"Purchase: {dollars(Decimal(payment.credits_granted))} of credits, "
+            f"PaymentIntent {payment.payment_intent_id}",
+            f"Credits from it still unspent: at most {dollars(unspent_at_most(payment, org))}",
+            "",
+            "The same card paid for these purchases, which were disputed or had an early fraud warning:",
+            *(_purchase_line(row, other) for row, other in flagged),
+            "",
+            *_actions(org),
+        ],
+    )
+
+
+async def alert_early_fraud_warning(
+    db: AsyncSession, payment: NrStripePayment, org: NrOrg, warning: Mapping[str, Any]
+) -> bool:
+    """Tell the operator Radar warned that a purchase may be fraudulent, once per warning."""
+    warning_id = object_id(warning) or "unknown"
+    fraud_type = str(warning.get("fraud_type") or "unknown")
+    actionable = warning.get("actionable")
+    return await notifications.alert_operator(
+        db,
+        key=f"early-fraud-warning:{warning_id}",
+        title="Radar warned that a purchase may be fraudulent",
+        lines=[
+            f"Early fraud warning: {warning_id}",
+            f"Fraud type: {fraud_type}",
+            f"Can still be refunded to avoid a dispute: {'yes' if actionable else 'no'}",
+            f"Organization: {org.otari_org_id} ({org.status})",
+            f"Purchase: {dollars(Decimal(payment.credits_granted))} of credits on {_day(payment.created_at)}, "
+            f"PaymentIntent {payment.payment_intent_id}",
+            f"Credits from it still unspent: at most {dollars(unspent_at_most(payment, org))}",
+            *await same_card_lines(db, payment),
+            "",
+            "These warnings usually arrive days or weeks before a dispute. Nothing has been changed.",
+            *_actions(org),
+        ],
+    )
+
+
+def _actions(org: NrOrg) -> Sequence[str]:
+    return (
+        "Consider:",
+        f"- Suspending the organization: POST /orgs/{org.otari_org_id}/status",
+        "- Refunding the purchase in the Stripe Dashboard. A refund before a dispute avoids the dispute fee,",
+        "  and takes the refunded share of the credits back automatically.",
+        f"- Lowering its purchase limit: PUT /orgs/{org.otari_org_id}/purchase-limits",
+    )

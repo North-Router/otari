@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
-from northrouter_billing import notifications
+from northrouter_billing import fraud_alerts, notifications
 from northrouter_billing.adapter import NorthRouterBillingAdapter, _utc, insert_if_absent, lock_org
 from northrouter_billing.grants import GrantRejected, apply_grant, apply_status
 from northrouter_billing.models import (
@@ -569,8 +569,9 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
         await _alert_not_credited(db, session, exc.detail)
         return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
+    fingerprint = fraud_alerts.session_fingerprint(session)
     # Recorded only once the credits are in, so a refund or dispute never reverses credits never granted.
-    await insert_if_absent(
+    recorded = await insert_if_absent(
         db,
         NrStripePayment,
         {
@@ -585,6 +586,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
             "currency": "CAD",
             "livemode": settings.stripe_livemode,
             "disputed": False,
+            "card_fingerprint": fingerprint,
             "created_at": datetime.now(UTC),
             "updated_at": datetime.now(UTC),
         },
@@ -594,6 +596,12 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     if checkout is not None and checkout.fulfilled_at is None:
         checkout.fulfilled_at = datetime.now(UTC)
     await db.refresh(org)
+    payment = await db.get(NrStripePayment, session_id)
+    if payment is not None and payment.card_fingerprint is None and fingerprint is not None:
+        # Credited earlier from a session read without its charge.
+        payment.card_fingerprint = fingerprint
+    if recorded and payment is not None:
+        await _alert_after_purchase(db, settings, org, payment)
     if result["granted"]:
         logger.info("Stripe checkout %s credited %s to organization %s", session_id, credits, organization_id)
         await notifications.enqueue(
@@ -604,6 +612,13 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
             payload={"credits": str(credits), "balance": str(_money(org.balance)), "checkout_session": session_id},
         )
     return FulfilOutcome("paid", credits=credits, balance_after=_money(org.balance), granted=bool(result["granted"]))
+
+
+async def _alert_after_purchase(
+    db: AsyncSession, settings: BillingSettings, org: NrOrg, payment: NrStripePayment
+) -> None:
+    """The operator alerts a newly credited purchase can raise: a card tied to fraud."""
+    await fraud_alerts.alert_card_reused(db, payment, org)
 
 
 # What an operator alert about a paid, uncredited purchase tells the operator to do.
@@ -645,7 +660,10 @@ async def payment_for(
     payment = await db.scalar(select(NrStripePayment).where(NrStripePayment.payment_intent_id == payment_intent))
     if payment is not None:
         return payment
-    found = await client.get("/v1/checkout/sessions", {"payment_intent": payment_intent, "limit": 1})
+    found = await client.get(
+        "/v1/checkout/sessions",
+        {"payment_intent": payment_intent, "limit": 1, "expand": ["data.payment_intent.latest_charge"]},
+    )
     sessions = found.get("data") if isinstance(found.get("data"), list) else []
     if not sessions or not is_ours(sessions[0]):
         return None
@@ -835,6 +853,7 @@ async def apply_dispute(
         else:
             suspended = "yes" if applied else "no, a newer status decision stands"
         if withdrawn:
+            await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
             await notifications.alert_operator(
                 db,
                 key=f"dispute:{dispute_id}:withdrawn",
@@ -850,6 +869,7 @@ async def apply_dispute(
                     "Respond to the dispute in the Stripe Dashboard. If it is won, the credits are restored and",
                     "the suspension lifted automatically. If it is lost, the organization stays suspended until",
                     "an operator reactivates it.",
+                    *await fraud_alerts.same_card_lines(db, payment),
                 ],
             )
         logger.error(
@@ -894,3 +914,35 @@ async def apply_dispute(
         )
     logger.info("Stripe dispute %s on organization %s: funds reinstated", dispute_id, org.otari_org_id)
     return "credits restored"
+
+
+async def apply_early_fraud_warning(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, warning: Mapping[str, Any]
+) -> str:
+    """Record a Radar early fraud warning on its purchase and alert the operator. Nothing else changes."""
+    payment_intent = object_id(warning.get("payment_intent"))
+    charge: Any = warning.get("charge")
+    if payment_intent is None and object_id(charge) is not None:
+        # Older API versions name only the charge.
+        charge = await client.get(f"/v1/charges/{object_id(charge)}")
+        payment_intent = object_id(charge.get("payment_intent"))
+    if payment_intent is None:
+        return "warning is not tied to a payment"
+    payment = await payment_for(db, client, settings, payment_intent)
+    if payment is None:
+        return "warning is not for a North Router credit purchase"
+    org = await _locked_payment(db, payment)
+    await fraud_alerts.remember_card(client, payment, charge)
+    if payment.early_fraud_warning_at is None:
+        created = warning.get("created")
+        payment.early_fraud_warning_at = (
+            datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
+        )
+    await fraud_alerts.alert_early_fraud_warning(db, payment, org, warning)
+    logger.error(
+        "Radar early fraud warning %s on organization %s, PaymentIntent %s",
+        object_id(warning),
+        org.otari_org_id,
+        payment_intent,
+    )
+    return "operator alerted"
