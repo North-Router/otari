@@ -145,9 +145,12 @@ removes the credits and suspends the organization (`apply_dispute` in
   `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` as the per-purchase maximum. To be
   decided in review: keep that variable as an overall ceiling, or remove it.
 - `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD` and the presets stay as they are.
-  The default presets are $10, $25 and $100, so a tier 0 organization can use
-  only the $10 preset. Production should set `NORTHROUTER_STRIPE_PRESETS_CAD`
-  to amounts that suit the tiers, for example $10, $20 and $50.
+  The presets are the same for every organization, and the ones an
+  organization is not eligible for are greyed out (see "One-click amounts"
+  below). With the default presets ($10, $25 and $100), a tier 0 organization
+  sees $25 and $100 greyed out. Production may still set
+  `NORTHROUTER_STRIPE_PRESETS_CAD` to amounts that suit the tiers, for example
+  $10, $20 and $50, so a new organization has more than one amount to choose.
 
 ### Operator overrides
 
@@ -192,7 +195,8 @@ Curl examples go in `overlays/README.md`. There is no operator UI.
 
 Dashboard:
 
-- Presets above `max_purchase` are greyed out.
+- One-click amounts the organization is not eligible for are greyed out.
+  The rules are in "One-click amounts" below.
 - One sentence states the limit. For example: "Your organization can add up
   to $40 every 30 days. You can add $20 more now, and more from 12 January."
   The general line "Limits rise as your account builds history" may be added.
@@ -202,6 +206,39 @@ Dashboard:
   operator alert through the existing outbox, with the organization, the
   person, the current limits and an optional note.
 - Credits already bought can always be spent. These limits only affect buying.
+
+#### One-click amounts
+
+The dialog shows the same presets to every organization. Each one is either
+available or greyed out:
+
+- A preset is available when it is at or below `max_purchase` from
+  `/me/config`. That is the smaller of the per-purchase maximum and the room
+  left in the window, so a preset is greyed out for either reason.
+- A greyed-out preset stays visible, in its usual place, so the customer can
+  see the amount exists. It has the `disabled` attribute and a muted style,
+  and it cannot be selected. Its accessible label says it is not available,
+  for example "$100, not available for your organization yet".
+- When any preset is greyed out, the limit sentence is shown under the
+  buttons, with the "Request a higher limit" action next to it. The sentence
+  does not say what it takes to make the amount available.
+- Today the dialog selects the middle preset when it opens
+  (`OnInitialized` in `AddCreditsDialog.razor`), which is $25 by default. It
+  must select an available preset instead: the middle preset if it is
+  available, otherwise the largest available one. If no preset is available,
+  it opens on "Other".
+- "Other" stays available while `max_purchase` is at or above the minimum
+  purchase. Its field accepts amounts up to `max_purchase`, and its error
+  message gives that amount, as it does today.
+- When the room left is below the minimum purchase
+  (`purchase_blocked_reason` is `limit_reached`), every preset and "Other" is
+  greyed out, and the dialog shows the limit sentence with the date room
+  frees up.
+- The Dashboard works out availability by comparing each preset with
+  `max_purchase`, which `/me/config` already returns. No new field is needed.
+- Greying out only changes what the dialog shows. The checkout route still
+  checks every amount against the limits, so an old dialog or a direct API
+  call gets the `422` described below.
 
 The checkout route refuses a purchase over the limit with `422` and a sentence
 like the one above. The dialog already shows Otari's sentence as it is.
