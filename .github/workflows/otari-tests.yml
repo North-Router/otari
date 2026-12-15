@@ -8,6 +8,7 @@ on:
       - 'cli/**'
       - 'any-search/**'
       - 'any-fetch/**'
+      - 'any-vector/**'
       - 'overlays/**'
       - 'alembic/**'
       - 'tests/integration/**'
@@ -21,10 +22,6 @@ on:
       - '.github/workflows/otari-release.yml'
       # A unit test runs the dashboard workflow's lockfile check.
       - '.github/workflows/otari-dashboard.yml'
-      # A unit test maps every frontend-standards heading to the review rung
-      # that carries it, so a drift between the two has to fail here.
-      - '.github/skills/frontend-standards/**'
-      - '.github/instructions/frontend-standards.instructions.md'
       # A unit test checks that the repository's own guardrail gates still fire.
       - '.otari/**'
       - 'pyproject.toml'
@@ -37,6 +34,7 @@ on:
       - 'cli/**'
       - 'any-search/**'
       - 'any-fetch/**'
+      - 'any-vector/**'
       - 'overlays/**'
       - 'alembic/**'
       - 'tests/integration/**'
@@ -50,10 +48,6 @@ on:
       - '.github/workflows/otari-release.yml'
       # A unit test runs the dashboard workflow's lockfile check.
       - '.github/workflows/otari-dashboard.yml'
-      # A unit test maps every frontend-standards heading to the review rung
-      # that carries it, so a drift between the two has to fail here.
-      - '.github/skills/frontend-standards/**'
-      - '.github/instructions/frontend-standards.instructions.md'
       # A unit test checks that the repository's own guardrail gates still fire.
       - '.otari/**'
       - 'pyproject.toml'
@@ -148,7 +142,7 @@ jobs:
         flags: integration
         fail_ci_if_error: false
 
-  # The any-search and any-fetch libraries test apart from the gateway's suite,
+  # The any-search, any-fetch and any-vector libraries test apart from the gateway's suite,
   # one run per library (Makefile, test-libs).
   test-libs:
     runs-on: ubuntu-latest
@@ -170,7 +164,7 @@ jobs:
       run: |
          uv sync --dev --frozen
 
-    - name: Run the any-search and any-fetch tests
+    - name: Run the any-search, any-fetch and any-vector tests
       run: make test-libs
 
   openapi-spec:

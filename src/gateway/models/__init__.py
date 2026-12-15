@@ -33,4 +33,5 @@ from gateway.models import (  # noqa: F401
     update_check,
     usage,
     users,
+    vector_stores,
 )
