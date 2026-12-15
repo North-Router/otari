@@ -135,7 +135,7 @@ class PurchaseLimit:
         if self.reached(minimum):
             text = "Your organization has reached its purchase limit for now."
             if self.room_frees_at is not None:
-                text += f" You can add more from {_date(self.room_frees_at)}."
+                text += f" You can add more starting {_date(self.room_frees_at)}."
             return text
         return f"Your organization can add up to {dollars(self.max_purchase)} more for now."
 
@@ -150,7 +150,8 @@ def dollars(value: Decimal) -> str:
 
 
 def _date(value: datetime) -> str:
-    return f"{value.day} {value:%B %Y}"
+    """``Jan 9, 2027``, as the dashboard writes dates."""
+    return f"{value:%b} {value.day}, {value.year}"
 
 
 def automatic_tier(tiers: tuple[PurchaseTier, ...], settled: Decimal, *, held: bool) -> int:

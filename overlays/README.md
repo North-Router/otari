@@ -616,7 +616,7 @@ dashboard shows as it is, and no call reaches Stripe:
 | --- | --- |
 | Above the per-purchase maximum | This amount is above your organization's current purchase limit. |
 | Above the room left in the window | Your organization can add up to $5 more for now. |
-| Less than the minimum purchase left | Your organization has reached its purchase limit for now. You can add more from 9 January 2027. |
+| Less than the minimum purchase left | Your organization has reached its purchase limit for now. You can add more starting Jan 9, 2027. |
 
 `/me/config` gives the organization's own limit once it is allowed to buy.
 `max_purchase` is the smaller of the per-purchase maximum and the room left in

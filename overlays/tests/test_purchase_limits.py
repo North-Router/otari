@@ -261,7 +261,7 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         reached = await _try_buy(client, "5")
         assert reached.status_code == 422
         assert reached.json()["detail"].startswith("Your organization has reached its purchase limit for now.")
-        assert " You can add more from " in reached.json()["detail"]
+        assert " You can add more starting " in reached.json()["detail"]
     assert len(fake.posts("/v1/checkout/sessions")) == 3
 
 
