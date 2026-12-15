@@ -135,7 +135,7 @@ class PurchaseLimit:
         if self.reached(minimum):
             text = "Your organization has reached its purchase limit for now."
             if self.room_frees_at is not None:
-                text += f" You can add more starting {_date(self.room_frees_at)}."
+                text += f" You can add more credits starting {_date(self.room_frees_at)}."
             return text
         return f"Your organization can add up to {dollars(self.max_purchase)} more for now."
 
