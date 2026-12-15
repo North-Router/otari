@@ -137,7 +137,7 @@ def test_a_ladder_can_be_replaced_with_json() -> None:
             "NORTHROUTER_PURCHASE_TIERS": json.dumps(
                 [
                     {"settled": "0", "per_purchase": "10", "window": "50"},
-                    {"settled": 100, "per_purchase": "25.50", "window": "300"},
+                    {"settled": "100.50", "per_purchase": "25", "window": "300"},
                 ]
             ),
             "NORTHROUTER_PURCHASE_SETTLE_DAYS": "7",
@@ -146,7 +146,7 @@ def test_a_ladder_can_be_replaced_with_json() -> None:
     )
     assert settings.purchase_tiers == (
         PurchaseTier(Decimal("0"), Decimal("10"), Decimal("50")),
-        PurchaseTier(Decimal("100"), Decimal("25.50"), Decimal("300")),
+        PurchaseTier(Decimal("100.50"), Decimal("25"), Decimal("300")),
     )
     assert (settings.purchase_settle_days, settings.purchase_window_days) == (7, 7)
 
@@ -164,6 +164,7 @@ def _ladder(*tiers: tuple[str, str, str]) -> str:
         _ladder(("5", "20", "40")),
         _ladder(("0", "50", "40")),
         _ladder(("0", "20.001", "40")),
+        _ladder(("0", "20.50", "40")),
         _ladder(("0", "NaN", "40")),
         '[{"settled": "0", "per_purchase": "20", "window": "40", "extra": 1}]',
         _ladder(("0", "20", "40"), ("0", "20", "40")),
@@ -177,6 +178,7 @@ def _ladder(*tiers: tuple[str, str, str]) -> str:
         "first_not_zero",
         "per_purchase_above_window",
         "below_a_cent",
+        "cents_in_a_limit",
         "not_finite",
         "unknown_key",
         "settled_does_not_rise",
@@ -485,7 +487,7 @@ async def test_an_override_stops_applying_when_it_expires(limits_on: None, db: A
         ({"per_purchase_max": "501", "window_max": "1000", "reason": "above ceiling"}, "between 5.00 and 500.00"),
         ({"per_purchase_max": "4", "window_max": "1000", "reason": "below minimum"}, "between 5.00 and 500.00"),
         ({"per_purchase_max": "50", "window_max": "40", "reason": "window"}, "window_max must not be below"),
-        ({"per_purchase_max": "50.001", "window_max": "100", "reason": "cents"}, "to the cent"),
+        ({"per_purchase_max": "50.50", "window_max": "100", "reason": "cents"}, "whole number of credits"),
         ({"tier": 1, "expires_at": "2020-01-01T00:00:00Z", "reason": "past"}, "expires_at must be in the future"),
         ({"tier": 1, "reason": "   "}, "reason must not be blank"),
     ],

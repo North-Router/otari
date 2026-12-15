@@ -66,7 +66,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe is not configured, fails, or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
 | `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. Purchases are whole numbers of credits, so the presets and both bounds are whole dollars. The maximum is a ceiling above every organization's [purchase limit](#purchase-limits), an operator's override included. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
-| `NORTHROUTER_PURCHASE_TIERS` | The [purchase limit](#purchase-limits) ladder, as JSON: `[{"settled": "0", "per_purchase": "20", "window": "40"}, ...]`, up to 10 tiers, amounts in credits to the cent. The first tier starts at `settled` 0; each later tier needs more settled purchases and allows at least as much; `per_purchase` is never above `window`. With purchases enabled, the first tier's `per_purchase` must not be below the minimum purchase. Unset, the default ladder below applies. Changing it needs a restart. |
+| `NORTHROUTER_PURCHASE_TIERS` | The [purchase limit](#purchase-limits) ladder, as JSON: `[{"settled": "0", "per_purchase": "20", "window": "40"}, ...]`, up to 10 tiers, amounts in credits: `settled` to the cent, `per_purchase` and `window` in whole dollars. The first tier starts at `settled` 0; each later tier needs more settled purchases and allows at least as much; `per_purchase` is never above `window`. With purchases enabled, the first tier's `per_purchase` must not be below the minimum purchase. Unset, the default ladder below applies. Changing it needs a restart. |
 | `NORTHROUTER_PURCHASE_SETTLE_DAYS`, `NORTHROUTER_PURCHASE_WINDOW_DAYS` | How old a purchase must be to count towards a higher tier, and the rolling window an organization's purchases are totalled over. 1 to 365; default 14 and 30. The window must not be shorter than the settling period. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
@@ -664,7 +664,7 @@ curl -X DELETE "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
 ```
 
 A `tier` override follows the ladder as configured, and reads a tier the
-ladder no longer has as its top tier. Explicit amounts need `per_purchase_max`
+ladder no longer has as its top tier. Explicit amounts are whole dollars, with `per_purchase_max`
 between the minimum purchase and `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`, and
 `window_max` at least that. An expired override stays visible (`active:
 false`) until it is replaced or removed, and the automatic tier applies. An

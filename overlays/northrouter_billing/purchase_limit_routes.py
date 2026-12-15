@@ -28,7 +28,6 @@ purchase_limit_router = APIRouter(prefix="/nr/billing", tags=["NorthRouter billi
 logger = logging.getLogger(__name__)
 
 HISTORY_LIMIT = 50
-_CENT = Decimal("0.01")
 
 
 class PurchaseLimitOverrideRequest(BaseModel):
@@ -51,13 +50,14 @@ class PurchaseLimitRemoveRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
-def _cents(raw: str, name: str) -> Decimal:
+def _whole_dollars(raw: str, name: str) -> Decimal:
     try:
         amount = Decimal(raw.strip())
     except InvalidOperation as exc:
-        raise HTTPException(status_code=422, detail=f"{name} must be an amount of credits, to the cent") from exc
-    if not amount.is_finite() or amount != amount.quantize(_CENT) or amount > MONEY_MAX:
-        raise HTTPException(status_code=422, detail=f"{name} must be an amount of credits, to the cent")
+        raise HTTPException(status_code=422, detail=f"{name} must be a whole number of credits") from exc
+    # Purchases are whole numbers of credits, so a limit with cents could never be bought up to.
+    if not amount.is_finite() or amount != amount.to_integral_value() or amount > MONEY_MAX:
+        raise HTTPException(status_code=422, detail=f"{name} must be a whole number of credits")
     return _money(amount)
 
 
@@ -80,8 +80,8 @@ def _checked_override(
     if body.tier is not None:
         return body.tier, None, None
     assert body.per_purchase_max is not None and body.window_max is not None
-    per_purchase = _cents(body.per_purchase_max, "per_purchase_max")
-    window = _cents(body.window_max, "window_max")
+    per_purchase = _whole_dollars(body.per_purchase_max, "per_purchase_max")
+    window = _whole_dollars(body.window_max, "window_max")
     # NORTHROUTER_STRIPE_MAX_PURCHASE_CAD is the ceiling for every organization, so more would never apply.
     if not settings.purchase_min <= per_purchase <= settings.purchase_max:
         raise HTTPException(

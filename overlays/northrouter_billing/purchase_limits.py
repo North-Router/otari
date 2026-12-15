@@ -19,7 +19,7 @@ no value to fall out of date and no cron. Nothing here commits.
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
 from sqlalchemy import func, select
@@ -96,8 +96,11 @@ class PurchaseLimit:
 
     @property
     def max_purchase(self) -> Decimal:
-        """The most the next checkout may buy: the per-purchase maximum or the room left, whichever is smaller."""
-        return min(self.per_purchase_max, self.window_remaining)
+        """The most the next checkout may buy: the per-purchase maximum or the room left, whichever is smaller.
+
+        Rounded down to whole credits, which is all a checkout can buy.
+        """
+        return _money(min(self.per_purchase_max, self.window_remaining).to_integral_value(rounding=ROUND_FLOOR))
 
     def customer_view(self, minimum: Decimal) -> dict[str, Any]:
         """What ``/me/config`` shows: the limit in force and the room left, never the tier or how to reach the next."""
