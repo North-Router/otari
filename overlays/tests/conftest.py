@@ -128,6 +128,7 @@ def default_billing_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NORTHROUTER_PURCHASE_TIERS",
         "NORTHROUTER_PURCHASE_SETTLE_DAYS",
         "NORTHROUTER_PURCHASE_WINDOW_DAYS",
+        "NORTHROUTER_PURCHASE_LIMIT_ALERTS",
         "OTARI_DEPLOYMENT_PAID_JOBS",
     ):
         monkeypatch.delenv(name, raising=False)

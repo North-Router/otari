@@ -147,6 +147,8 @@ class BillingSettings:
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
     """The low-balance threshold, in credits, of an organization that has not set its own."""
     operator_alert_emails: tuple[str, ...] = ()
+    purchase_limit_alerts: bool = True
+    """Alert the operator when a purchase fills an organization's window, once per window period."""
     """Where billing alerts for the operator go: payments not credited, disputes, drift, FX fallback, stale rates."""
 
     @property
@@ -181,7 +183,8 @@ class BillingSettings:
             f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r}, "
             f"stripe_fee_percent={self.stripe_fee_percent}, stripe_fee_fixed={self.stripe_fee_fixed}, "
             f"low_balance_default={self.low_balance_default}, "
-            f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>)"
+            f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>, "
+            f"purchase_limit_alerts={self.purchase_limit_alerts})"
         )
 
 
@@ -504,6 +507,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         stripe_tax_code=tax_code,
         low_balance_default=low_balance_default,
         operator_alert_emails=alert_emails,
+        purchase_limit_alerts=_flag(env, "NORTHROUTER_PURCHASE_LIMIT_ALERTS", True),
     )
 
 

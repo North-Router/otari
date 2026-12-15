@@ -1,7 +1,7 @@
-"""Operator alerts about possible card fraud.
+"""Operator alerts about possible card fraud and full purchase windows.
 
-Radar early fraud warnings, and a card tied to fraud paying for another organization.
-None of them changes a status or a limit.
+Radar early fraud warnings, a card tied to fraud paying for another organization, and a
+purchase filling an organization's window. None of them changes a status or a limit.
 """
 
 from __future__ import annotations
@@ -26,7 +26,10 @@ from test_stripe import (
     stripe_on,  # noqa: F401 - the fixture purchases_on and limits_on build on
 )
 
+from conftest import SERVICE_TOKEN, configure_from_environment
+from northrouter_billing.fraud_alerts import window_period
 from northrouter_billing.models import NrNotification, NrOrg, NrStripeEvent, NrStripePayment
+from northrouter_billing.settings import load_settings
 
 
 @pytest.fixture
@@ -37,6 +40,13 @@ def fake() -> FakeStripe:
 @pytest.fixture
 def purchases_on(stripe_on: None) -> None:  # noqa: F811 - the imported fixture
     """Purchases on, as ``stripe_on`` has them: limits as good as off."""
+
+
+@pytest.fixture
+def limits_on(purchases_on: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Purchases on with the default tier ladder: $20 per purchase and $40 per 30 days at first."""
+    monkeypatch.delenv("NORTHROUTER_PURCHASE_TIERS")
+    configure_from_environment()
 
 
 async def _purchase(
@@ -229,3 +239,60 @@ async def test_a_payment_credited_without_its_card_gets_it_from_the_dispute(
         await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute))
     assert (await _payment(db, session_id)).card_fingerprint == "fp_late"
     assert any(request.url.path == f"/v1/charges/{dispute['charge']}" for request in fake.requests)
+
+
+# A full purchase window
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_that_fills_the_window_alerts_the_operator_once(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        for amount in ("20", "15"):
+            session_id = (await _buy(client, amount))["id"]
+            fake.pay(session_id)
+            await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+        assert await _alerts(db) == {}, "$5 is still left, the minimum purchase"
+        session_id = (await _buy(client, "5"))["id"]
+        fake.pay(session_id)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+    org = await _org(db, org_id)
+    alerts = await _alerts(db)
+    period = window_period(datetime.now(UTC), 30)
+    assert set(alerts) == {f"limit-reached:{org.id}:{period}"}
+    lines = alerts[f"limit-reached:{org.id}:{period}"]
+    assert "Limit: tier 0, $20 per purchase and $40 per 30 days" in lines
+    assert "Bought in the last 30 days: $40" in lines
+    assert f"PUT /orgs/{org_id}/purchase-limits" in lines
+
+
+@pytest.mark.asyncio
+async def test_limit_alerts_can_be_turned_off(
+    limits_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_PURCHASE_LIMIT_ALERTS", "false")
+    configure_from_environment()
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        for amount in ("20", "20"):
+            session_id = (await _buy(client, amount))["id"]
+            fake.pay(session_id)
+            await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+    assert await _alerts(db) == {}
+
+
+def test_limit_alerts_are_on_by_default() -> None:
+    base = {"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN}
+    assert load_settings(base).purchase_limit_alerts is True
+    assert load_settings({**base, "NORTHROUTER_PURCHASE_LIMIT_ALERTS": "false"}).purchase_limit_alerts is False
+
+
+def test_window_periods_are_whole_runs_of_window_days() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    days = [datetime.fromordinal(start.toordinal() + offset).replace(tzinfo=UTC) for offset in range(61)]
+    periods = [window_period(day, 30) for day in days]
+    assert len(set(periods)) in (2, 3) and periods == sorted(periods)
+    assert all(periods.count(period) <= 30 for period in set(periods))

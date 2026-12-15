@@ -617,8 +617,13 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
 async def _alert_after_purchase(
     db: AsyncSession, settings: BillingSettings, org: NrOrg, payment: NrStripePayment
 ) -> None:
-    """The operator alerts a newly credited purchase can raise: a card tied to fraud."""
+    """The operator alerts a newly credited purchase can raise: a card tied to fraud, a full window."""
     await fraud_alerts.alert_card_reused(db, payment, org)
+    if settings.purchase_limit_alerts:
+        now = datetime.now(UTC)
+        limit = await purchase_limit(db, settings, org, now)
+        if limit.reached(settings.purchase_min):
+            await fraud_alerts.alert_limit_reached(db, org, limit, now)
 
 
 # What an operator alert about a paid, uncredited purchase tells the operator to do.

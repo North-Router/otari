@@ -1,4 +1,4 @@
-"""Operator alerts about possible card fraud.
+"""Operator alerts about possible card fraud and about purchase limits.
 
 None of these alerts changes an organization's status or purchase limit; they tell an
 operator what to look at. They go through the alert outbox, in the caller's transaction.
@@ -6,6 +6,8 @@ operator what to look at. They go through the alert outbox, in the caller's tran
 - A Radar early fraud warning on a purchase.
 - A card already tied to a dispute or an early fraud warning paying for another
   organization, which is how one person using several organizations shows.
+- A purchase filling an organization's purchase window, at most once per organization
+  per window period, so an operator can raise a customer's limit by hand.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from northrouter_billing import notifications
 from northrouter_billing.models import NrOrg, NrStripePayment
-from northrouter_billing.purchase_limits import dollars
+from northrouter_billing.purchase_limits import PurchaseLimit, dollars
 from northrouter_billing.stripe_client import StripeClient, object_id
 
 logger = logging.getLogger(__name__)
@@ -190,4 +192,34 @@ def _actions(org: NrOrg) -> Sequence[str]:
         "- Refunding the purchase in the Stripe Dashboard. A refund before a dispute avoids the dispute fee,",
         "  and takes the refunded share of the credits back automatically.",
         f"- Lowering its purchase limit: PUT /orgs/{org.otari_org_id}/purchase-limits",
+    )
+
+
+def window_period(now: datetime, window_days: int) -> int:
+    """Which window period ``now`` is in: limit alerts are sent at most once per organization per period."""
+    return now.toordinal() // window_days
+
+
+async def alert_limit_reached(db: AsyncSession, org: NrOrg, limit: PurchaseLimit, now: datetime) -> bool:
+    """Tell the operator a purchase filled an organization's window, at most once per window period."""
+    if limit.override is not None and limit.override.applies(now):
+        tier = "an operator's override"
+    else:
+        tier = f"tier {limit.automatic_tier}"
+    return await notifications.alert_operator(
+        db,
+        key=f"limit-reached:{org.id}:{window_period(now, limit.window_days)}",
+        title="An organization reached its purchase limit",
+        lines=[
+            f"Organization: {org.otari_org_id}",
+            f"Limit: {tier}, {dollars(limit.per_purchase_max)} per purchase and "
+            f"{dollars(limit.window_max)} per {limit.window_days} days",
+            f"Bought in the last {limit.window_days} days: {dollars(limit.window_used)}",
+            f"Settled purchases: {dollars(limit.settled)}",
+            f"More can be bought from: {limit.room_frees_at.isoformat() if limit.room_frees_at else 'unknown'}",
+            "",
+            "To let this customer buy more now, set an override with a reason:",
+            f"PUT /orgs/{org.otari_org_id}/purchase-limits",
+            "Set NORTHROUTER_PURCHASE_LIMIT_ALERTS=false to stop these alerts.",
+        ],
     )
