@@ -3,13 +3,14 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Never
 
-from sqlalchemy import Update, case, select, update
+from sqlalchemy import Update, case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.models.api_keys import APIKey, DisabledReason
 from gateway.repositories.base_repository import BaseRepository
+from gateway.repositories.tenancy.workspace_repository import join_to_organization, organization_group_column
 from gateway.types.key_scope import KeyScopeSet
 
 _NAMES_BATCH = 10_000
@@ -69,6 +70,21 @@ class ApiKeyRepository(BaseRepository[APIKey, Never, Never]):
         """Return the ID of the workspace that owns a key, or None when no key has that ID."""
         result = await self.db.execute(select(APIKey.workspace_id).where(APIKey.id == key_id))
         return result.scalar_one_or_none()
+
+    async def count_by_organization(self, organization_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, int]:
+        """Count keys, in any state, for the given organizations in one query. An organization with none is absent.
+
+        A key's organization is its workspace's, as ``GET /api/v1/keys`` reads it.
+        """
+        if not organization_ids:
+            return {}
+        organization_id = organization_group_column()
+        result = await self.db.execute(
+            join_to_organization(select(organization_id, func.count()).select_from(APIKey), APIKey.workspace_id)
+            .where(organization_id.in_(organization_ids))
+            .group_by(organization_id)
+        )
+        return {organization: count for organization, count in result.all()}
 
     async def revoke_by_hash(self, key_hash: str) -> None:
         """Possession of a key grants revocation of that credential only, and no caller can undo it."""
