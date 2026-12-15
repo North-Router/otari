@@ -1,7 +1,25 @@
 # Purchase limits by account history
 
-Status: proposal for review. No code yet. File paths are in
+Status: phases 1 to 3 are built. This is the plan as it was reviewed. The
+overlay's README describes what was built: [Purchase
+limits](../README.md#purchase-limits) and [Fraud
+alerts](../README.md#fraud-alerts). File paths are in
 `overlays/northrouter_billing/` unless they say otherwise.
+
+Where the build differs from the plan:
+
+- **Whole credits.** Credits are sold in whole units, so the Stripe receipt
+  shows how many were bought. Presets, the purchase bounds, the tier amounts
+  and override amounts are whole dollars.
+- **`NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`** stays as a ceiling above every
+  tier (open question 4).
+- **"Request a higher limit"** is not built: there is no
+  `POST /me/purchase-limit-requests` and no "limit increase requested" alert.
+- **The limit-reached alert** is built, on by default, and turned off with
+  `NORTHROUTER_PURCHASE_LIMIT_ALERTS=false`.
+- **The Dashboard's sentences** are "New organizations start with a lower
+  purchase limit. Larger amounts unlock as your account builds history." and,
+  when the limit is reached, "You can add more credits starting Jan 9, 2027."
 
 ## Problem
 

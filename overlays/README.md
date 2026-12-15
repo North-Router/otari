@@ -580,8 +580,9 @@ has a payment history. North Router pays the upstream providers as soon as
 inference runs, and a stolen card's dispute arrives weeks later, so the limits
 bound what one account can buy and spend before its first dispute could
 arrive. A customer cannot raise their own limit by buying quickly: only
-purchases old enough to have been disputed count. The plan behind this is in
-[`docs/purchase-limits-plan.md`](docs/purchase-limits-plan.md).
+purchases old enough to have been disputed count. The design, the options
+considered and the open questions are in the [purchase limits
+plan](docs/purchase-limits-plan.md).
 
 Each tier gives two limits: the most one checkout may buy, and the most the
 organization may buy in the last `NORTHROUTER_PURCHASE_WINDOW_DAYS`. The
@@ -680,7 +681,8 @@ dispute won before it ran cannot be told apart and counts again.
 
 These alerts go to `NORTHROUTER_OPERATOR_ALERT_EMAILS` through the mail outbox.
 None of them changes an organization's status or limit: they say what to look
-at, and the operator decides.
+at, and the operator decides. Why they are alerts only is in the [purchase
+limits plan](docs/purchase-limits-plan.md#operator-alerts).
 
 | Alert | Sent when | Says |
 | --- | --- | --- |
