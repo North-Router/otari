@@ -609,15 +609,19 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
   checkout, `/me/config` and operator read, so there is no cron.
 - Credits already bought can always be spent. The limits only affect buying.
 
-A checkout above the limit is refused with `422` and a sentence the dashboard
-shows as it is: "This purchase is above your organization's limit of $20 per
-purchase. Your organization can add up to $40 every 30 days, and up to $20 in
-one purchase." No call reaches Stripe.
+A checkout above the limit is refused with `422` and a short sentence the
+dashboard shows as it is, and no call reaches Stripe:
+
+| Refused because | `detail` |
+| --- | --- |
+| Above the per-purchase maximum | This amount is above your organization's current purchase limit. |
+| Above the room left in the window | Your organization can add up to $5 more for now. |
+| Less than the minimum purchase left | Your organization has reached its purchase limit for now. You can add more from 9 January 2027. |
 
 `/me/config` gives the organization's own limit once it is allowed to buy.
 `max_purchase` is the smaller of the per-purchase maximum and the room left in
 the window, so the dashboard greys out any preset above it, and
-`purchase_limit` gives `sentence`, `window_days`, `per_purchase_max`,
+`purchase_limit` gives `window_days`, `per_purchase_max`,
 `window_max`, `window_used`, `window_remaining` and `room_frees_at` (when the
 oldest purchase or open checkout in the window stops counting). When the room
 left is below the minimum purchase, `purchase_blocked_reason` is

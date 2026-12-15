@@ -232,12 +232,11 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         limit = config["purchase_limit"]
         assert limit["window_days"] == 30
         assert (limit["per_purchase_max"], limit["window_max"], limit["window_used"]) == ("20.00", "40.00", "0.00")
-        assert limit["sentence"] == "Your organization can add up to $40 every 30 days, and up to $20 in one purchase."
         assert "tier" not in json.dumps(limit), "customers see their limit, never the tier"
 
         above = await _try_buy(client, "25")
         assert above.status_code == 422
-        assert "above your organization's limit of $20 per purchase" in above.json()["detail"]
+        assert above.json()["detail"] == "This amount is above your organization's current purchase limit."
         assert not fake.posts("/v1/checkout/sessions"), "a refused purchase never reaches Stripe"
 
         first = await _buy(client, "20")
@@ -253,14 +252,16 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         assert frees == datetime.fromisoformat(first["expires_at"])
         refused = await _try_buy(client, "10")
         assert refused.status_code == 422
-        assert refused.json()["detail"].startswith("This purchase is above what your organization can add now.")
-        assert "You can add $5 more now, and more from" in refused.json()["detail"]
+        assert refused.json()["detail"] == "Your organization can add up to $5 more for now."
         await _buy(client, "5")
 
         config = await _config(client)
         assert config["can_purchase"] is False and config["purchase_blocked_reason"] == "limit_reached"
         assert config["purchase_limit"]["window_remaining"] == "0.00"
-        assert "It has reached that limit for now, and more from" in config["purchase_limit"]["sentence"]
+        reached = await _try_buy(client, "5")
+        assert reached.status_code == 422
+        assert reached.json()["detail"].startswith("Your organization has reached its purchase limit for now.")
+        assert " You can add more from " in reached.json()["detail"]
     assert len(fake.posts("/v1/checkout/sessions")) == 3
 
 

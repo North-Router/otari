@@ -102,7 +102,6 @@ class PurchaseLimit:
     def customer_view(self, minimum: Decimal) -> dict[str, Any]:
         """What ``/me/config`` shows: the limit in force and the room left, never the tier or how to reach the next."""
         return {
-            "sentence": self.sentence(minimum),
             "window_days": self.window_days,
             "per_purchase_max": f"{self.per_purchase_max:.2f}",
             "window_max": f"{self.window_max:.2f}",
@@ -129,21 +128,16 @@ class PurchaseLimit:
         """Whether the room left is below the smallest purchase, so nothing can be bought until room frees up."""
         return self.max_purchase < minimum
 
-    def sentence(self, minimum: Decimal) -> str:
-        """The limit as the dashboard and a refused checkout state it. It never says how to reach a higher one."""
-        text = f"Your organization can add up to {dollars(self.window_max)} every {self.window_days} days"
-        if self.per_purchase_max < self.window_max:
-            text += f", and up to {dollars(self.per_purchase_max)} in one purchase"
-        text += "."
-        if self.window_used <= 0:
-            return text
+    def refusal(self, amount: Decimal, minimum: Decimal) -> str:
+        """Why a checkout of ``amount`` is refused, kept short. It never says how to reach a higher limit."""
+        if amount > self.per_purchase_max:
+            return "This amount is above your organization's current purchase limit."
         if self.reached(minimum):
-            text += " It has reached that limit for now"
-        else:
-            text += f" You can add {dollars(self.window_remaining)} more now"
-        if self.room_frees_at is not None:
-            text += f", and more from {_date(self.room_frees_at)}"
-        return text + "."
+            text = "Your organization has reached its purchase limit for now."
+            if self.room_frees_at is not None:
+                text += f" You can add more from {_date(self.room_frees_at)}."
+            return text
+        return f"Your organization can add up to {dollars(self.max_purchase)} more for now."
 
 
 def _amount(value: Decimal | None) -> str | None:

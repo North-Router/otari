@@ -38,7 +38,7 @@ from northrouter_billing.models import (
     NrStripePayment,
     _money,
 )
-from northrouter_billing.purchase_limits import dollars, purchase_limit
+from northrouter_billing.purchase_limits import purchase_limit
 from northrouter_billing.settings import BillingSettings
 from northrouter_billing.stripe_client import StripeClient, StripeError, object_id
 
@@ -217,11 +217,7 @@ async def check_purchase_limit(
     limit = await purchase_limit(db, settings, org, now)
     if amount <= limit.max_purchase:
         return
-    if amount > limit.per_purchase_max:
-        detail = f"This purchase is above your organization's limit of {dollars(limit.per_purchase_max)} per purchase."
-    else:
-        detail = "This purchase is above what your organization can add now."
-    raise PurchaseRefused(422, f"{detail} {limit.sentence(settings.purchase_min)}")
+    raise PurchaseRefused(422, limit.refusal(amount, settings.purchase_min))
 
 
 async def customer_for(
