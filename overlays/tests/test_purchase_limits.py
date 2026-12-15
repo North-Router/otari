@@ -1,0 +1,541 @@
+"""Purchase limits by account history: the tier ladder, the rolling window, promotion, and operator overrides.
+
+Uses the default ladder (placeholders): tier 0 allows 20 per purchase and 40 in the
+window, tier 1 needs 20 settled and allows 80 and 200, tier 2 needs 120 and allows 200
+and 800, tier 3 needs 600 and allows 800 and 4,000. The deployment ceiling
+(``NORTHROUTER_STRIPE_MAX_PURCHASE_CAD``) defaults to 500.
+"""
+
+import asyncio
+import json
+import time
+import uuid
+from contextlib import aclosing
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_stripe import (
+    BASE,
+    SERVICE,
+    FakeStripe,
+    _buy,
+    _client,
+    _deliver,
+    _owner,
+    _paid_purchase,
+    _session_token,
+    _signed_in,
+    stripe_on,  # noqa: F401 - a fixture limits_on builds on
+)
+
+from conftest import SERVICE_TOKEN, configure_from_environment
+from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
+from northrouter_billing.adapter import NorthRouterBillingAdapter
+from northrouter_billing.models import NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
+from northrouter_billing.purchase_limits import automatic_tier
+from northrouter_billing.settings import DEFAULT_PURCHASE_TIERS, PurchaseTier, current_settings, load_settings
+
+SECRET_KEY = "sk_test_fake0123456789"
+WEBHOOK_SECRET = "whsec_test_current_0123456789"
+PURCHASES = {
+    "NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN,
+    "NORTHROUTER_STRIPE_SECRET_KEY": SECRET_KEY,
+    "NORTHROUTER_STRIPE_WEBHOOK_SECRET": WEBHOOK_SECRET,
+    "NORTHROUTER_STRIPE_PURCHASES_ENABLED": "true",
+}
+
+
+@pytest.fixture
+def limits_on(stripe_on: None, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811 - the imported fixture
+    """Purchases on, as ``stripe_on`` has them, with the default tier ladder."""
+    monkeypatch.delenv("NORTHROUTER_PURCHASE_TIERS")
+    configure_from_environment()
+
+
+@pytest.fixture
+def fake() -> FakeStripe:
+    return FakeStripe()
+
+
+async def _org_row(db: AsyncSession, org_id: uuid.UUID) -> NrOrg:
+    org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id).execution_options(populate_existing=True))
+    assert org is not None
+    return org
+
+
+async def _payment(
+    db: AsyncSession,
+    org_id: uuid.UUID,
+    credits: str,
+    *,
+    days_ago: float,
+    reversed_credits: str = "0",
+    disputed: bool = False,
+    dispute_opened: bool = False,
+) -> None:
+    """A credited purchase made ``days_ago``, written directly so its age can be chosen."""
+    org = await _org_row(db, org_id)
+    at = datetime.now(UTC) - timedelta(days=days_ago)
+    suffix = uuid.uuid4().hex[:12]
+    db.add(
+        NrStripePayment(
+            checkout_session_id=f"cs_test_{suffix}",
+            payment_intent_id=f"pi_test_{suffix}",
+            org_id=org.id,
+            credits_granted=Decimal(credits),
+            credits_reversed=Decimal(reversed_credits),
+            amount_total_minor=int(Decimal(credits) * 100),
+            amount_subtotal_minor=int(Decimal(credits) * 100),
+            currency="CAD",
+            livemode=False,
+            disputed=disputed,
+            dispute_opened_at=at if dispute_opened or disputed else None,
+            created_at=at,
+            updated_at=at,
+        )
+    )
+    await db.commit()
+
+
+async def _config(client: httpx.AsyncClient) -> dict[str, Any]:
+    response = await client.get(f"{BASE}/me/config")
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+async def _try_buy(client: httpx.AsyncClient, amount: str, key: str | None = None) -> httpx.Response:
+    return await client.post(
+        f"{BASE}/me/checkout-sessions", json={"amount_cad": amount, "idempotency_key": key or uuid.uuid4().hex}
+    )
+
+
+# Settings
+
+
+def test_the_default_ladder_and_periods() -> None:
+    settings = load_settings(PURCHASES)
+    assert settings.purchase_tiers == DEFAULT_PURCHASE_TIERS
+    assert [(tier.settled, tier.per_purchase, tier.window) for tier in settings.purchase_tiers] == [
+        (Decimal("0"), Decimal("20"), Decimal("40")),
+        (Decimal("20"), Decimal("80"), Decimal("200")),
+        (Decimal("120"), Decimal("200"), Decimal("800")),
+        (Decimal("600"), Decimal("800"), Decimal("4000")),
+    ]
+    assert (settings.purchase_settle_days, settings.purchase_window_days) == (14, 30)
+    assert "purchase_tiers=4" in repr(settings)
+
+
+def test_a_ladder_can_be_replaced_with_json() -> None:
+    settings = load_settings(
+        {
+            **PURCHASES,
+            "NORTHROUTER_PURCHASE_TIERS": json.dumps(
+                [
+                    {"settled": "0", "per_purchase": "10", "window": "50"},
+                    {"settled": 100, "per_purchase": "25.50", "window": "300"},
+                ]
+            ),
+            "NORTHROUTER_PURCHASE_SETTLE_DAYS": "7",
+            "NORTHROUTER_PURCHASE_WINDOW_DAYS": "7",
+        }
+    )
+    assert settings.purchase_tiers == (
+        PurchaseTier(Decimal("0"), Decimal("10"), Decimal("50")),
+        PurchaseTier(Decimal("100"), Decimal("25.50"), Decimal("300")),
+    )
+    assert (settings.purchase_settle_days, settings.purchase_window_days) == (7, 7)
+
+
+def _ladder(*tiers: tuple[str, str, str]) -> str:
+    return json.dumps([{"settled": a, "per_purchase": b, "window": c} for a, b, c in tiers])
+
+
+@pytest.mark.parametrize(
+    "tiers",
+    [
+        "not json",
+        "{}",
+        "[]",
+        _ladder(("5", "20", "40")),
+        _ladder(("0", "50", "40")),
+        _ladder(("0", "20.001", "40")),
+        _ladder(("0", "NaN", "40")),
+        '[{"settled": "0", "per_purchase": "20", "window": "40", "extra": 1}]',
+        _ladder(("0", "20", "40"), ("0", "20", "40")),
+        _ladder(("0", "20", "40"), ("9", "10", "40")),
+        _ladder(("0", "20", "40"), ("9", "20", "30")),
+    ],
+    ids=[
+        "not_json",
+        "not_a_list",
+        "empty",
+        "first_not_zero",
+        "per_purchase_above_window",
+        "below_a_cent",
+        "not_finite",
+        "unknown_key",
+        "settled_does_not_rise",
+        "per_purchase_falls",
+        "window_falls",
+    ],
+)
+def test_a_ladder_that_does_not_rise_from_zero_is_refused(tiers: str) -> None:
+    with pytest.raises(ValueError, match="NORTHROUTER_PURCHASE_TIERS"):
+        load_settings({**PURCHASES, "NORTHROUTER_PURCHASE_TIERS": tiers})
+
+
+def test_the_window_must_cover_the_settling_period_and_the_first_tier_the_minimum() -> None:
+    with pytest.raises(ValueError, match="NORTHROUTER_PURCHASE_WINDOW_DAYS must not be shorter"):
+        load_settings({**PURCHASES, "NORTHROUTER_PURCHASE_SETTLE_DAYS": "14", "NORTHROUTER_PURCHASE_WINDOW_DAYS": "7"})
+    with pytest.raises(ValueError, match="NORTHROUTER_PURCHASE_SETTLE_DAYS"):
+        load_settings({**PURCHASES, "NORTHROUTER_PURCHASE_SETTLE_DAYS": "0"})
+    first_below_minimum = '[{"settled": "0", "per_purchase": "4", "window": "40"}]'
+    with pytest.raises(ValueError, match="first tier's per_purchase"):
+        load_settings({**PURCHASES, "NORTHROUTER_PURCHASE_TIERS": first_below_minimum})
+    # Without purchases the ladder's bounds do not matter, as with the purchase range.
+    assert load_settings(
+        {"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN, "NORTHROUTER_PURCHASE_TIERS": first_below_minimum}
+    ).purchase_tiers[0].per_purchase == Decimal("4")
+
+
+def test_the_automatic_tier_is_the_highest_the_settled_credits_reach_unless_held() -> None:
+    tiers = DEFAULT_PURCHASE_TIERS
+    assert [
+        automatic_tier(tiers, Decimal(value), held=False) for value in ("0", "19.99", "20", "119", "120", "600")
+    ] == [
+        0,
+        0,
+        1,
+        1,
+        2,
+        3,
+    ]
+    assert automatic_tier(tiers, Decimal("10000"), held=True) == 0
+
+
+# The window
+
+
+@pytest.mark.asyncio
+async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_count(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        config = await _config(client)
+        assert config["can_purchase"] is True and config["max_purchase"] == "20.000000"
+        limit = config["purchase_limit"]
+        assert limit["window_days"] == 30
+        assert (limit["per_purchase_max"], limit["window_max"], limit["window_used"]) == ("20.00", "40.00", "0.00")
+        assert limit["sentence"] == "Your organization can add up to $40 every 30 days, and up to $20 in one purchase."
+        assert "tier" not in json.dumps(limit), "customers see their limit, never the tier"
+
+        above = await _try_buy(client, "25")
+        assert above.status_code == 422
+        assert "above your organization's limit of $20 per purchase" in above.json()["detail"]
+        assert not fake.posts("/v1/checkout/sessions"), "a refused purchase never reaches Stripe"
+
+        first = await _buy(client, "20")
+        # The first checkout is still open and unpaid: it counts, so two more cannot fit.
+        config = await _config(client)
+        assert config["max_purchase"] == "20.000000"
+        assert config["purchase_limit"]["window_used"] == "20.00"
+        await _buy(client, "15")
+        config = await _config(client)
+        assert config["max_purchase"] == "5.000000" and config["can_purchase"] is True
+        # The first open checkout is the first to stop counting, when it expires.
+        frees = datetime.fromisoformat(config["purchase_limit"]["room_frees_at"])
+        assert frees == datetime.fromisoformat(first["expires_at"])
+        refused = await _try_buy(client, "10")
+        assert refused.status_code == 422
+        assert refused.json()["detail"].startswith("This purchase is above what your organization can add now.")
+        assert "You can add $5 more now, and more from" in refused.json()["detail"]
+        await _buy(client, "5")
+
+        config = await _config(client)
+        assert config["can_purchase"] is False and config["purchase_blocked_reason"] == "limit_reached"
+        assert config["purchase_limit"]["window_remaining"] == "0.00"
+        assert "It has reached that limit for now, and more from" in config["purchase_limit"]["sentence"]
+    assert len(fake.posts("/v1/checkout/sessions")) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_expired_checkout_frees_its_room_and_a_paid_one_keeps_it(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        abandoned = (await _buy(client, "20"))["id"]
+        paid = (await _buy(client, "20"))["id"]
+        assert (await _config(client))["purchase_blocked_reason"] == "limit_reached"
+
+        checkout = await db.get(NrStripeCheckout, abandoned, populate_existing=True)
+        assert checkout is not None
+        checkout.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db.commit()
+        fake.pay(paid)
+        assert (await client.get(f"{BASE}/me/checkout-sessions/{paid}")).json()["status"] == "paid"
+
+        config = await _config(client)
+        assert config["purchase_limit"]["window_used"] == "20.00", "the paid purchase counts, the expired one not"
+        assert config["max_purchase"] == "20.000000"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_checkout_already_started_is_not_refused_by_its_own_count(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        first = await _buy(client, "20", key="retry-key-0001")
+        await _buy(client, "20")
+        again = await _buy(client, "20", key="retry-key-0001")
+    assert again["id"] == first["id"]
+
+
+@pytest.mark.asyncio
+async def test_a_refund_does_not_free_room_in_the_window(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "40", days_ago=2, reversed_credits="40")
+    async with await _signed_in(db, owner, fake) as client:
+        config = await _config(client)
+    assert config["purchase_blocked_reason"] == "limit_reached"
+    assert config["purchase_limit"]["window_used"] == "40.00"
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_leaves_the_window_after_its_days(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "10", days_ago=31)
+    await _payment(db, org_id, "30", days_ago=29.5)
+    async with await _signed_in(db, owner, fake) as client:
+        limit = (await _config(client))["purchase_limit"]
+    # Both have settled (tier 1: 200 in the window), but only the newer one is still in the window.
+    assert limit["window_used"] == "30.00" and limit["window_remaining"] == "170.00"
+    frees = datetime.fromisoformat(limit["room_frees_at"])
+    assert timedelta(hours=11) < frees - datetime.now(UTC) < timedelta(hours=13)
+
+
+# Promotion
+
+
+@pytest.mark.asyncio
+async def test_settled_purchases_raise_the_tier_and_recent_ones_do_not(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    # 120 bought yesterday: in the window, not settled, so tier 0 and already over its window.
+    await _payment(db, org_id, "120", days_ago=1)
+    async with await _signed_in(db, owner, fake) as client:
+        config = await _config(client)
+        assert config["purchase_blocked_reason"] == "limit_reached"
+        assert config["purchase_limit"]["per_purchase_max"] == "20.00"
+
+        # 20 bought 15 days ago has settled: tier 1 (80 per purchase, 200 in the window).
+        await _payment(db, org_id, "20", days_ago=15)
+        config = await _config(client)
+        limit = config["purchase_limit"]
+        assert (limit["per_purchase_max"], limit["window_max"], limit["window_used"]) == ("80.00", "200.00", "140.00")
+        assert config["max_purchase"] == "60.000000"
+        assert (await _try_buy(client, "60")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_refunds_count_against_settled_purchases(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "20", days_ago=40, reversed_credits="5")
+    async with await _signed_in(db, owner, fake) as client:
+        limit = (await _config(client))["purchase_limit"]
+        assert limit["per_purchase_max"] == "20.00", "15 settled is below tier 1"
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+    assert (status["automatic_tier"], status["settled_credits"]) == (0, "15.00")
+
+
+@pytest.mark.asyncio
+async def test_a_disputed_purchase_never_counts_and_an_open_dispute_holds_the_first_tier(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "200", days_ago=60)
+    # A dispute that was won: the payment is no longer disputed, but it never counts.
+    await _payment(db, org_id, "500", days_ago=60, dispute_opened=True)
+    async with await _signed_in(db, owner, fake) as client:
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["settled_credits"], status["held_by_dispute"]) == (2, "200.00", False)
+
+        # A dispute still open (or lost) holds the organization on the first tier.
+        await _payment(db, org_id, "20", days_ago=50, disputed=True)
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["held_by_dispute"]) == (0, True)
+        assert (await _config(client))["purchase_limit"]["per_purchase_max"] == "20.00"
+
+
+@pytest.mark.asyncio
+async def test_a_dispute_marks_its_payment_for_good_even_once_won(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, _owner_user, client, session_id = await _paid_purchase(db, fake, amount="20")
+    dispute = fake.dispute(session_id)
+    async with aclosing(client):
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute, created=int(time.time()) - 60))
+        payment = await db.get(NrStripePayment, session_id, populate_existing=True)
+        assert payment is not None and payment.disputed and payment.dispute_opened_at is not None
+        opened = payment.dispute_opened_at
+        await _deliver(client, fake.event("charge.dispute.funds_reinstated", dispute))
+    payment = await db.get(NrStripePayment, session_id, populate_existing=True)
+    assert payment is not None and not payment.disputed
+    assert payment.dispute_opened_at == opened
+
+
+# Operator overrides
+
+
+@pytest.mark.asyncio
+async def test_an_operator_can_raise_lower_and_remove_an_override(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "600", days_ago=40)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        # A dashboard session cannot change its own organization's limits, or read them this way.
+        assert (await client.put(url, json={"tier": 3, "reason": "me"})).status_code in (401, 403)
+        assert (await client.get(url)).status_code in (401, 403)
+
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["source"], status["override"]) == (3, "automatic", None)
+        # Tier 3 allows 800 per purchase; the deployment ceiling of 500 still applies.
+        assert (status["per_purchase_max"], status["window_max"]) == ("500.00", "4000.00")
+
+        pinned = await client.put(
+            url, json={"tier": 0, "reason": "Card shared with a disputed account"}, headers=SERVICE
+        )
+        assert pinned.status_code == 200, pinned.text
+        body = pinned.json()
+        assert (body["automatic_tier"], body["source"]) == (3, "override")
+        assert body["override"] == {
+            "tier": 0,
+            "per_purchase_max": None,
+            "window_max": None,
+            "expires_at": None,
+            "active": True,
+        }
+        assert (body["per_purchase_max"], body["window_max"]) == ("20.00", "40.00")
+        assert (await _config(client))["max_purchase"] == "20.000000"
+
+        raised = await client.put(
+            url,
+            json={"per_purchase_max": "300", "window_max": "10000", "reason": "Known customer, signed contract"},
+            headers=SERVICE,
+        )
+        assert raised.status_code == 200, raised.text
+        assert (raised.json()["per_purchase_max"], raised.json()["window_max"]) == ("300.00", "10000.00")
+        assert (await _try_buy(client, "300")).status_code == 200
+
+        removed = await client.request("DELETE", url, json={"reason": "Back to automatic"}, headers=SERVICE)
+        assert removed.status_code == 200, removed.text
+        body = removed.json()
+        assert (body["source"], body["override"], body["per_purchase_max"]) == ("automatic", None, "500.00")
+        assert [(event["action"], event["tier"], event["per_purchase_max"]) for event in body["history"]] == [
+            ("removed", None, None),
+            ("set", None, "300.00"),
+            ("set", 0, None),
+        ]
+        assert {event["principal"] for event in body["history"]} == {"service"}
+        assert body["history"][2]["reason"] == "Card shared with a disputed account"
+
+        # Removing again changes nothing and records nothing.
+        again = await client.request("DELETE", url, json={"reason": "again"}, headers=SERVICE)
+        assert len(again.json()["history"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_override_stops_applying_when_it_expires(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        until = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+        set_ = await client.put(url, json={"tier": 2, "expires_at": until, "reason": "Trial"}, headers=SERVICE)
+        assert set_.status_code == 200, set_.text
+        assert (await _config(client))["max_purchase"] == "200.000000"
+
+        org = await _org_row(db, org_id)
+        org.purchase_limit_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db.commit()
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert status["source"] == "automatic" and status["override"]["active"] is False
+        assert (await _config(client))["max_purchase"] == "20.000000"
+        assert (await _try_buy(client, "100")).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        ({"reason": "neither"}, "Give either tier or both"),
+        ({"tier": 1, "per_purchase_max": "50", "window_max": "100", "reason": "both"}, "not both"),
+        ({"per_purchase_max": "50", "reason": "half"}, "Give either tier or both"),
+        ({"tier": 4, "reason": "no such tier"}, "tier must be between 0 and 3"),
+        ({"per_purchase_max": "501", "window_max": "1000", "reason": "above ceiling"}, "between 5.00 and 500.00"),
+        ({"per_purchase_max": "4", "window_max": "1000", "reason": "below minimum"}, "between 5.00 and 500.00"),
+        ({"per_purchase_max": "50", "window_max": "40", "reason": "window"}, "window_max must not be below"),
+        ({"per_purchase_max": "50.001", "window_max": "100", "reason": "cents"}, "to the cent"),
+        ({"tier": 1, "expires_at": "2020-01-01T00:00:00Z", "reason": "past"}, "expires_at must be in the future"),
+        ({"tier": 1, "reason": "   "}, "reason must not be blank"),
+    ],
+)
+async def test_an_override_that_makes_no_usable_limit_is_refused(
+    limits_on: None, db: AsyncSession, fake: FakeStripe, body: dict[str, Any], detail: str
+) -> None:
+    org_id, _owner_user = await _owner(db)
+    async with _client(db, fake) as client:
+        response = await client.put(f"{BASE}/orgs/{org_id}/purchase-limits", json=body, headers=SERVICE)
+    assert response.status_code == 422
+    assert detail in response.text
+    assert not (await db.scalars(select(NrPurchaseLimitEvent))).all()
+
+
+@pytest.mark.asyncio
+async def test_an_organization_not_allowed_to_buy_shows_no_limit(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db, purchases_allowed=False)
+    async with await _signed_in(db, owner, fake) as client:
+        config = await _config(client)
+    assert config["purchase_blocked_reason"] == "not_allowed" and config["purchase_limit"] is None
+
+
+# Concurrency
+
+
+async def _start(
+    session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe, token: str, amount: str
+) -> httpx.Response:
+    async with session_factory() as db, _client(db, fake) as client:
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+        return await _try_buy(client, amount)
+
+
+@pytest.mark.asyncio
+async def test_pg_checkouts_started_together_stay_within_the_window(
+    limits_on: None, pg_session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe
+) -> None:
+    async with pg_session_factory() as setup:
+        org_id, owner = await _owner(setup)
+        await NorthRouterBillingAdapter(setup, current_settings()).ensure_org(org_id)
+        await setup.commit()
+        token = await _session_token(setup, owner)
+
+    async def slow_stripe(_request: httpx.Request) -> None:
+        # Every start reads the window before any of them has written its checkout.
+        await asyncio.sleep(0.05)
+
+    fake.before_request = slow_stripe
+    results = await asyncio.gather(*(_start(pg_session_factory, fake, token, "15") for _ in range(4)))
+    # 40 in the window fits two checkouts of 15; the other two are refused.
+    assert sorted(response.status_code for response in results) == [200, 200, 422, 422]

@@ -41,6 +41,8 @@ NORTHROUTER_FX_FALLBACK=bank_of_canada
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
 NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
+NORTHROUTER_PURCHASE_SETTLE_DAYS=14
+NORTHROUTER_PURCHASE_WINDOW_DAYS=30
 NORTHROUTER_LOW_BALANCE_DEFAULT=5.00
 NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 ```
@@ -63,7 +65,9 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
 | `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe is not configured, fails, or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
-| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. Each preset is to the cent. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. Each preset is to the cent. The maximum is a ceiling above every organization's [purchase limit](#purchase-limits), an operator's override included. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_PURCHASE_TIERS` | The [purchase limit](#purchase-limits) ladder, as JSON: `[{"settled": "0", "per_purchase": "20", "window": "40"}, ...]`, up to 10 tiers, amounts in credits to the cent. The first tier starts at `settled` 0; each later tier needs more settled purchases and allows at least as much; `per_purchase` is never above `window`. With purchases enabled, the first tier's `per_purchase` must not be below the minimum purchase. Unset, the default ladder below applies. Changing it needs a restart. |
+| `NORTHROUTER_PURCHASE_SETTLE_DAYS`, `NORTHROUTER_PURCHASE_WINDOW_DAYS` | How old a purchase must be to count towards a higher tier, and the rolling window an organization's purchases are totalled over. 1 to 365; default 14 and 30. The window must not be shorter than the settling period. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
@@ -143,6 +147,8 @@ capability:
 | `POST /orgs/{organization_id}/grants` | Service token or master key |
 | `POST /orgs/{organization_id}/status` | Service token or master key |
 | `PUT /orgs/{organization_id}/purchases` | Service token or master key |
+| `GET /orgs/{organization_id}/purchase-limits` | Service token or master key |
+| `PUT /orgs/{organization_id}/purchase-limits`, `DELETE /orgs/{organization_id}/purchase-limits` | Service token or master key |
 | `POST /orgs/{organization_id}/lots/{lot_id}/expire` | Service token or master key |
 | `GET /free-tier/models` | Service token or master key |
 | `PUT /free-tier/models` | Service token or master key |
@@ -447,8 +453,8 @@ Canadian dollar, and the session charges the credits plus a
 Only an owner or admin with a verified email address, in an organization that
 an operator has allowed and that is not suspended, can buy. `/me/config` says
 why the button is off in `purchase_blocked_reason`: `unavailable`,
-`not_allowed`, `not_a_manager`, `suspended` or `email_unverified`, in that
-order. `purchases_enabled` is the deployment's switch alone, and says the
+`not_allowed`, `not_a_manager`, `suspended`, `email_unverified` or
+`limit_reached` (see [Purchase limits](#purchase-limits)), in that order. `purchases_enabled` is the deployment's switch alone, and says the
 purchase history can be read. In an organization that is not allowed it stays
 `true`, `can_purchase` is `false` with `not_allowed`, and `POST
 /me/checkout-sessions` answers `404` without calling Stripe. Its purchase
@@ -562,6 +568,105 @@ receipts and invoices stay readable. Each change is logged with who made it. The
 setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
 adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
+
+### Purchase limits
+
+Once purchases are allowed, each organization can buy only so much, until it
+has a payment history. North Router pays the upstream providers as soon as
+inference runs, and a stolen card's dispute arrives weeks later, so the limits
+bound what one account can buy and spend before its first dispute could
+arrive. A customer cannot raise their own limit by buying quickly: only
+purchases old enough to have been disputed count. The plan behind this is in
+[`docs/purchase-limits-plan.md`](docs/purchase-limits-plan.md).
+
+Each tier gives two limits: the most one checkout may buy, and the most the
+organization may buy in the last `NORTHROUTER_PURCHASE_WINDOW_DAYS`. The
+default ladder, in credits (placeholders, to be reviewed):
+
+| Tier | Settled purchases at least | Per purchase | In the 30-day window |
+| --- | --- | --- | --- |
+| 0 | (starting tier) | 20 | 40 |
+| 1 | 20 | 80 | 200 |
+| 2 | 120 | 200 | 800 |
+| 3 | 600 | 800 | 4,000 |
+
+`NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` (default 500) stays a ceiling on any
+one checkout, so tier 3 allows 500 per purchase unless it is raised.
+
+- **Settled purchases** are the credits of every purchase credited at least
+  `NORTHROUTER_PURCHASE_SETTLE_DAYS` ago, minus what its refunds took back. A
+  purchase that was ever disputed never counts, even once the dispute is won
+  (`nr_stripe_payments.dispute_opened_at`). Grants and free credit never count.
+- **An organization with a purchase still disputed** (a dispute open, or lost)
+  is held at tier 0. The dispute's own handling (credits removed, organization
+  suspended) is unchanged.
+- **The window** counts every purchase in it at the credits it granted (a
+  refund frees no room), plus every checkout still open and unexpired, so
+  several sessions opened at once cannot each fit the room left and then all
+  be paid. The count runs under the same advisory locks as the hourly limits,
+  so it is exact on PostgreSQL.
+- Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
+  checkout, `/me/config` and operator read, so there is no cron.
+- Credits already bought can always be spent. The limits only affect buying.
+
+A checkout above the limit is refused with `422` and a sentence the dashboard
+shows as it is: "This purchase is above your organization's limit of $20 per
+purchase. Your organization can add up to $40 every 30 days, and up to $20 in
+one purchase." No call reaches Stripe.
+
+`/me/config` gives the organization's own limit once it is allowed to buy.
+`max_purchase` is the smaller of the per-purchase maximum and the room left in
+the window, so the dashboard greys out any preset above it, and
+`purchase_limit` gives `sentence`, `window_days`, `per_purchase_max`,
+`window_max`, `window_used`, `window_remaining` and `room_frees_at` (when the
+oldest purchase or open checkout in the window stops counting). When the room
+left is below the minimum purchase, `purchase_blocked_reason` is
+`limit_reached`. Tiers and how to reach the next are never returned.
+
+An operator reads an organization's limits, and why it has them:
+
+```bash
+curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN"
+```
+
+The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`, the
+`override` if any, `source` (`automatic` or `override`), the limits in force,
+the window, and the last 50 override changes in `history`.
+
+An override replaces the automatic tier, to raise a limit (a known customer on
+day one) or lower it (pin a suspicious organization at tier 0). It gives either
+a `tier` of the ladder or both amounts, an optional `expires_at`, and a
+`reason` kept for audit:
+
+```bash
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"per_purchase_max": "300", "window_max": "5000", "expires_at": "2027-03-01T00:00:00Z", "reason": "Signed contract"}'
+
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"tier": 0, "reason": "Card shared with a disputed organization"}'
+
+curl -X DELETE "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Back to automatic"}'
+```
+
+A `tier` override follows the ladder as configured, and reads a tier the
+ladder no longer has as its top tier. Explicit amounts need `per_purchase_max`
+between the minimum purchase and `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`, and
+`window_max` at least that. An expired override stays visible (`active:
+false`) until it is replaced or removed, and the automatic tier applies. An
+organization that lost a dispute stays at tier 0 until an operator sets an
+override. Each change is recorded in `nr_purchase_limit_events` with who made
+it, and logged. `PUT /orgs/{id}/purchases` stays the on/off switch. Migration
+`nr_0012_purchase_limits` adds the override columns, the history table and
+`dispute_opened_at`, which it sets for purchases still marked disputed; a
+dispute won before it ran cannot be told apart and counts again.
 
 ### Webhook
 

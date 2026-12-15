@@ -48,6 +48,7 @@ from northrouter_billing.models import (
     NrStripeEvent,
     NrStripePayment,
 )
+from northrouter_billing.purchase_limit_routes import purchase_limit_router
 from northrouter_billing.purchases import (
     CHECKOUTS_PER_USER_PER_HOUR,
     NOT_CREDITED_ADVICE,
@@ -308,9 +309,17 @@ class FakeStripe:
         return [request for request in self.requests if request.method == "POST" and request.url.path == path]
 
 
+# One tier wide enough that no test here meets a purchase limit; test_purchase_limits.py covers the ladder.
+UNLIMITED_TIERS = '[{"settled": "0", "per_purchase": "500", "window": "1000000"}]'
+
+
 @pytest.fixture
 def stripe_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Purchases on, with no service fee so a test's amounts are the credits; ``service_fee_on`` adds it."""
+    """Purchases on, with no service fee so a test's amounts are the credits; ``service_fee_on`` adds it.
+
+    Purchase limits are as good as off: ``limits_on`` puts the default ladder back.
+    """
+    monkeypatch.setenv("NORTHROUTER_PURCHASE_TIERS", UNLIMITED_TIERS)
     monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", SECRET_KEY)
     monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_PERCENT", "0")
     monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_FIXED_CAD", "0")
@@ -347,7 +356,7 @@ def _fake_client(fake: FakeStripe) -> StripeClient:
 def _app(db: AsyncSession, fake: FakeStripe | None) -> FastAPI:
     app = FastAPI()
     app.state.container = build_container("northrouter_billing.overlay:register")
-    for router in (billing_router, credit_router, stripe_router):
+    for router in (billing_router, credit_router, stripe_router, purchase_limit_router):
         app.include_router(router, prefix="/api/v1")
 
     @app.exception_handler(TenancyError)

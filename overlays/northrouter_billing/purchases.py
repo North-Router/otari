@@ -38,6 +38,7 @@ from northrouter_billing.models import (
     NrStripePayment,
     _money,
 )
+from northrouter_billing.purchase_limits import dollars, purchase_limit
 from northrouter_billing.settings import BillingSettings
 from northrouter_billing.stripe_client import StripeClient, StripeError, object_id
 
@@ -206,6 +207,23 @@ async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, no
         raise PurchaseRefused(429, "Too many purchases started in the last hour. Try again later.")
 
 
+async def check_purchase_limit(
+    db: AsyncSession, settings: BillingSettings, org: NrOrg, amount: Decimal, now: datetime
+) -> None:
+    """Refuse a checkout above the organization's purchase limits.
+
+    Call under ``lock_checkouts``, so the window count is exact.
+    """
+    limit = await purchase_limit(db, settings, org, now)
+    if amount <= limit.max_purchase:
+        return
+    if amount > limit.per_purchase_max:
+        detail = f"This purchase is above your organization's limit of {dollars(limit.per_purchase_max)} per purchase."
+    else:
+        detail = "This purchase is above what your organization can add now."
+    raise PurchaseRefused(422, f"{detail} {limit.sentence(settings.purchase_min)}")
+
+
 async def customer_for(
     db: AsyncSession,
     client: StripeClient,
@@ -295,6 +313,7 @@ async def create_checkout(
     if existing is not None:
         return _reuse_checkout(existing, credits, now)
     await check_rate_limits(db, org, user_id, now)
+    await check_purchase_limit(db, settings, org, credits, now)
     customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),
@@ -799,6 +818,9 @@ async def apply_dispute(
                     payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
             taken = await db.get(NrGrantEvent, withdrawn_key)
         payment.disputed = True
+        if payment.dispute_opened_at is None:
+            # Stays set if the dispute is won, so the purchase never counts towards a higher limit.
+            payment.dispute_opened_at = when
         await db.refresh(org)
         # An operator's suspension is left as it is, so winning the dispute can never lift it.
         # A suspension from another dispute is taken over: it is lifted only once no dispute is open.

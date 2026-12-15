@@ -785,6 +785,7 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_b
         "invoices_enabled": False,
         "min_purchase": "5.000000",
         "max_purchase": "500.000000",
+        "purchase_limit": None,
         "min_available": "1.000000",
         "billing_url": None,
     }
