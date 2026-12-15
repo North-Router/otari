@@ -74,6 +74,8 @@ CHECKOUTS_PER_USER_PER_HOUR = 10
 CHECKOUTS_PER_ORG_PER_HOUR = 30
 _CENT = Decimal("0.01")
 _ZERO = _money(0)
+# What one credit costs before the service fee and tax: purchases are whole numbers of credits.
+CREDIT_PRICE = Decimal("1.00")
 
 
 class PurchaseRefused(Exception):
@@ -150,8 +152,9 @@ def parse_purchase_amount(raw: str, settings: BillingSettings) -> Decimal:
         amount = Decimal(raw.strip())
     except (InvalidOperation, AttributeError) as exc:
         raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars") from exc
-    if not amount.is_finite() or amount != amount.quantize(_CENT):
-        raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars, to the cent")
+    if not amount.is_finite() or amount != amount.to_integral_value():
+        # Credits are sold one at a time, so Checkout and the receipt can show how many were bought.
+        raise PurchaseRefused(422, "amount_cad must be a whole number of Canadian dollars")
     if amount < settings.purchase_min or amount > settings.purchase_max:
         raise PurchaseRefused(
             422, f"amount_cad must be between {settings.purchase_min:.2f} and {settings.purchase_max:.2f}"
@@ -319,13 +322,14 @@ async def create_checkout(
     }
     product: dict[str, Any] = {
         "name": PRODUCT_NAME,
-        "description": f"{credits:.2f} credits for {organization_name}.",
+        "description": f"{credits:.0f} credits for {organization_name}.",
     }
     fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME}
     if settings.stripe_tax_code is not None:
         product["tax_code"] = settings.stripe_tax_code
         fee_product["tax_code"] = settings.stripe_tax_code
-    line_items = [_line_item(to_minor(credits), product)]
+    # One line item per credit at $1.00, so Checkout and the receipt read "North Router credits × 80".
+    line_items = [_line_item(to_minor(CREDIT_PRICE), product, quantity=int(credits))]
     if quote.service_fee > 0:
         line_items.append(_line_item(to_minor(quote.service_fee), fee_product))
     expires_at = now + CHECKOUT_LIFETIME
@@ -349,7 +353,7 @@ async def create_checkout(
     if settings.stripe_invoice_creation:
         params["invoice_creation"] = {
             "enabled": True,
-            "invoice_data": {"description": f"{credits:.2f} North Router credits", "metadata": metadata},
+            "invoice_data": {"description": f"{credits:.0f} North Router credits", "metadata": metadata},
         }
     try:
         session = await client.post(
@@ -393,9 +397,9 @@ async def create_checkout(
     return {"id": session_id, "url": url, "expires_at": expiry.isoformat()}
 
 
-def _line_item(unit_amount: int, product: dict[str, Any]) -> dict[str, Any]:
+def _line_item(unit_amount: int, product: dict[str, Any], *, quantity: int = 1) -> dict[str, Any]:
     return {
-        "quantity": 1,
+        "quantity": quantity,
         "price_data": {
             "currency": "cad",
             "unit_amount": unit_amount,

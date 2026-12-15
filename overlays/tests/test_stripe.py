@@ -645,16 +645,20 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     org_id, owner = await _owner(db)
     async with await _signed_in(db, owner, fake) as client:
         assert (await client.get(f"{BASE}/me/config")).json()["can_purchase"] is True
-        created = await _buy(client, "25.50", key="dashboard-key-0001")
+        created = await _buy(client, "25", key="dashboard-key-0001")
     assert created["url"].startswith("https://checkout.stripe.test/")
     form = fake.forms[-1]
     assert form["mode"] == "payment" and form["payment_method_types[0]"] == "card"
     assert form["line_items[0][price_data][currency]"] == "cad"
-    assert form["line_items[0][price_data][unit_amount]"] == "2550"
+    # One credit per unit at $1.00, so Checkout and the receipt read "North Router credits × 25".
+    assert form["line_items[0][price_data][unit_amount]"] == "100" and form["line_items[0][quantity]"] == "25"
+    assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
+    assert form["line_items[0][price_data][product_data][description]"].startswith("25 credits for ")
+    assert "Canadian dollar" not in form["line_items[0][price_data][product_data][description]"]
     assert form["line_items[0][price_data][tax_behavior]"] == "exclusive"
     assert "line_items[1][price_data][unit_amount]" not in form, "no service fee line when the fee is 0"
     assert form["metadata[organization_id]"] == str(org_id) == form["client_reference_id"]
-    assert form["metadata[credits]"] == "25.50" and form["metadata[user_id]"] == str(owner.id)
+    assert form["metadata[credits]"] == "25.00" and form["metadata[user_id]"] == str(owner.id)
     assert form["payment_intent_data[metadata][organization_id]"] == str(org_id)
     assert form["automatic_tax[enabled]"] == "true" and form["invoice_creation[enabled]"] == "true"
     assert form["billing_address_collection"] == "required"
@@ -664,7 +668,7 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     key = fake.posts("/v1/checkout/sessions")[-1].headers["Idempotency-Key"]
     assert key.endswith(f":{owner.id}:dashboard-key-0001"), "the client's key is scoped to its organization and person"
     row = await db.get(NrStripeCheckout, created["id"])
-    assert row is not None and row.credits == Decimal("25.5") and row.amount_minor == 2550
+    assert row is not None and row.credits == Decimal("25") and row.amount_minor == 2500
 
 
 # The service fee
@@ -747,9 +751,9 @@ async def test_checkout_charges_the_credits_and_the_service_fee_on_two_lines_and
     assert config["service_fee"] == {"percent": "4.2", "fixed": "0.37", "tax_allowance_percent": "15"}
     assert config["preset_quotes"][0] == {"credits": "10.00", "service_fee": "0.91", "subtotal": "10.91"}
     assert quoted == {"currency": "CAD", "credits": "5.00", "service_fee": "0.66", "subtotal": "5.66"}
-    assert form["line_items[0][price_data][unit_amount]"] == "500"
+    assert form["line_items[0][price_data][unit_amount]"] == "100" and form["line_items[0][quantity]"] == "5"
     assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
-    assert form["line_items[1][price_data][unit_amount]"] == "66"
+    assert form["line_items[1][price_data][unit_amount]"] == "66" and form["line_items[1][quantity]"] == "1"
     assert form["line_items[1][price_data][product_data][name]"] == "Service fee"
     assert "line_items[1][price_data][product_data][description]" not in form
     assert form["line_items[1][price_data][tax_behavior]"] == "exclusive"
@@ -966,7 +970,7 @@ async def test_a_key_whose_session_was_never_recorded_asks_for_a_new_purchase(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("amount", ["4.99", "500.01", "10.001", "abc", "NaN", "-10"])
+@pytest.mark.parametrize("amount", ["4", "501", "10.50", "10.001", "abc", "NaN", "-10"])
 async def test_amounts_outside_the_purchase_range_are_refused(
     stripe_on: None, db: AsyncSession, fake: FakeStripe, amount: str
 ) -> None:
@@ -1803,3 +1807,22 @@ async def test_pg_inference_billing_does_not_wait_for_a_checkouts_stripe_calls(
     finally:
         release.set()
     assert (await started).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("NORTHROUTER_STRIPE_PRESETS_CAD", "10,25.50,100"),
+        ("NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", "5.50"),
+        ("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", "499.99"),
+    ],
+)
+def test_purchase_amounts_are_whole_dollars(name: str, value: str) -> None:
+    env = {
+        "NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN,
+        "NORTHROUTER_STRIPE_SECRET_KEY": SECRET_KEY,
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET": WEBHOOK_SECRET,
+        "NORTHROUTER_STRIPE_PURCHASES_ENABLED": "true",
+    }
+    with pytest.raises(ValueError, match=name):
+        load_settings({**env, name: value})

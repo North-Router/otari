@@ -221,7 +221,7 @@ def _positive_int(environ: Mapping[str, str], name: str, default: int, maximum: 
 
 def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: Decimal) -> tuple[Decimal, ...]:
     raw = environ.get(name, "").strip()
-    error = f"{name} must be a comma-separated list of amounts, to the cent, within the purchase minimum and maximum"
+    error = f"{name} must be a comma-separated list of whole-dollar amounts within the purchase minimum and maximum"
     values: tuple[Decimal, ...]
     if not raw:
         values = DEFAULT_PURCHASE_PRESETS
@@ -231,9 +231,7 @@ def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: D
         except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError(error) from exc
     presets = tuple(sorted({_money(value) for value in values}))
-    if not presets or any(
-        not minimum <= value <= maximum or value != value.quantize(Decimal("0.01")) for value in presets
-    ):
+    if not presets or any(not minimum <= value <= maximum or value != value.to_integral_value() for value in presets):
         raise ValueError(error)
     return presets
 
@@ -397,6 +395,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         raise ValueError(f"NORTHROUTER_STRIPE_MIN_PURCHASE_CAD must be at least {STRIPE_MIN_CAD}")
     if purchase_max < purchase_min:
         raise ValueError("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be below NORTHROUTER_STRIPE_MIN_PURCHASE_CAD")
+    # Purchases are whole numbers of credits.
+    for name, bound in (
+        ("NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", purchase_min),
+        ("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", purchase_max),
+    ):
+        if bound != bound.to_integral_value():
+            raise ValueError(f"{name} must be a whole number of dollars")
     presets = _presets(env, "NORTHROUTER_STRIPE_PRESETS_CAD", purchase_min, purchase_max)
 
     webhook_secret = _webhook_secret(env, "NORTHROUTER_STRIPE_WEBHOOK_SECRET")
