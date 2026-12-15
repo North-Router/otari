@@ -319,7 +319,7 @@ async def create_checkout(
     }
     product: dict[str, Any] = {
         "name": PRODUCT_NAME,
-        "description": f"{credits:.2f} credits for {organization_name}. One credit is one Canadian dollar.",
+        "description": f"{credits:.2f} credits for {organization_name}.",
     }
     fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME}
     if settings.stripe_tax_code is not None:
