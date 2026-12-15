@@ -73,10 +73,13 @@ Placeholder amounts in CAD, to be reviewed:
 
 | Tier | Reached when settled purchases are at least | Per purchase | Total in the window |
 | --- | --- | --- | --- |
-| 0 | (starting tier) | $50 | $100 |
-| 1 | $50 | $200 | $500 |
-| 2 | $300 | $500 | $2,000 |
-| 3 | $1,500 | $2,000 | $10,000 |
+| 0 | (starting tier) | $20 | $40 |
+| 1 | $20 | $80 | $200 |
+| 2 | $120 | $200 | $800 |
+| 3 | $600 | $800 | $4,000 |
+
+The ladder starts at a $20 maximum per purchase for a new organization. The
+other amounts are scaled from it, keeping the same ratios between tiers.
 
 An operator override can set any amounts (see below).
 
@@ -142,6 +145,9 @@ removes the credits and suspends the organization (`apply_dispute` in
   `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` as the per-purchase maximum. To be
   decided in review: keep that variable as an overall ceiling, or remove it.
 - `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD` and the presets stay as they are.
+  The default presets are $10, $25 and $100, so a tier 0 organization can use
+  only the $10 preset. Production should set `NORTHROUTER_STRIPE_PRESETS_CAD`
+  to amounts that suit the tiers, for example $10, $20 and $50.
 
 ### Operator overrides
 
@@ -188,7 +194,7 @@ Dashboard:
 
 - Presets above `max_purchase` are greyed out.
 - One sentence states the limit. For example: "Your organization can add up
-  to $100 every 30 days. You can add $50 more now, and more from 12 January."
+  to $40 every 30 days. You can add $20 more now, and more from 12 January."
   The general line "Limits rise as your account builds history" may be added.
   No amounts or dates for promotion are shown.
 - A "Request a higher limit" action calls a new `POST
