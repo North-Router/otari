@@ -38,7 +38,7 @@ from gateway.models.usage import UsageLog
 from gateway.repositories.api_keys import ApiKeyRepositories
 from gateway.repositories.organizations import OrganizationRepositories
 from gateway.repositories.tenancy import OrganizationRepository
-from gateway.repositories.usage_and_telemetry import UsageLogRepository
+from gateway.repositories.usage_and_telemetry import TaskContextRepository, UsageLogRepository
 from gateway.repositories.usage_and_telemetry.usage_log_repository import (
     UsageFilters,
     UsageScope,
@@ -139,6 +139,7 @@ async def service() -> AsyncIterator[tuple[UsageService, AsyncSession]]:
                 built = UsageService(
                     uow,
                     UsageLogRepository(uow),
+                    TaskContextRepository(uow),
                     keys=ApiKeyService(uow, ApiKeyRepositories.on(uow), users=_user_access(organizations)),
                     users=_user_access(organizations),
                     organizations=OrganizationRepository(uow),
