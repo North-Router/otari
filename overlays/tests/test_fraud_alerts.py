@@ -273,6 +273,27 @@ async def test_a_payment_credited_without_its_card_gets_it_from_the_dispute(
     assert any(request.url.path == f"/v1/charges/{dispute['charge']}" for request in fake.requests)
 
 
+@pytest.mark.asyncio
+async def test_a_dispute_is_applied_when_its_charge_cannot_be_read(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, client, session_id = await _purchase(db, fake, amount="20", card="fp_gone")
+    payment = await _payment(db, session_id)
+    payment.card_fingerprint = None  # as for a purchase credited before fingerprints were recorded
+    await db.commit()
+    dispute = fake.dispute(session_id)
+    del fake.charges[dispute["charge"]]  # Stripe answers 404 for the charge
+    async with aclosing(client):
+        response = await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute))
+    assert response.status_code == 200 and response.json()["outcome"] == "applied"
+    org = await _org(db, org_id)
+    assert (org.status, org.balance) == ("suspended", Decimal("0"))
+    payment = await _payment(db, session_id)
+    assert payment.disputed and payment.card_fingerprint is None
+    lines = (await _alerts(db))[f"dispute:{dispute['id']}:withdrawn"]
+    assert "The card that paid is not known, so other organizations it paid for cannot be listed." in lines
+
+
 # A full purchase window
 
 

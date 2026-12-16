@@ -734,7 +734,9 @@ The card is recognised by Stripe's card fingerprint, which is the same for a
 card in every organization. It is read from the payment's charge when the
 purchase is credited and stored in `nr_stripe_payments.card_fingerprint`. A
 purchase credited before migration `nr_0013_fraud_alerts` has none until a
-dispute or warning arrives for it, when it is read from the charge. Stripe
+dispute or warning arrives for it, when it is read from the charge. If Stripe
+cannot return the charge then, the card stays unknown and the dispute or
+warning is still applied. Stripe
 Checkout cannot refuse a card before payment without Radar for Fraud Teams, so
 a card tied to fraud is reported after it has paid. The migration also adds
 `early_fraud_warning_at`, when the first warning arrived.

@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from northrouter_billing import notifications
 from northrouter_billing.models import NrOrg, NrStripePayment
 from northrouter_billing.purchase_limits import PurchaseLimit, dollars
-from northrouter_billing.stripe_client import StripeClient, object_id
+from northrouter_billing.stripe_client import StripeClient, StripeError, object_id
 
 logger = logging.getLogger(__name__)
 
@@ -51,14 +51,22 @@ def session_fingerprint(session: Mapping[str, Any]) -> str | None:
 
 
 async def remember_card(client: StripeClient, payment: NrStripePayment, charge: Any) -> None:
-    """Fill in the card of a payment credited without it, from its charge (an id or the charge itself)."""
+    """Fill in the card of a payment credited without it, from its charge (an id or the charge itself).
+
+    The card only adds detail to an alert. If Stripe cannot return the charge, the card stays
+    unknown and the dispute or warning is applied without it.
+    """
     if payment.card_fingerprint is not None:
         return
     if not isinstance(charge, Mapping):
         charge_id = object_id(charge)
         if charge_id is None:
             return
-        charge = await client.get(f"/v1/charges/{charge_id}")
+        try:
+            charge = await client.get(f"/v1/charges/{charge_id}")
+        except StripeError as exc:
+            logger.warning("Could not read charge %s for its card: %s", charge_id, exc)
+            return
     payment.card_fingerprint = charge_fingerprint(charge)
 
 
