@@ -10,7 +10,7 @@ import json
 import time
 import uuid
 from contextlib import aclosing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -18,6 +18,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_stripe import (
+    BASE,
+    SERVICE,
     FakeStripe,
     _buy,
     _deliver,
@@ -162,6 +164,34 @@ async def test_a_warning_about_a_payment_that_is_not_a_credit_purchase_is_record
     recorded = await db.get(NrStripeEvent, event["id"])
     assert recorded is not None and recorded.detail == "warning is not for a North Router credit purchase"
     assert await _alerts(db) == {}
+
+
+@pytest.mark.asyncio
+async def test_purchases_with_early_fraud_warnings_never_raise_the_limit(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        for _ in range(2):
+            session_id = (await _buy(client, "20"))["id"]
+            fake.pay(session_id, card="fp_stolen")
+            await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+            warning = fake.early_fraud_warning(session_id, fraud_type="made_with_stolen_card")
+            await _deliver(client, fake.event("radar.early_fraud_warning.created", warning))
+        # Both purchases are old enough to settle; without the warnings they would reach tier 1.
+        for payment in (await db.scalars(select(NrStripePayment))).all():
+            payment.created_at = datetime.now(UTC) - timedelta(days=15)
+        await db.commit()
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["settled_credits"], status["held_by_fraud_warning"]) == (
+            0,
+            "0.00",
+            True,
+        )
+        refused = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "80", "idempotency_key": uuid.uuid4().hex}
+        )
+        assert refused.status_code == 422
 
 
 # A card shared between organizations

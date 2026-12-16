@@ -77,6 +77,7 @@ async def _payment(
     reversed_credits: str = "0",
     disputed: bool = False,
     dispute_opened: bool = False,
+    warned: bool = False,
 ) -> None:
     """A credited purchase made ``days_ago``, written directly so its age can be chosen."""
     org = await _org_row(db, org_id)
@@ -95,6 +96,7 @@ async def _payment(
             livemode=False,
             disputed=disputed,
             dispute_opened_at=at if dispute_opened or disputed else None,
+            early_fraud_warning_at=at if warned else None,
             created_at=at,
             updated_at=at,
         )
@@ -375,6 +377,25 @@ async def test_a_disputed_purchase_never_counts_and_an_open_dispute_holds_the_fi
         await _payment(db, org_id, "20", days_ago=50, disputed=True)
         status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
         assert (status["automatic_tier"], status["held_by_dispute"]) == (0, True)
+        assert (await _config(client))["purchase_limit"]["per_purchase_max"] == "20.00"
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_with_an_early_fraud_warning_never_counts_and_holds_the_first_tier(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "200", days_ago=60)
+    async with await _signed_in(db, owner, fake) as client:
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["held_by_fraud_warning"]) == (2, False)
+
+        # Settled long ago and never disputed, but Radar warned about it: it does not count,
+        # and the organization is held on the first tier.
+        await _payment(db, org_id, "500", days_ago=60, warned=True)
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert (status["automatic_tier"], status["settled_credits"]) == (0, "200.00")
+        assert (status["held_by_fraud_warning"], status["held_by_dispute"]) == (True, False)
         assert (await _config(client))["purchase_limit"]["per_purchase_max"] == "20.00"
 
 

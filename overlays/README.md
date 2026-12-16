@@ -601,10 +601,15 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
 - **Settled purchases** are the credits of every purchase credited at least
   `NORTHROUTER_PURCHASE_SETTLE_DAYS` ago, minus what its refunds took back. A
   purchase that was ever disputed never counts, even once the dispute is won
-  (`nr_stripe_payments.dispute_opened_at`). Grants and free credit never count.
+  (`nr_stripe_payments.dispute_opened_at`). A purchase that had a Radar early
+  fraud warning never counts either (`early_fraud_warning_at`). Grants and free
+  credit never count.
 - **An organization with a purchase still disputed** (a dispute open, or lost)
   is held at tier 0. The dispute's own handling (credits removed, organization
   suspended) is unchanged.
+- **An organization with a purchase that had an early fraud warning** is held
+  at tier 0 for good, even if the purchase is refunded. Only an operator's
+  override lifts the hold.
 - **The window** counts every purchase in it at the credits it granted (a
   refund frees no room), plus every checkout still open and unexpired, so
   several sessions opened at once cannot each fit the room left and then all
