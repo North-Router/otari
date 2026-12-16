@@ -6,11 +6,12 @@ night of hourly runs sends one email when it goes down and one when it is back,
 not one per run.
 """
 
+import json
 import uuid
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,21 +27,24 @@ PROVIDERS_NAMED = 3
 # consumer can parse events instead of scraping the human-facing text.
 OPERATOR_EVENT_SCHEMA = "otari.operator_event.v1"
 OPERATOR_EVENT_FILENAME = "otari-event.json"
-# Deliberately not the run id: a failed send is re-rendered by the next run,
-# which has a new one, and the consumer dedupes retries by event_id. What the
-# hash covers is the change itself, so two renders of one diff agree.
+# The event_id hash recipe: the deployment plus each affected selector's
+# failure streak start, so two renders of one outage agree and a flap is a new
+# id. Deliberately not in it: the run id (a failed send is re-rendered by the
+# next run, which carries a new one) and failed_runs (it grows across those
+# retries while the streak start stays fixed).
 _EVENT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://otari.ai/operator_event.v1")
 
 
-def _event_id(kind: str, *parts: str) -> str:
-    return str(uuid.uuid5(_EVENT_NAMESPACE, "\x1f".join((kind, *parts))))
+def _event_id(kind: str, payload: str) -> str:
+    """UUIDv5 over the event ``kind`` and its JSON ``payload``, stable across re-renders of one event."""
+    return str(uuid.uuid5(_EVENT_NAMESPACE, json.dumps([kind, payload])))
 
 
 def _utc_iso(at: datetime) -> str:
     """ISO-8601 in UTC; a naive datetime is read as UTC first, since every one here is."""
     if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
-    return at.astimezone(timezone.utc).isoformat()
+        at = at.replace(tzinfo=UTC)
+    return at.astimezone(UTC).isoformat()
 
 
 @dataclass(frozen=True)
@@ -178,6 +182,7 @@ def _health_event(
     change: AlertChange,
     runs: dict[str, _ProviderRun],
     down_for: Mapping[str, FailureStreak],
+    failing_streaks: Mapping[str, FailureStreak] | None,
     checked_at: datetime,
     deployment: str,
 ) -> dict[str, Any]:
@@ -186,9 +191,12 @@ def _health_event(
     Severity follows the headline's own rule: a failing provider with nothing
     answering is the worst news, a failing model on a still-answering provider
     is a warning, and a recovery-only email is news, not a problem.
+
+    A superset of the text on purpose: past MODELS_LISTED_PER_PROVIDER models the text truncates with "and N more".
     """
     failing = sorted(change.failing, key=lambda o: o.target.selector)
     recovered = sorted(change.recovered, key=lambda o: o.target.selector)
+    streaks = failing_streaks or {}
     failing_providers = {o.target.provider for o in change.failing}
     if any(runs[provider].answered == 0 for provider in failing_providers):
         severity = "critical"
@@ -196,40 +204,44 @@ def _health_event(
         severity = "warning"
     else:
         severity = "info"
+    failing_entries = [
+        {
+            "selector": o.target.selector,
+            "provider": o.target.provider,
+            "status_code": o.status_code,
+            "error": o.error,
+            "failed_since": _utc_iso(streaks[o.target.selector].since) if o.target.selector in streaks else None,
+            "failed_runs": streaks[o.target.selector].runs if o.target.selector in streaks else None,
+        }
+        for o in failing
+    ]
+    recovered_entries = [
+        {
+            "selector": o.target.selector,
+            "provider": o.target.provider,
+            "failed_since": _utc_iso(down_for[o.target.selector].since) if o.target.selector in down_for else None,
+            "failed_runs": down_for[o.target.selector].runs if o.target.selector in down_for else None,
+        }
+        for o in recovered
+    ]
     return {
         "schema": OPERATOR_EVENT_SCHEMA,
         "event_id": _event_id(
             "health_change",
-            deployment,
-            ",".join(o.target.selector for o in failing),
-            ",".join(o.target.selector for o in recovered),
+            json.dumps(
+                [
+                    deployment,
+                    [[entry["selector"], entry["failed_since"]] for entry in failing_entries],
+                    [[entry["selector"], entry["failed_since"]] for entry in recovered_entries],
+                ],
+                sort_keys=True,
+            ),
         ),
         "type": "health_change",
         "severity": severity,
         "occurred_at": _utc_iso(checked_at),
         "deployment": deployment,
-        "data": {
-            "failing": [
-                {
-                    "selector": o.target.selector,
-                    "provider": o.target.provider,
-                    "status_code": o.status_code,
-                    "error": o.error,
-                }
-                for o in failing
-            ],
-            "recovered": [
-                {
-                    "selector": o.target.selector,
-                    "provider": o.target.provider,
-                    "failed_since": _utc_iso(down_for[o.target.selector].since)
-                    if o.target.selector in down_for
-                    else None,
-                    "failed_runs": down_for[o.target.selector].runs if o.target.selector in down_for else None,
-                }
-                for o in recovered
-            ],
-        },
+        "data": {"failing": failing_entries, "recovered": recovered_entries},
     }
 
 
@@ -238,6 +250,7 @@ def render_health_alert(
     outcomes: Sequence[ProbeOutcome],
     *,
     down_for: Mapping[str, FailureStreak],
+    failing_streaks: Mapping[str, FailureStreak] | None = None,
     checked_at: datetime,
     deployment: str,
     health_link: str,
@@ -246,6 +259,8 @@ def render_health_alert(
     """The email for one run's change, listing each affected model under its provider.
 
     ``down_for`` holds the streak each recovered model's answer ended, so the email can say how long it was out.
+    ``failing_streaks`` holds the streak each still-failing model is on; only the event reads it, anchoring the
+    event_id on the streak's start. The text renders neither.
     """
     runs = _by_provider(outcomes)
     headline = _headline(change, runs)
@@ -276,7 +291,7 @@ def render_health_alert(
                 "HEALTH_LINK": health_link,
             },
         ),
-        event=_health_event(change, runs, down_for, checked_at, deployment),
+        event=_health_event(change, runs, down_for, failing_streaks, checked_at, deployment),
     )
 
 
@@ -285,12 +300,15 @@ def render_unavailable_alert(
 ) -> MailMessage:
     """The email saying a hosted model was switched off because its provider refused to serve it."""
     # The refusal arrives redacted and capped by the caller; the event carries it unchanged.
+    # A fresh uuid4 per send: nothing re-renders this alert (a failed send is logged and dropped),
+    # so a deterministic id would only let a dedupe-by-id consumer drop the next refusal of the
+    # same model, weeks later, as a retry of the last one.
     event = {
         "schema": OPERATOR_EVENT_SCHEMA,
-        "event_id": _event_id("model_unavailable", deployment, selector),
+        "event_id": str(uuid.uuid4()),
         "type": "model_unavailable",
         "severity": "warning",
-        "occurred_at": _utc_iso(datetime.now(timezone.utc)),
+        "occurred_at": _utc_iso(datetime.now(UTC)),
         "deployment": deployment,
         "data": {"selector": selector, "refusal": refusal},
     }

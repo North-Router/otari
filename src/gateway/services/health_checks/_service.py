@@ -396,6 +396,13 @@ class HealthCheckService:
                 if change and recipients
                 else {}
             )
+            # Without ``before=run_id``: this run's results are stored by now, and the streak's start is what
+            # the event id anchors on. It stays fixed across the retries of one outage, and moves after a flap.
+            failing_streaks = (
+                await self._streaks({o.target.selector for o in change.failing}, checked_at)
+                if change and recipients
+                else {}
+            )
         if change and recipients:
             mailer = Mailer(self._config)
             if mailer.can_deliver_links:
@@ -403,6 +410,7 @@ class HealthCheckService:
                     change,
                     outcomes,
                     down_for=down_for,
+                    failing_streaks=failing_streaks,
                     checked_at=checked_at,
                     deployment=deployment_name(self._config.effective_ui_base_url),
                     health_link=mailer.link(HEALTH_PAGE),

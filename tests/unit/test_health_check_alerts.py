@@ -1,7 +1,10 @@
 """Which changes a run emails to the alert list, and what the email says."""
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from email import message_from_string
+from email.message import Message
 from typing import Literal
 
 from gateway.services.health_checks._alerts import (
@@ -12,7 +15,8 @@ from gateway.services.health_checks._alerts import (
 )
 from gateway.services.health_checks._probe import HealthCheckOffering, ProbeOutcome
 from gateway.services.health_checks._summary import FailureStreak
-from gateway.services.mail import MailMessage
+from gateway.services.mail import MailEnvelope, MailMessage
+from gateway.services.mail.transports import build_mime
 
 _AT = datetime(2026, 10, 16, 9, 1, tzinfo=UTC)
 _DEPLOYMENT = "us.otari.example"
@@ -37,12 +41,14 @@ def _alert_message(
     down_for: dict[str, FailureStreak] | None = None,
     *,
     deployment: str = _DEPLOYMENT,
+    failing_streaks: dict[str, FailureStreak] | None = None,
 ) -> MailMessage:
     change = diff_alerts(alerted, outcomes, {o.target.selector for o in outcomes})
     return render_health_alert(
         change,
         outcomes,
         down_for=down_for or {},
+        failing_streaks=failing_streaks,
         checked_at=_AT,
         deployment=deployment,
         health_link="https://us.otari.example/health-checks",
@@ -192,6 +198,8 @@ def test_the_health_alert_carries_a_machine_readable_event() -> None:
         "provider": "acme",
         "status_code": 404,
         "error": "gone",
+        "failed_since": None,  # No streak given, and the event says so rather than guessing.
+        "failed_runs": None,
     }
     assert [entry["selector"] for entry in event["data"]["recovered"]] == ["acme:slow"]
     assert event["data"]["recovered"][0] == {
@@ -204,29 +212,33 @@ def test_the_health_alert_carries_a_machine_readable_event() -> None:
 
 def test_the_event_and_the_text_cannot_drift_apart() -> None:
     outcomes = [
-        _outcome("acme:fast", "fail", 404),
-        _outcome("bedrock:nova", "fail"),
+        _outcome("acme:fast", "fail", 404, "gone"),
+        _outcome("bedrock:nova", "fail", 503, "overloaded"),
         _outcome("acme:slow", "pass"),
     ]
-    change = diff_alerts(["acme:slow"], outcomes, {"acme:slow"})
     message = _alert_message(["acme:slow"], outcomes, {"acme:slow": FailureStreak(_AT - timedelta(days=1), 6)})
     event = message.event
     assert event is not None
 
-    in_text = {o.target.selector for o in (*change.failing, *change.recovered)}
-    in_event = {entry["selector"] for entry in event["data"]["failing"]} | {
-        entry["selector"] for entry in event["data"]["recovered"]
-    }
-    assert in_event == in_text
-    for selector in in_event:
-        assert selector in message.text
+    failing = event["data"]["failing"]
+    recovered = event["data"]["recovered"]
+    assert {entry["selector"] for entry in failing} == {"acme:fast", "bedrock:nova"}
+    assert {entry["selector"] for entry in recovered} == {"acme:slow"}
+    for entry in failing:
+        assert entry["selector"] in message.text
+        assert f"HTTP {entry['status_code']}" in message.text
+        assert entry["error"] in message.text
+    for entry in recovered:
+        assert entry["selector"] in message.text
+        assert f"{entry['failed_runs']} runs in a row" in message.text
 
 
 def test_the_event_id_is_deterministic_across_re_renders_of_one_change() -> None:
     """A failed send is re-rendered by the next run, under a new run id.
 
     The consumer dedupes retries by event_id, so the two renders of one diff
-    must produce the same id: the run id is deliberately not part of the hash.
+    must produce the same id: the hash anchors on the streak start, and leaves
+    out both the run id and failed_runs, which move across retries.
     """
     outcomes = [_outcome("acme:fast", "fail", 404)]
 
@@ -240,6 +252,44 @@ def test_the_event_id_is_deterministic_across_re_renders_of_one_change() -> None
     assert other_selectors is not None and other_deployment is not None
     assert other_selectors["event_id"] != first["event_id"]
     assert other_deployment["event_id"] != first["event_id"]
+
+
+def test_a_retry_of_one_outage_keeps_one_event_id() -> None:
+    """The next run re-renders the same failure with a longer streak.
+
+    Same streak start, one more failed run: still the one outage, so the same
+    event_id, and the consumer drops the re-send as a retry.
+    """
+    outcomes = [_outcome("acme:fast", "fail", 404)]
+    since = _AT - timedelta(hours=2)
+
+    first = _alert_message([], outcomes, failing_streaks={"acme:fast": FailureStreak(since, 1)}).event
+    again = _alert_message([], outcomes, failing_streaks={"acme:fast": FailureStreak(since, 3)}).event
+
+    assert first is not None and again is not None
+    assert first["data"]["failing"][0]["failed_runs"] == 1
+    assert again["data"]["failing"][0]["failed_runs"] == 3
+    assert first["event_id"] == again["event_id"]
+
+
+def test_a_flapping_model_gets_a_new_event_id_for_each_outage() -> None:
+    """Fail, recover, fail again: two outages, so two ids.
+
+    The streak start is what tells them apart: the second failure starts a new
+    streak with a new start, where a hash of the selectors alone gave both
+    outages one id and let a dedupe-by-id consumer drop the second, real one.
+    """
+    failing = [_outcome("acme:fast", "fail", 404)]
+
+    first = _alert_message([], failing, failing_streaks={"acme:fast": FailureStreak(_AT - timedelta(hours=3), 1)}).event
+    recovery = _alert_message(
+        ["acme:fast"], [_outcome("acme:fast", "pass")], {"acme:fast": FailureStreak(_AT - timedelta(hours=3), 1)}
+    ).event
+    again = _alert_message([], failing, failing_streaks={"acme:fast": FailureStreak(_AT - timedelta(hours=1), 1)}).event
+
+    assert first is not None and recovery is not None and again is not None
+    assert [entry["selector"] for entry in recovery["data"]["recovered"]] == ["acme:fast"]
+    assert first["event_id"] != again["event_id"]
 
 
 def test_the_event_severity_follows_what_broke() -> None:
@@ -277,11 +327,50 @@ def test_the_unavailable_alert_carries_its_event() -> None:
     assert event["data"] == {"selector": "acme:retired", "refusal": "model retired upstream"}
 
 
-def test_the_unavailable_event_id_is_keyed_on_deployment_and_selector() -> None:
+def test_each_unavailable_event_gets_its_own_id() -> None:
+    """A model switched off, re-enabled, and refused again weeks later is a new event.
+
+    Nothing re-renders this alert, so a deterministic id would carry no dedupe
+    benefit: a dedupe-by-id consumer would only drop the second, real refusal.
+    """
     first = _unavailable().event
     again = _unavailable().event
-    elsewhere = _unavailable(deployment="eu.otari.example").event
 
-    assert first is not None and again is not None and elsewhere is not None
-    assert first["event_id"] == again["event_id"]  # Same inputs, same id.
-    assert elsewhere["event_id"] != first["event_id"]
+    assert first is not None and again is not None
+    assert first["event_id"] != again["event_id"]
+    uuid.UUID(first["event_id"])
+    uuid.UUID(again["event_id"])
+
+
+def test_the_event_survives_the_wire_end_to_end() -> None:
+    """Render, assemble, serialize, reparse: the attached JSON is exactly the event.
+
+    Pins that everything in the event's data is JSON-serializable end to end,
+    not merely comparable as a Python dict.
+    """
+    message = _alert_message(
+        ["acme:slow"],
+        [
+            _outcome("acme:fast", "fail", 404, "gone"),
+            _outcome("acme:slow", "pass"),
+        ],
+        {"acme:slow": FailureStreak(_AT - timedelta(hours=2), 3)},
+        failing_streaks={"acme:fast": FailureStreak(_AT - timedelta(minutes=30), 1)},
+    )
+    envelope = MailEnvelope(
+        to="ops@example.com",
+        sender_email="otari@example.com",
+        sender_name="Otari",
+        message=message,
+    )
+
+    reparsed = message_from_string(build_mime(envelope).as_string())
+
+    parts = reparsed.get_payload()
+    assert isinstance(parts, list)
+    (attachment,) = [
+        part for part in parts if isinstance(part, Message) and part.get_content_type() == "application/json"
+    ]
+    payload = attachment.get_payload(decode=True)
+    assert isinstance(payload, bytes)
+    assert json.loads(payload.decode("utf-8")) == message.event

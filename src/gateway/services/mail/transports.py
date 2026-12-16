@@ -82,11 +82,13 @@ def _event_part(event: dict[str, Any]) -> MIMEText:
     """One event payload as a named JSON attachment, keyed stably for a consumer to parse.
 
     ``MIMEText`` labels every part ``text/...``, so the type is corrected to
-    ``application/json`` (what a consumer keys on) after construction, keeping
-    the UTF-8 encoding ``MIMEText`` sets up for the payload.
+    ``application/json`` (what a consumer keys on) after construction. No
+    charset parameter: RFC 8259 defines none for ``application/json``, and
+    ``json.dumps`` escapes everything outside ASCII, which is UTF-8 as it
+    stands.
     """
-    part = MIMEText(json.dumps(event, sort_keys=True), "plain", "utf-8")
-    part.replace_header("Content-Type", 'application/json; charset="utf-8"')
+    part = MIMEText(json.dumps(event, sort_keys=True), "plain")
+    part.replace_header("Content-Type", "application/json")
     part.set_param("name", "otari-event.json", header="Content-Type")
     part.add_header("Content-Disposition", "attachment", filename="otari-event.json")
     return part

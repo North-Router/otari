@@ -16,8 +16,10 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from email import message_from_string, policy
+from email.mime.base import MIMEBase
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -513,13 +515,26 @@ OPERATOR_EVENT = {
 }
 
 
+def _multipart_parts(message: MIMEBase) -> list[MIMEBase]:
+    """The child parts of a multipart message.
+
+    ``get_payload`` is typed for every message, multipart or not, so the
+    multipart guarantee is asserted here once.
+    """
+    parts = message.get_payload()
+    assert isinstance(parts, list)
+    return cast("list[MIMEBase]", parts)
+
+
 def test_build_mime_without_an_event_is_the_two_part_alternative() -> None:
     """Pins the zero change: every message without an event is exactly what it has always been."""
     assembled = build_mime(ENVELOPE)
 
     assert assembled.get_content_type() == "multipart/alternative"
-    parts = assembled.get_payload()
+    parts = _multipart_parts(assembled)
     assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    # The exact top-level header set and order, so adding one (or an event wrapper) is a conscious change.
+    assert list(assembled.keys()) == ["Content-Type", "MIME-Version", "Subject", "From", "To", "Date", "Message-ID"]
 
 
 def test_build_mime_attaches_an_event_beside_the_unchanged_alternative() -> None:
@@ -528,15 +543,20 @@ def test_build_mime_attaches_an_event_beside_the_unchanged_alternative() -> None
     assembled = build_mime(envelope)
 
     assert assembled.get_content_type() == "multipart/mixed"
-    alternative, attachment = assembled.get_payload()
+    alternative, attachment = _multipart_parts(assembled)
     assert alternative.get_content_type() == "multipart/alternative"
-    assert [part.get_content_type() for part in alternative.get_payload()] == ["text/plain", "text/html"]
+    assert [part.get_content_type() for part in _multipart_parts(alternative)] == ["text/plain", "text/html"]
     assert attachment.get_content_type() == "application/json"
     assert attachment.get_param("name") == "otari-event.json"
     assert attachment.get_content_disposition() == "attachment"
     assert attachment.get_filename() == "otari-event.json"
     payload = attachment.get_payload(decode=True)
+    assert isinstance(payload, bytes)
     assert json.loads(payload.decode("utf-8")) == OPERATOR_EVENT
+    # The envelope headers live on the top-level message only, never on a part.
+    for header in ("Subject", "From", "To", "Date", "Message-ID"):
+        assert alternative[header] is None, header
+        assert attachment[header] is None, header
 
 
 def test_the_event_attachment_carries_the_headers_on_the_top_level_message() -> None:
