@@ -982,6 +982,9 @@ async def apply_dispute(
     return "credits restored"
 
 
+EARLY_FRAUD_WARNING_APPLIED = "operator alerted"
+
+
 async def apply_early_fraud_warning(
     db: AsyncSession, client: StripeClient, settings: BillingSettings, warning: Mapping[str, Any]
 ) -> str:
@@ -1013,4 +1016,4 @@ async def apply_early_fraud_warning(
         org.otari_org_id,
         payment_intent,
     )
-    return "operator alerted"
+    return EARLY_FRAUD_WARNING_APPLIED

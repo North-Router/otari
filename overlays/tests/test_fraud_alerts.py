@@ -130,6 +130,49 @@ async def test_an_early_fraud_warning_alerts_the_operator_once_and_changes_nothi
 
 
 @pytest.mark.asyncio
+async def test_reconcile_applies_an_early_fraud_warning_the_webhook_missed(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, client, session_id = await _purchase(db, fake)
+    _old_org_id, old_client, old_session_id = await _purchase(db, fake)
+    warning = fake.early_fraud_warning(session_id)
+    # Older than reconcile's three days: left alone, and its page ends the read.
+    fake.early_fraud_warning(old_session_id)["created"] = int(time.time()) - 4 * 86400
+    await old_client.aclose()
+    async with aclosing(client):
+        first = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        again = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+    assert (first["checked_early_fraud_warnings"], first["early_fraud_warnings_applied"]) == (1, 1)
+    assert first["failures"] == [] and first["more"] is False
+    assert again["early_fraud_warnings_applied"] == 0
+    assert (await _payment(db, session_id)).early_fraud_warning_at is not None
+    assert (await _payment(db, old_session_id)).early_fraud_warning_at is None
+    assert set(await _alerts(db)) == {f"early-fraud-warning:{warning['id']}"}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_without_the_radar_read_reconciles_the_rest_and_reports_it(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, client, session_id = await _purchase(db, fake)
+    fake.dispute(session_id)
+    handler = fake.handler
+
+    def no_radar(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/radar/"):
+            fake.requests.append(request)
+            return httpx.Response(403, json={"error": {"type": "invalid_request_error", "message": "No permission"}})
+        return handler(request)
+
+    fake.handler = no_radar  # type: ignore[method-assign]
+    async with aclosing(client):
+        body = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+    assert body["disputes_applied"] == 1
+    assert body["failures"] == [{"object": "early fraud warnings", "error": "StripeError 403"}]
+    assert any(key.startswith("reconcile-failure:early fraud warnings:") for key in await _alerts(db))
+
+
+@pytest.mark.asyncio
 async def test_a_warning_for_a_purchase_not_yet_credited_credits_it_first(
     purchases_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:

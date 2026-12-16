@@ -163,6 +163,9 @@ class FakeStripe:
             return self.charges.get(parts[2])
         if method == "GET" and parts[:3] == ["v1", "radar", "early_fraud_warnings"] and len(parts) == 4:
             return self.warnings.get(parts[3])
+        if method == "GET" and path == "/v1/radar/early_fraud_warnings":
+            rows = sorted(self.warnings.values(), key=lambda row: row["created"], reverse=True)
+            return self._list(rows, query)
         if method == "GET" and parts[:2] == ["v1", "disputes"] and len(parts) == 3:
             return self.disputes.get(parts[2])
         if method == "GET" and path == "/v1/disputes":

@@ -746,6 +746,10 @@ Checkout cannot refuse a card before payment without Radar for Fraud Teams, so
 a card tied to fraud is reported after it has paid. The migration also adds
 `early_fraud_warning_at`, when the first warning arrived.
 
+To try the warning path in a Stripe sandbox, pay with test card
+4000 0000 0000 5423: the payment succeeds and then receives an early fraud
+warning. A warning the webhook missed is applied by [reconcile](#reconcile).
+
 ### Webhook
 
 Register `https://api.northrouter.ca/api/v1/nr/billing/stripe/webhook` in the
@@ -798,9 +802,10 @@ curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" 
   https://api.northrouter.ca/api/v1/nr/billing/stripe/reconcile
 ```
 
-It reads the last three days of completed sessions and refunds from Stripe
-(`{"since": "..."}` reaches back up to 90 days), credits any purchase and applies
-any refund the webhook missed, and reports `drift`: a paid purchase that was not
+It reads the last three days of completed sessions, refunds, disputes and Radar
+early fraud warnings from Stripe (`{"since": "..."}` reaches back up to 90 days),
+credits any purchase and applies any refund, dispute or early fraud warning the
+webhook missed, and reports `drift`: a paid purchase that was not
 credited, or credits removed that do not match the amount refunded. Drift is also
 logged as an error. `more` is true when the window held more than one pass reads.
 
@@ -823,8 +828,12 @@ a session older than reconcile's 90-day reach can only be refunded.
 ### The Stripe key
 
 Use a restricted key with write access to Checkout Sessions and Customers, read
-access to Refunds, Disputes, Charges, PaymentIntents and Invoices, and FX Quotes
-for exchange rates. Stripe calls go over httpx with the version pinned; the
+access to Refunds, Disputes, Charges, PaymentIntents, Invoices and Radar early
+fraud warnings, and FX Quotes for exchange rates. Without the early fraud
+warning read, every `radar.early_fraud_warning.created` webhook answers `500`
+and is retried until Stripe gives up, and reconcile cannot read warnings (it
+reports that as a failure and reconciles the rest). Check the key has it before
+subscribing the webhook to that event. Stripe calls go over httpx with the version pinned; the
 overlay does not need the Stripe SDK.
 
 ## Billing mail
