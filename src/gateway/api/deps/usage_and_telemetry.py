@@ -1,5 +1,3 @@
-"""Builders for the usage domain's services."""
-
 from collections.abc import Callable
 from typing import Annotated
 
@@ -32,7 +30,6 @@ UsageServiceDep = Annotated[UsageService, Depends(get_usage_service)]
 
 
 def get_usage_row_builder() -> Callable[..., UsageLog]:
-    """The usage repository's row builder, for a route that writes its own rows through the log writer."""
     return new_usage_row
 
 

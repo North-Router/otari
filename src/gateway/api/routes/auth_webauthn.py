@@ -55,10 +55,6 @@ from gateway.api.deps import (
 )
 from gateway.api.routes._helpers import caller_ip, database_error
 from gateway.api.routes._public_auth import throttle_public_auth
-
-# The refusal is the same refusal, so it is imported rather than restated: the
-# freeze is one deployment-wide state, and two sign-in routes wording it
-# differently would tell a person the two doors closed for different reasons.
 from gateway.api.routes.auth_session import MAINTENANCE_MODE_REFUSAL
 from gateway.core.config import GatewayConfig
 from gateway.core.database import DATABASE_ERRORS
@@ -139,21 +135,7 @@ class PasskeySessionResponse(BaseModel):
 
 
 def require_passkey_support(config: Annotated[GatewayConfig, Depends(get_config)]) -> None:
-    """Refuse up front on a deployment with no relying party, and say which setting.
-
-    A dependency rather than a check inside each handler, and rendered here
-    rather than left to the tenancy error handler, for the reason
-    ``_public_auth.mail_unavailable`` gives: that handler blanks the message of
-    every error carrying a status of 500 or above, which is right for the errors
-    that describe a deployment failure the caller cannot act on and wrong for
-    this one, where the missing setting is exactly what the operator needs to
-    read.
-
-    Applied to the four ceremony endpoints only. Listing, renaming and deleting
-    a passkey need no ceremony, and a deployment whose relying-party ID was
-    changed or lost is precisely when somebody needs to see the rows it orphaned
-    and clear them out.
-    """
+    """Rendered here because the tenancy error handler blanks the message of every 5xx."""
     try:
         webauthn_service.require_relying_party(config)
     except PasskeysNotConfiguredError as exc:
@@ -161,12 +143,6 @@ def require_passkey_support(config: Annotated[GatewayConfig, Depends(get_config)
 
 
 async def _commit(db: AsyncSession, what: str) -> None:
-    """Commit, or turn a database failure into a 500 that leaks nothing.
-
-    Shared by all five writers here so the rollback and the log line are not
-    written five times; the message names the operation, because the exception
-    itself never reaches the caller.
-    """
     try:
         await db.commit()
     except DATABASE_ERRORS as exc:
