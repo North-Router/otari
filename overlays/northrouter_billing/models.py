@@ -435,7 +435,12 @@ class NrStripePayment(BillingBase):
     """Stripe's fingerprint of the card that paid: the same card has the same fingerprint in every
     organization, so an operator is told when a card tied to fraud pays for another one."""
     early_fraud_warning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    """When Radar first sent an early fraud warning for the payment. It changes no status or limit."""
+    """When Radar first sent an early fraud warning for the payment, by Stripe's clock. The payment then
+    never counts towards a higher purchase limit, and holds its organization at the first tier."""
+    fraud_recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the overlay last recorded a dispute opening or an early fraud warning on the payment, by its
+    own clock. An operator's override set before this time no longer raises the organization's limit.
+    Stripe's times above can be earlier than an override set while the webhook was still on its way."""
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow

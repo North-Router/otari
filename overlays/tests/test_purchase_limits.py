@@ -99,6 +99,7 @@ async def _payment(
             disputed=disputed,
             dispute_opened_at=at if dispute_opened or disputed else None,
             early_fraud_warning_at=at if warned else None,
+            fraud_recorded_at=at if dispute_opened or disputed or warned else None,
             created_at=at,
             updated_at=at,
         )
@@ -646,6 +647,50 @@ async def test_an_override_set_before_a_dispute_no_longer_raises_the_limit(
             False,
             "500.00",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["dispute", "early_fraud_warning"])
+async def test_an_override_set_while_the_webhook_was_on_its_way_no_longer_raises_the_limit(
+    limits_on: None, db: AsyncSession, fake: FakeStripe, flag: str
+) -> None:
+    """Stripe flagged the purchase before the override was set, and the overlay heard of it after.
+
+    The override is compared with when the overlay recorded the flag, not with Stripe's time for it.
+    """
+    org_id, owner = await _owner(db)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        raised = {"per_purchase_max": "500", "window_max": "5000", "reason": "Known customer"}
+        session_id = (await _buy(client, "20"))["id"]
+        fake.pay(session_id)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+        an_hour_ago = int(time.time()) - 3600
+        if flag == "dispute":
+            dispute = fake.dispute(session_id)
+            dispute["created"] = an_hour_ago
+            dispute["balance_transactions"][0]["created"] = an_hour_ago
+            event = fake.event("charge.dispute.funds_withdrawn", dispute, created=an_hour_ago)
+        else:
+            warning = fake.early_fraud_warning(session_id)
+            warning["created"] = an_hour_ago
+            event = fake.event("radar.early_fraud_warning.created", warning, created=an_hour_ago)
+        # The operator raises the limit now, before the delayed webhook arrives.
+        assert (await client.put(url, json=raised, headers=SERVICE)).status_code == 200
+        assert (await _deliver(client, event)).status_code == 200
+
+        payment = await db.get(NrStripePayment, session_id, populate_existing=True)
+        assert payment is not None and payment.fraud_recorded_at is not None
+        stripe_time = payment.dispute_opened_at if flag == "dispute" else payment.early_fraud_warning_at
+        assert stripe_time is not None and stripe_time.replace(tzinfo=UTC) < datetime.now(UTC) - timedelta(minutes=30)
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert (status["source"], status["override"]["superseded"]) == ("automatic", True)
+        assert (status["per_purchase_max"], status["window_max"]) == ("20.00", "40.00")
+        if flag == "early_fraud_warning":
+            # A warning does not suspend the organization, so checkout stays open: the limit is what stops it.
+            refused = await _try_buy(client, "500")
+            assert refused.status_code == 422
+            assert refused.json()["detail"] == "This amount is above your organization's current purchase limit."
 
 
 @pytest.mark.asyncio

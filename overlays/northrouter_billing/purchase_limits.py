@@ -239,21 +239,29 @@ class _Flags:
     warned: bool
     """A purchase has had an early fraud warning."""
     flagged_at: datetime | None
-    """When a purchase was last disputed or had an early fraud warning, a won dispute included."""
+    """When the overlay last recorded a dispute or an early fraud warning on a purchase, a won dispute included.
+
+    This is the overlay's own clock, the same clock an override's ``set_at`` is read from. Stripe's
+    times for the dispute or warning can be earlier than an override an operator set while the
+    webhook was still on its way, and that override must still be set aside.
+    """
 
 
 async def _flags(db: AsyncSession, settings: BillingSettings, org_id: uuid.UUID) -> _Flags:
-    disputed, dispute_at, warning_at = (
+    disputed, warning_at, recorded_at = (
         await db.execute(
             select(
                 func.max(case((NrStripePayment.disputed.is_(True), 1), else_=0)),
-                func.max(NrStripePayment.dispute_opened_at),
                 func.max(NrStripePayment.early_fraud_warning_at),
+                func.max(NrStripePayment.fraud_recorded_at),
             ).where(NrStripePayment.org_id == org_id, NrStripePayment.livemode == settings.stripe_livemode)
         )
     ).one()
-    times = [_utc(at) for at in (dispute_at, warning_at) if at is not None]
-    return _Flags(disputed=bool(disputed), warned=warning_at is not None, flagged_at=max(times) if times else None)
+    return _Flags(
+        disputed=bool(disputed),
+        warned=warning_at is not None,
+        flagged_at=_utc(recorded_at) if recorded_at is not None else None,
+    )
 
 
 async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | None:

@@ -901,6 +901,7 @@ async def apply_dispute(
         if payment.dispute_opened_at is None:
             # Stays set if the dispute is won, so the purchase never counts towards a higher limit.
             payment.dispute_opened_at = when
+            payment.fraud_recorded_at = datetime.now(UTC)
         await db.refresh(org)
         # An operator's suspension is left as it is, so winning the dispute can never lift it.
         # A suspension from another dispute is taken over: it is lifted only once no dispute is open.
@@ -1003,6 +1004,7 @@ async def apply_early_fraud_warning(
         payment.early_fraud_warning_at = (
             datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
         )
+        payment.fraud_recorded_at = datetime.now(UTC)
     limit = await purchase_limit(db, settings, org, datetime.now(UTC))
     await fraud_alerts.alert_early_fraud_warning(db, payment, org, warning, limit)
     logger.error(

@@ -698,7 +698,12 @@ dispute included) or had an early fraud warning no longer raises the limit. It
 still lowers it: the limit is the smaller of the override and the automatic
 tier. The read shows it with `superseded: true` and `source: automatic`. To
 raise the limit again, the operator sets a new override. When an override was
-set is read from `nr_purchase_limit_events`, and is in the read as `set_at`. Each change is recorded in `nr_purchase_limit_events` with who made
+set is read from `nr_purchase_limit_events`, and is in the read as `set_at`. It
+is compared with when the overlay recorded the dispute or warning
+(`nr_stripe_payments.fraud_recorded_at`, added by migration
+`nr_0014_fraud_recorded_at`), not with Stripe's time for it. Stripe's time can be
+earlier than an override an operator set while the webhook was still on its way,
+and that override is set aside too. Each change is recorded in `nr_purchase_limit_events` with who made
 it, and logged. `PUT /orgs/{id}/purchases` stays the on/off switch. Migration
 `nr_0012_purchase_limits` adds the override columns, the history table and
 `dispute_opened_at`, which it sets for purchases still marked disputed; a
