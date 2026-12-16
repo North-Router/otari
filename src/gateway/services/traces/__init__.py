@@ -1,9 +1,3 @@
-"""The traces domain: what the gateway records about each agent session it serves.
-
-A request's spans are collected in memory and handed to a bounded writer once
-its response is sent; ``TraceService`` stores them in this deployment's database.
-"""
-
 from gateway.services.traces._capture import RequestTraces
 from gateway.services.traces._collector import LlmCall, RequestTrace, ToolSpans, identifier_or_none
 from gateway.services.traces._content import SpanContent
@@ -42,12 +36,13 @@ from gateway.services.traces._otlp import (
 from gateway.services.traces._retention import run_trace_retention
 from gateway.services.traces._service import TraceService
 from gateway.services.traces._turn_content import TurnContent, read_turn_content
-from gateway.services.traces._turns import AnsweredCall, TurnFacts, read_turn
+from gateway.services.traces._turns import AnsweredCall, Dialect, TurnFacts, read_turn
 from gateway.services.traces._writer import TraceWriter
 
 __all__ = [
     "ContextWeights",
     "AnsweredCall",
+    "Dialect",
     "CACHE_WRITE_ATTRIBUTES",
     "CLAUDE_CODE_USAGE_SOURCE",
     "HOOK_SCOPE",
