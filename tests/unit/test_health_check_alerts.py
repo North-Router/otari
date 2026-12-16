@@ -1,5 +1,6 @@
 """Which changes a run emails to the alert list, and what the email says."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -7,11 +8,14 @@ from gateway.services.health_checks._alerts import (
     deployment_name,
     diff_alerts,
     render_health_alert,
+    render_unavailable_alert,
 )
 from gateway.services.health_checks._probe import HealthCheckOffering, ProbeOutcome
 from gateway.services.health_checks._summary import FailureStreak
+from gateway.services.mail import MailMessage
 
 _AT = datetime(2026, 10, 16, 9, 1, tzinfo=UTC)
+_DEPLOYMENT = "us.otari.example"
 
 
 def _outcome(
@@ -27,19 +31,29 @@ def _outcome(
     )
 
 
-def _render(
-    alerted: list[str], outcomes: list[ProbeOutcome], down_for: dict[str, FailureStreak] | None = None
-) -> tuple[str, str]:
+def _alert_message(
+    alerted: list[str],
+    outcomes: list[ProbeOutcome],
+    down_for: dict[str, FailureStreak] | None = None,
+    *,
+    deployment: str = _DEPLOYMENT,
+) -> MailMessage:
     change = diff_alerts(alerted, outcomes, {o.target.selector for o in outcomes})
-    message = render_health_alert(
+    return render_health_alert(
         change,
         outcomes,
         down_for=down_for or {},
         checked_at=_AT,
-        deployment="us.otari.example",
+        deployment=deployment,
         health_link="https://us.otari.example/health-checks",
         asset_root=None,
     )
+
+
+def _render(
+    alerted: list[str], outcomes: list[ProbeOutcome], down_for: dict[str, FailureStreak] | None = None
+) -> tuple[str, str]:
+    message = _alert_message(alerted, outcomes, down_for)
     return message.subject, message.text
 
 
@@ -151,3 +165,123 @@ def test_a_recovery_says_how_long_the_model_was_out() -> None:
     )
 
     assert "  flakyco:a  failed for 3 hours, 4 runs in a row" in text
+
+
+def test_the_health_alert_carries_a_machine_readable_event() -> None:
+    message = _alert_message(
+        ["acme:slow"],
+        [
+            _outcome("acme:fast", "fail", 404, "gone"),
+            _outcome("acme:slow", "pass"),
+            _outcome("acme:quick", "pass"),
+        ],
+        {"acme:slow": FailureStreak(_AT - timedelta(hours=2), 3)},
+    )
+
+    event = message.event
+    assert event is not None
+    assert event["schema"] == "otari.operator_event.v1"
+    uuid.UUID(event["event_id"])  # A valid UUID, not merely a string.
+    assert event["type"] == "health_change"
+    assert event["severity"] == "warning"
+    assert event["occurred_at"].endswith("+00:00")
+    assert event["deployment"] == _DEPLOYMENT
+    assert [entry["selector"] for entry in event["data"]["failing"]] == ["acme:fast"]
+    assert event["data"]["failing"][0] == {
+        "selector": "acme:fast",
+        "provider": "acme",
+        "status_code": 404,
+        "error": "gone",
+    }
+    assert [entry["selector"] for entry in event["data"]["recovered"]] == ["acme:slow"]
+    assert event["data"]["recovered"][0] == {
+        "selector": "acme:slow",
+        "provider": "acme",
+        "failed_since": (_AT - timedelta(hours=2)).isoformat(),
+        "failed_runs": 3,
+    }
+
+
+def test_the_event_and_the_text_cannot_drift_apart() -> None:
+    outcomes = [
+        _outcome("acme:fast", "fail", 404),
+        _outcome("bedrock:nova", "fail"),
+        _outcome("acme:slow", "pass"),
+    ]
+    change = diff_alerts(["acme:slow"], outcomes, {"acme:slow"})
+    message = _alert_message(["acme:slow"], outcomes, {"acme:slow": FailureStreak(_AT - timedelta(days=1), 6)})
+    event = message.event
+    assert event is not None
+
+    in_text = {o.target.selector for o in (*change.failing, *change.recovered)}
+    in_event = {entry["selector"] for entry in event["data"]["failing"]} | {
+        entry["selector"] for entry in event["data"]["recovered"]
+    }
+    assert in_event == in_text
+    for selector in in_event:
+        assert selector in message.text
+
+
+def test_the_event_id_is_deterministic_across_re_renders_of_one_change() -> None:
+    """A failed send is re-rendered by the next run, under a new run id.
+
+    The consumer dedupes retries by event_id, so the two renders of one diff
+    must produce the same id: the run id is deliberately not part of the hash.
+    """
+    outcomes = [_outcome("acme:fast", "fail", 404)]
+
+    first = _alert_message([], outcomes).event
+    again = _alert_message([], outcomes).event
+    assert first is not None and again is not None
+    assert first["event_id"] == again["event_id"]
+
+    other_selectors = _alert_message([], [_outcome("acme:slow", "fail", 404)]).event
+    other_deployment = _alert_message([], outcomes, deployment="eu.otari.example").event
+    assert other_selectors is not None and other_deployment is not None
+    assert other_selectors["event_id"] != first["event_id"]
+    assert other_deployment["event_id"] != first["event_id"]
+
+
+def test_the_event_severity_follows_what_broke() -> None:
+    recovery_only = _alert_message(["acme:slow"], [_outcome("acme:slow", "pass")]).event
+    partial = _alert_message([], [_outcome("acme:fast", "pass"), _outcome("acme:retired", "fail", 404)]).event
+    down = _alert_message([], [_outcome("flakyco:a", "fail", 503), _outcome("flakyco:b", "fail", 503)]).event
+
+    assert recovery_only is not None and partial is not None and down is not None
+    assert recovery_only["severity"] == "info"
+    assert partial["severity"] == "warning"
+    assert down["severity"] == "critical"
+
+
+def _unavailable(deployment: str = _DEPLOYMENT) -> MailMessage:
+    return render_unavailable_alert(
+        "acme:retired",
+        "model retired upstream",
+        deployment=deployment,
+        providers_link="https://us.otari.example/admin/hosted-providers",
+        health_link="https://us.otari.example/health-checks",
+        asset_root=None,
+    )
+
+
+def test_the_unavailable_alert_carries_its_event() -> None:
+    message = _unavailable()
+    event = message.event
+    assert event is not None
+    assert event["schema"] == "otari.operator_event.v1"
+    uuid.UUID(event["event_id"])
+    assert event["type"] == "model_unavailable"
+    assert event["severity"] == "warning"
+    assert event["occurred_at"].endswith("+00:00")
+    assert event["deployment"] == _DEPLOYMENT
+    assert event["data"] == {"selector": "acme:retired", "refusal": "model retired upstream"}
+
+
+def test_the_unavailable_event_id_is_keyed_on_deployment_and_selector() -> None:
+    first = _unavailable().event
+    again = _unavailable().event
+    elsewhere = _unavailable(deployment="eu.otari.example").event
+
+    assert first is not None and again is not None and elsewhere is not None
+    assert first["event_id"] == again["event_id"]  # Same inputs, same id.
+    assert elsewhere["event_id"] != first["event_id"]

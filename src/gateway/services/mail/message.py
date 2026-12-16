@@ -5,6 +5,7 @@ on, or previewed without anything that opens a socket.
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,11 +15,17 @@ class MailMessage:
     The recipient is the mailer's argument rather than a field here, so one
     rendered message can be sent to several addresses and a template's output
     is comparable in a test without a stand-in address in it.
+
+    When ``event`` is set, ``build_mime`` attaches it as a JSON part, so a
+    consumer gets a stable machine view of the message instead of parsing the
+    human text. Every message without one is exactly the two-part alternative
+    it has always been.
     """
 
     subject: str
     html: str
     text: str
+    event: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

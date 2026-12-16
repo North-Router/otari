@@ -7,6 +7,7 @@ transport proves a *templated message actually sends* with no SMTP server.
 """
 
 import ast
+import json
 import logging
 import random
 import smtplib
@@ -495,6 +496,57 @@ def test_reply_to_is_a_header_only_when_given() -> None:
 
     assert build_mime(envelope)["Reply-To"] is None
     assert build_mime(replace(envelope, reply_to="grace@example.com"))["Reply-To"] == "grace@example.com"
+
+
+ENVELOPE = MailEnvelope(
+    to="support@example.com", sender_email="otari@example.com", sender_name="Otari", message=MESSAGE
+)
+
+OPERATOR_EVENT = {
+    "schema": "otari.operator_event.v1",
+    "event_id": "0f0f9d8c-7b6a-5432-1098-76543210fedc",
+    "type": "health_change",
+    "severity": "warning",
+    "occurred_at": "2026-12-02T09:00:00+00:00",
+    "deployment": "us.otari.example",
+    "data": {"failing": [{"selector": "acme:retired", "status_code": 404}]},
+}
+
+
+def test_build_mime_without_an_event_is_the_two_part_alternative() -> None:
+    """Pins the zero change: every message without an event is exactly what it has always been."""
+    assembled = build_mime(ENVELOPE)
+
+    assert assembled.get_content_type() == "multipart/alternative"
+    parts = assembled.get_payload()
+    assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+
+
+def test_build_mime_attaches_an_event_beside_the_unchanged_alternative() -> None:
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=OPERATOR_EVENT))
+
+    assembled = build_mime(envelope)
+
+    assert assembled.get_content_type() == "multipart/mixed"
+    alternative, attachment = assembled.get_payload()
+    assert alternative.get_content_type() == "multipart/alternative"
+    assert [part.get_content_type() for part in alternative.get_payload()] == ["text/plain", "text/html"]
+    assert attachment.get_content_type() == "application/json"
+    assert attachment.get_param("name") == "otari-event.json"
+    assert attachment.get_content_disposition() == "attachment"
+    assert attachment.get_filename() == "otari-event.json"
+    payload = attachment.get_payload(decode=True)
+    assert json.loads(payload.decode("utf-8")) == OPERATOR_EVENT
+
+
+def test_the_event_attachment_carries_the_headers_on_the_top_level_message() -> None:
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=OPERATOR_EVENT))
+
+    assembled = build_mime(envelope)
+
+    for header in ("Subject", "From", "To", "Date", "Message-ID"):
+        assert assembled[header] is not None, header
+    assert parsedate_to_datetime(assembled["Date"])
 
 
 @pytest.mark.parametrize(

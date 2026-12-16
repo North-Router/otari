@@ -6,10 +6,12 @@ night of hourly runs sends one email when it goes down and one when it is back,
 not one per run.
 """
 
+import uuid
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.parse import urlsplit
 
 from gateway.services.health_checks._probe import ProbeOutcome
@@ -19,6 +21,26 @@ from gateway.services.mail import MailMessage, render_email
 # Past this many models, a provider's section names the rest by count.
 MODELS_LISTED_PER_PROVIDER = 10
 PROVIDERS_NAMED = 3
+
+# The machine-readable payload operator alert mail also carries, so a read-only
+# consumer can parse events instead of scraping the human-facing text.
+OPERATOR_EVENT_SCHEMA = "otari.operator_event.v1"
+OPERATOR_EVENT_FILENAME = "otari-event.json"
+# Deliberately not the run id: a failed send is re-rendered by the next run,
+# which has a new one, and the consumer dedupes retries by event_id. What the
+# hash covers is the change itself, so two renders of one diff agree.
+_EVENT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://otari.ai/operator_event.v1")
+
+
+def _event_id(kind: str, *parts: str) -> str:
+    return str(uuid.uuid5(_EVENT_NAMESPACE, "\x1f".join((kind, *parts))))
+
+
+def _utc_iso(at: datetime) -> str:
+    """ISO-8601 in UTC; a naive datetime is read as UTC first, since every one here is."""
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)
@@ -152,6 +174,65 @@ def deployment_name(ui_base_url: str) -> str:
     return urlsplit(ui_base_url).hostname or "this deployment"
 
 
+def _health_event(
+    change: AlertChange,
+    runs: dict[str, _ProviderRun],
+    down_for: Mapping[str, FailureStreak],
+    checked_at: datetime,
+    deployment: str,
+) -> dict[str, Any]:
+    """The same facts the email's text renders, in the order a consumer reads them: sorted by selector.
+
+    Severity follows the headline's own rule: a failing provider with nothing
+    answering is the worst news, a failing model on a still-answering provider
+    is a warning, and a recovery-only email is news, not a problem.
+    """
+    failing = sorted(change.failing, key=lambda o: o.target.selector)
+    recovered = sorted(change.recovered, key=lambda o: o.target.selector)
+    failing_providers = {o.target.provider for o in change.failing}
+    if any(runs[provider].answered == 0 for provider in failing_providers):
+        severity = "critical"
+    elif change.failing:
+        severity = "warning"
+    else:
+        severity = "info"
+    return {
+        "schema": OPERATOR_EVENT_SCHEMA,
+        "event_id": _event_id(
+            "health_change",
+            deployment,
+            ",".join(o.target.selector for o in failing),
+            ",".join(o.target.selector for o in recovered),
+        ),
+        "type": "health_change",
+        "severity": severity,
+        "occurred_at": _utc_iso(checked_at),
+        "deployment": deployment,
+        "data": {
+            "failing": [
+                {
+                    "selector": o.target.selector,
+                    "provider": o.target.provider,
+                    "status_code": o.status_code,
+                    "error": o.error,
+                }
+                for o in failing
+            ],
+            "recovered": [
+                {
+                    "selector": o.target.selector,
+                    "provider": o.target.provider,
+                    "failed_since": _utc_iso(down_for[o.target.selector].since)
+                    if o.target.selector in down_for
+                    else None,
+                    "failed_runs": down_for[o.target.selector].runs if o.target.selector in down_for else None,
+                }
+                for o in recovered
+            ],
+        },
+    }
+
+
 def render_health_alert(
     change: AlertChange,
     outcomes: Sequence[ProbeOutcome],
@@ -181,18 +262,21 @@ def render_health_alert(
     if change.recovered:
         verb = "answers" if len(change.recovered) == 1 else "answer"
         found.append(f"{_plural(len(change.recovered), 'model')} that {verb} again")
-    return render_email(
-        "health_alert",
-        subject="Otari health on {{DEPLOYMENT}}: {{HEADLINE}}",
-        preheader="{{INTRO}}",
-        asset_root=asset_root,
-        values={
-            "DEPLOYMENT": deployment,
-            "HEADLINE": headline,
-            "INTRO": f"The health check at {checked_at:%H:%M} UTC on {deployment} found {' and '.join(found)}.",
-            "CHANGES": "\n".join(sections),
-            "HEALTH_LINK": health_link,
-        },
+    return replace(
+        render_email(
+            "health_alert",
+            subject="Otari health on {{DEPLOYMENT}}: {{HEADLINE}}",
+            preheader="{{INTRO}}",
+            asset_root=asset_root,
+            values={
+                "DEPLOYMENT": deployment,
+                "HEADLINE": headline,
+                "INTRO": f"The health check at {checked_at:%H:%M} UTC on {deployment} found {' and '.join(found)}.",
+                "CHANGES": "\n".join(sections),
+                "HEALTH_LINK": health_link,
+            },
+        ),
+        event=_health_event(change, runs, down_for, checked_at, deployment),
     )
 
 
@@ -200,20 +284,33 @@ def render_unavailable_alert(
     selector: str, refusal: str, *, deployment: str, providers_link: str, health_link: str, asset_root: str | None
 ) -> MailMessage:
     """The email saying a hosted model was switched off because its provider refused to serve it."""
-    return render_email(
-        "model_unavailable",
-        subject="Otari on {{DEPLOYMENT}}: {{HEADLINE}}",
-        preheader="{{INTRO}}",
-        asset_root=asset_root,
-        values={
-            "DEPLOYMENT": deployment,
-            "HEADLINE": f"{selector} switched off",
-            "INTRO": (
-                f"Its provider refused to serve it on {deployment}, so it is no longer listed or served. "
-                "Review it, and switch it back on if the refusal was wrong."
-            ),
-            "REFUSAL": refusal,
-            "PROVIDERS_LINK": providers_link,
-            "HEALTH_LINK": health_link,
-        },
+    # The refusal arrives redacted and capped by the caller; the event carries it unchanged.
+    event = {
+        "schema": OPERATOR_EVENT_SCHEMA,
+        "event_id": _event_id("model_unavailable", deployment, selector),
+        "type": "model_unavailable",
+        "severity": "warning",
+        "occurred_at": _utc_iso(datetime.now(timezone.utc)),
+        "deployment": deployment,
+        "data": {"selector": selector, "refusal": refusal},
+    }
+    return replace(
+        render_email(
+            "model_unavailable",
+            subject="Otari on {{DEPLOYMENT}}: {{HEADLINE}}",
+            preheader="{{INTRO}}",
+            asset_root=asset_root,
+            values={
+                "DEPLOYMENT": deployment,
+                "HEADLINE": f"{selector} switched off",
+                "INTRO": (
+                    f"Its provider refused to serve it on {deployment}, so it is no longer listed or served. "
+                    "Review it, and switch it back on if the refusal was wrong."
+                ),
+                "REFUSAL": refusal,
+                "PROVIDERS_LINK": providers_link,
+                "HEALTH_LINK": health_link,
+            },
+        ),
+        event=event,
     )
