@@ -33,7 +33,8 @@ from test_stripe import (
     stripe_on,  # noqa: F401 - a fixture limits_on builds on
 )
 
-from conftest import SERVICE_TOKEN, configure_from_environment
+from conftest import SERVICE_TOKEN, configure_from_environment, seed_tenancy_org
+from gateway.models.tenancy import User as TenancyUser
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
 from northrouter_billing.adapter import NorthRouterBillingAdapter
 from northrouter_billing.models import NrNotification, NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
@@ -226,17 +227,33 @@ def test_the_automatic_tier_is_the_highest_the_settled_credits_reach_unless_held
 # The window
 
 
+async def _colleague(db: AsyncSession, org_id: uuid.UUID) -> TenancyUser:
+    """Another admin of the organization, with a verified email address."""
+    _org_id, user, _workspace, _key = await seed_tenancy_org(db, org_id=org_id, role="admin")
+    user.email_verified_at = datetime.now(UTC)
+    await db.commit()
+    return user
+
+
+def _expires(fake: FakeStripe) -> list[str]:
+    """The sessions the overlay asked Stripe to expire."""
+    return [request.url.path.split("/")[-2] for request in fake.posts_ending("/expire")]
+
+
 @pytest.mark.asyncio
-async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_count(
+async def test_a_new_organization_can_buy_its_first_tier_and_others_open_checkouts_count(
     limits_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
-    _org_id, owner = await _owner(db)
-    async with await _signed_in(db, owner, fake) as client:
+    org_id, owner = await _owner(db)
+    admin = await _colleague(db, org_id)
+    await _payment(db, org_id, "15", days_ago=1)
+    async with await _signed_in(db, owner, fake) as client, await _signed_in(db, admin, fake) as other:
         config = await _config(client)
         assert config["can_purchase"] is True and config["max_purchase"] == "20.000000"
         limit = config["purchase_limit"]
         assert limit["window_days"] == 30
-        assert (limit["per_purchase_max"], limit["window_max"], limit["window_used"]) == ("20.00", "40.00", "0.00")
+        assert (limit["per_purchase_max"], limit["window_max"], limit["window_used"]) == ("20.00", "40.00", "15.00")
+        assert limit["room_frees_at"] is None
         assert "tier" not in json.dumps(limit), "customers see their limit, never the tier"
 
         above = await _try_buy(client, "25")
@@ -244,41 +261,91 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         assert above.json()["detail"] == "This amount is above your organization's current purchase limit."
         assert not fake.posts("/v1/checkout/sessions"), "a refused purchase never reaches Stripe"
 
-        first = await _buy(client, "20")
-        # The first checkout is still open and unpaid: it counts, so two more cannot fit.
+        # A colleague's open checkout counts against everyone else, and is never expired for them.
+        theirs = await _buy(other, "20")
         config = await _config(client)
-        assert config["max_purchase"] == "20.000000"
-        assert config["purchase_limit"]["window_used"] == "20.00"
-        await _buy(client, "15")
-        config = await _config(client)
-        assert config["max_purchase"] == "5.000000" and config["can_purchase"] is True
+        assert (config["max_purchase"], config["purchase_limit"]["window_used"]) == ("5.000000", "35.00")
         refused = await _try_buy(client, "10")
         assert refused.status_code == 422
         assert refused.json()["detail"] == "Your organization can add up to $5 more for now."
-        await _buy(client, "5")
+        mine = (await _buy(client, "5"))["id"]
+        fake.pay(mine)
+        assert (await client.get(f"{BASE}/me/checkout-sessions/{mine}")).json()["status"] == "paid"
 
         config = await _config(client)
         assert config["can_purchase"] is False and config["purchase_blocked_reason"] == "limit_reached"
         assert config["purchase_limit"]["window_remaining"] == "0.00"
-        # More can be bought once the first open checkout expires.
-        frees = datetime.fromisoformat(config["purchase_limit"]["room_frees_at"])
-        assert frees == datetime.fromisoformat(first["expires_at"])
         reached = await _try_buy(client, "5")
         assert reached.status_code == 422
         assert reached.json()["detail"].startswith("Your organization has reached its purchase limit for now.")
-        assert " You can add more credits starting " in reached.json()["detail"]
-    assert len(fake.posts("/v1/checkout/sessions")) == 3
+        # More can be bought once the colleague's open checkout expires.
+        frees = config["purchase_limit"]["room_frees_at"]
+        assert datetime.fromisoformat(frees) == datetime.fromisoformat(theirs["expires_at"])
+        # The colleague's own checkout is left out of what they see: starting again would replace it.
+        assert (await _config(other))["max_purchase"] == "20.000000"
+    assert len(fake.posts("/v1/checkout/sessions")) == 2
+    assert _expires(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_a_person_s_own_abandoned_checkouts_are_expired_to_make_room(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        first = (await _buy(client, "20"))["id"]
+        second = (await _buy(client, "20"))["id"]
+        assert _expires(fake) == [], "the second fitted beside the first, so nothing was expired"
+        # Both were left unpaid. The operator sees the window full; the person who left them does not.
+        assert (await client.get(url, headers=SERVICE)).json()["window_used"] == "40.00"
+        config = await _config(client)
+        assert (config["can_purchase"], config["max_purchase"], config["purchase_limit"]["window_used"]) == (
+            True,
+            "20.000000",
+            "0.00",
+        )
+
+        third = (await _buy(client, "20"))["id"]
+        assert sorted(_expires(fake)) == sorted([first, second])
+        assert fake.sessions[first]["status"] == fake.sessions[second]["status"] == "expired"
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert status["window_used"] == "20.00", "only the new checkout counts"
+        old = await db.get(NrStripeCheckout, first, populate_existing=True)
+        assert old is not None and old.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC)
+        retried = await _try_buy(client, "20", key=old.client_key)
+        assert retried.status_code == 409, "the expired checkout cannot be reopened"
+    assert fake.sessions[third]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_stripe_will_not_expire_keeps_counting(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        first = (await _buy(client, "20"))["id"]
+        second = (await _buy(client, "20"))["id"]
+        # Both are paid on Stripe, and the payments have not reached the overlay yet.
+        fake.pay(first)
+        fake.pay(second)
+        refused = await _try_buy(client, "20")
+    assert refused.status_code == 422
+    assert refused.json()["detail"].startswith("Your organization has reached its purchase limit for now.")
+    assert sorted(_expires(fake)) == sorted([first, second])
+    assert len(fake.posts("/v1/checkout/sessions")) == 2, "no third checkout was made"
 
 
 @pytest.mark.asyncio
 async def test_an_expired_checkout_frees_its_room_and_a_paid_one_keeps_it(
     limits_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
-    _org_id, owner = await _owner(db)
+    org_id, owner = await _owner(db)
     async with await _signed_in(db, owner, fake) as client:
         abandoned = (await _buy(client, "20"))["id"]
         paid = (await _buy(client, "20"))["id"]
-        assert (await _config(client))["purchase_blocked_reason"] == "limit_reached"
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        assert status["window_used"] == "40.00"
 
         checkout = await db.get(NrStripeCheckout, abandoned, populate_existing=True)
         assert checkout is not None
@@ -672,14 +739,16 @@ async def test_pg_checkouts_started_together_stay_within_the_window(
         org_id, owner = await _owner(setup)
         await NorthRouterBillingAdapter(setup, current_settings()).ensure_org(org_id)
         await setup.commit()
-        token = await _session_token(setup, owner)
+        # Four people, so no one's checkout is expired to make room for their own next one.
+        people = [owner, *[await _colleague(setup, org_id) for _ in range(3)]]
+        tokens = [await _session_token(setup, person) for person in people]
 
     async def slow_stripe(_request: httpx.Request) -> None:
         # Every start reads the window before any of them has written its checkout.
         await asyncio.sleep(0.05)
 
     fake.before_request = slow_stripe
-    results = await asyncio.gather(*(_start(pg_session_factory, fake, token, "15") for _ in range(4)))
+    results = await asyncio.gather(*(_start(pg_session_factory, fake, token, "15") for token in tokens))
     # 40 in the window fits two checkouts of 15; the other two are refused.
     assert sorted(response.status_code for response in results) == [200, 200, 422, 422]
 

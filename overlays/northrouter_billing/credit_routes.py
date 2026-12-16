@@ -124,10 +124,11 @@ async def get_my_billing_config(
         blocked = "email_unverified"
     # The organization's own limit, once it may buy at all: the most the next checkout may buy, and
     # the room left in its window. Members see it too, so the dashboard can say why a button is off.
+    # The caller's own open checkouts are left out: a new checkout expires them if it needs their room.
     limit = None
     max_purchase = settings.purchase_max
     if purchases_enabled and org is not None and org.purchases_allowed:
-        limit = await purchase_limit(db, settings, org, datetime.now(UTC))
+        limit = await purchase_limit(db, settings, org, datetime.now(UTC), releasing=identity.id)
         max_purchase = limit.max_purchase
         if blocked is None and limit.reached(settings.purchase_min):
             blocked = "limit_reached"

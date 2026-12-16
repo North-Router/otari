@@ -269,17 +269,22 @@ async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | No
     return _utc(latest.created_at) if latest is not None and latest.action == "set" else None
 
 
-async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime) -> PurchaseLimit:
+async def purchase_limit(
+    db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime, *, releasing: uuid.UUID | None = None
+) -> PurchaseLimit:
     """``org``'s limits at ``now``, and when it can next buy if it cannot now.
 
-    Under ``lock_checkouts`` on PostgreSQL, checkouts started at the same time see each other.
+    ``releasing`` is a person whose own open checkouts are left out of the count. A checkout that
+    person starts expires their open ones first when it needs their room (``create_checkout``), so
+    what they are shown does not count checkouts they abandoned. Under ``lock_checkouts`` on
+    PostgreSQL, checkouts started at the same time see each other.
     """
     tiers = settings.purchase_tiers
     # Open checkouts are read before payments. Crediting does not take lock_checkouts, so a checkout
     # credited between the two reads is then counted twice, as open and as paid, rather than not at all.
     checkouts = (
         await db.execute(
-            select(NrStripeCheckout.credits, NrStripeCheckout.expires_at).where(
+            select(NrStripeCheckout.credits, NrStripeCheckout.expires_at, NrStripeCheckout.user_id).where(
                 NrStripeCheckout.org_id == org.id,
                 NrStripeCheckout.livemode == settings.stripe_livemode,
                 NrStripeCheckout.fulfilled_at.is_(None),
@@ -323,7 +328,7 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
             )
         ).all()
     ]
-    opens = [(_money(credits), _utc(expires)) for credits, expires in checkouts]
+    opens = [(_money(credits), _utc(expires)) for credits, expires, user_id in checkouts if user_id != releasing]
 
     def limits_at(at: datetime) -> tuple[int, Decimal, Decimal, bool]:
         """The automatic tier, the per-purchase and window maximums, and whether the override is in force.

@@ -618,6 +618,14 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
   the limit. Crediting a purchase does not take those locks. The count reads
   open checkouts before payments, so a purchase credited while the count runs
   is counted twice (as open and as paid) rather than not at all.
+- **A person's own open checkouts** are left out of the limit `/me/config`
+  shows them, so someone who backed out of a checkout is not blocked by it.
+  When they start a checkout that fits only without them, the overlay first
+  expires those checkouts on Stripe (`POST /v1/checkout/sessions/{id}/expire`,
+  covered by write access to Checkout Sessions). Each one stops counting only
+  once Stripe answers that it has expired. One that Stripe does not expire,
+  because it was paid in the meantime or Stripe could not be reached, keeps
+  counting. Another member's open checkout is never expired.
 - Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
   checkout, `/me/config` and operator read, so there is no cron.
 - Credits already bought can always be spent. The limits only affect buying.

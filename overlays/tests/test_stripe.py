@@ -121,6 +121,8 @@ class FakeStripe:
             if earlier != form:
                 return httpx.Response(400, json={"error": {"type": "idempotency_error", "message": "Keys reused"}})
             return httpx.Response(200, json=response)
+        if request.method == "POST" and path.startswith("/v1/checkout/sessions/") and path.endswith("/expire"):
+            return self._expire(path.split("/")[-2])
         body = self._route(request.method, path, form, query)
         if body is None:
             return httpx.Response(404, json={"error": {"type": "invalid_request_error", "message": "No such object"}})
@@ -169,6 +171,17 @@ class FakeStripe:
                 rows = [row for row in rows if row["created"] >= int(query["created[gte]"])]
             return self._list(sorted(rows, key=lambda row: row["created"], reverse=True), query)
         return None
+
+    def _expire(self, session_id: str) -> httpx.Response:
+        """Stripe expires only an open session, and refuses one that is paid or already expired."""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return httpx.Response(404, json={"error": {"type": "invalid_request_error", "message": "No such session"}})
+        if session["status"] != "open":
+            message = 'Only Checkout Sessions with a status in ["open"] can be expired.'
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": message}})
+        session["status"] = "expired"
+        return httpx.Response(200, json=session)
 
     def _list(self, rows: list[dict[str, Any]], query: dict[str, str]) -> dict[str, Any]:
         expanded = [self._view_session(row, query) if row.get("object") == "checkout.session" else row for row in rows]
@@ -332,6 +345,9 @@ class FakeStripe:
 
     def posts(self, path: str) -> list[httpx.Request]:
         return [request for request in self.requests if request.method == "POST" and request.url.path == path]
+
+    def posts_ending(self, suffix: str) -> list[httpx.Request]:
+        return [request for request in self.requests if request.method == "POST" and request.url.path.endswith(suffix)]
 
 
 # One tier wide enough that no test here meets a purchase limit; test_purchase_limits.py covers the ladder.

@@ -211,16 +211,73 @@ async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, no
 
 
 async def check_purchase_limit(
-    db: AsyncSession, settings: BillingSettings, org: NrOrg, amount: Decimal, now: datetime
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    org: NrOrg,
+    user_id: uuid.UUID,
+    amount: Decimal,
+    now: datetime,
 ) -> None:
     """Refuse a checkout above the organization's purchase limits.
 
-    Call under ``lock_checkouts``, so the window count is exact.
+    The person's own open checkouts count until they expire. When the amount fits only without
+    them, they are expired on Stripe first: someone who backed out of a checkout and starts again
+    is not held up by the checkout they left. Call under ``lock_checkouts``, so checkouts started
+    at the same time see each other.
     """
     limit = await purchase_limit(db, settings, org, now)
     if amount <= limit.max_purchase:
         return
-    raise PurchaseRefused(422, limit.refusal(amount, settings.purchase_min))
+    without_own = await purchase_limit(db, settings, org, now, releasing=user_id)
+    if amount > without_own.max_purchase:
+        # The same sentence /me/config's limit leads the dashboard to, which also leaves them out.
+        raise PurchaseRefused(422, without_own.refusal(amount, settings.purchase_min))
+    await expire_open_checkouts(db, client, settings, org_id=org.id, user_id=user_id, now=now)
+    limit = await purchase_limit(db, settings, org, now)
+    if amount > limit.max_purchase:
+        # Stripe did not expire one of them: it may be being paid right now.
+        raise PurchaseRefused(422, limit.refusal(amount, settings.purchase_min))
+
+
+async def expire_open_checkouts(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    now: datetime,
+) -> None:
+    """Expire on Stripe the person's unpaid checkouts in the organization, so they stop counting.
+
+    A checkout stops counting only once Stripe answers that it has expired; its recorded expiry
+    is then set to ``now``. One that Stripe does not expire (paid in the meantime, or Stripe not
+    reachable) keeps counting until it is credited or expires on its own.
+    """
+    open_checkouts = (
+        await db.scalars(
+            select(NrStripeCheckout).where(
+                NrStripeCheckout.org_id == org_id,
+                NrStripeCheckout.user_id == user_id,
+                NrStripeCheckout.livemode == settings.stripe_livemode,
+                NrStripeCheckout.fulfilled_at.is_(None),
+                NrStripeCheckout.expires_at > now,
+            )
+        )
+    ).all()
+    for checkout in open_checkouts:
+        try:
+            session = await client.post(
+                f"/v1/checkout/sessions/{checkout.session_id}/expire",
+                idempotency_key=f"nr-checkout-expire:{checkout.session_id}",
+            )
+        except StripeError as exc:
+            logger.warning("Stripe did not expire checkout %s: %s", checkout.session_id, exc)
+            continue
+        if session.get("status") == "expired":
+            checkout.expires_at = now
+            logger.info("Expired checkout %s, replaced by a new one from the same person", checkout.session_id)
 
 
 async def customer_for(
@@ -312,7 +369,7 @@ async def create_checkout(
     if existing is not None:
         return _reuse_checkout(existing, credits, now)
     await check_rate_limits(db, org, user_id, now)
-    await check_purchase_limit(db, settings, org, credits, now)
+    await check_purchase_limit(db, client, settings, org, user_id, credits, now)
     customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),
