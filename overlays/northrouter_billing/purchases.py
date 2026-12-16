@@ -23,11 +23,11 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
-from northrouter_billing import notifications
+from northrouter_billing import fraud_alerts, notifications
 from northrouter_billing.adapter import NorthRouterBillingAdapter, _utc, insert_if_absent, lock_org
 from northrouter_billing.grants import GrantRejected, apply_grant, apply_status
 from northrouter_billing.models import (
@@ -38,6 +38,7 @@ from northrouter_billing.models import (
     NrStripePayment,
     _money,
 )
+from northrouter_billing.purchase_limits import purchase_limit
 from northrouter_billing.settings import BillingSettings
 from northrouter_billing.stripe_client import StripeClient, StripeError, object_id
 
@@ -73,6 +74,8 @@ CHECKOUTS_PER_USER_PER_HOUR = 10
 CHECKOUTS_PER_ORG_PER_HOUR = 30
 _CENT = Decimal("0.01")
 _ZERO = _money(0)
+# What one credit costs before the service fee and tax: purchases are whole numbers of credits.
+CREDIT_PRICE = Decimal("1.00")
 
 
 class PurchaseRefused(Exception):
@@ -149,8 +152,9 @@ def parse_purchase_amount(raw: str, settings: BillingSettings) -> Decimal:
         amount = Decimal(raw.strip())
     except (InvalidOperation, AttributeError) as exc:
         raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars") from exc
-    if not amount.is_finite() or amount != amount.quantize(_CENT):
-        raise PurchaseRefused(422, "amount_cad must be a decimal amount of Canadian dollars, to the cent")
+    if not amount.is_finite() or amount != amount.to_integral_value():
+        # Credits are sold one at a time, so Checkout and the receipt can show how many were bought.
+        raise PurchaseRefused(422, "amount_cad must be a whole number of Canadian dollars")
     if amount < settings.purchase_min or amount > settings.purchase_max:
         raise PurchaseRefused(
             422, f"amount_cad must be between {settings.purchase_min:.2f} and {settings.purchase_max:.2f}"
@@ -204,6 +208,103 @@ async def check_rate_limits(db: AsyncSession, org: NrOrg, user_id: uuid.UUID, no
     )
     if (by_user or 0) >= CHECKOUTS_PER_USER_PER_HOUR or (by_org or 0) >= CHECKOUTS_PER_ORG_PER_HOUR:
         raise PurchaseRefused(429, "Too many purchases started in the last hour. Try again later.")
+
+
+async def check_purchase_limit(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    org: NrOrg,
+    user_id: uuid.UUID,
+    amount: Decimal,
+    now: datetime,
+    expired: list[str] | None = None,
+) -> None:
+    """Refuse a checkout above the organization's purchase limits.
+
+    The person's own open checkouts count until they expire. When the amount fits only without
+    them, they are expired on Stripe first: someone who backed out of a checkout and starts again
+    is not held up by the checkout they left. Call under ``lock_checkouts``, so checkouts started
+    at the same time see each other. ``expired`` collects the sessions Stripe expired.
+    """
+    limit = await purchase_limit(db, settings, org, now)
+    if amount <= limit.max_purchase:
+        return
+    without_own = await purchase_limit(db, settings, org, now, releasing=user_id)
+    if amount > without_own.max_purchase:
+        # The same sentence /me/config's limit leads the dashboard to, which also leaves them out.
+        raise PurchaseRefused(422, without_own.refusal(amount, settings.purchase_min))
+    await expire_open_checkouts(db, client, settings, org_id=org.id, user_id=user_id, now=now, expired=expired)
+    limit = await purchase_limit(db, settings, org, now)
+    if amount > limit.max_purchase:
+        # Stripe did not expire one of them: it may be being paid right now.
+        raise PurchaseRefused(422, limit.refusal(amount, settings.purchase_min))
+
+
+async def expire_open_checkouts(
+    db: AsyncSession,
+    client: StripeClient,
+    settings: BillingSettings,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    now: datetime,
+    expired: list[str] | None = None,
+) -> None:
+    """Expire on Stripe the person's unpaid checkouts in the organization, so they stop counting.
+
+    A checkout stops counting only once Stripe answers that it has expired; its recorded expiry
+    is then set to ``now``. One that Stripe does not expire (paid in the meantime, or Stripe not
+    reachable) keeps counting until it is credited or expires on its own. Each session Stripe
+    expired is added to ``expired``, so the caller can record it even if its transaction rolls back
+    (``record_expired_checkouts``).
+    """
+    open_checkouts = (
+        await db.scalars(
+            select(NrStripeCheckout).where(
+                NrStripeCheckout.org_id == org_id,
+                NrStripeCheckout.user_id == user_id,
+                NrStripeCheckout.livemode == settings.stripe_livemode,
+                NrStripeCheckout.fulfilled_at.is_(None),
+                NrStripeCheckout.expires_at > now,
+            )
+        )
+    ).all()
+    for checkout in open_checkouts:
+        try:
+            session = await client.post(
+                f"/v1/checkout/sessions/{checkout.session_id}/expire",
+                idempotency_key=f"nr-checkout-expire:{checkout.session_id}",
+            )
+        except StripeError as exc:
+            logger.warning("Stripe did not expire checkout %s: %s", checkout.session_id, exc)
+            continue
+        if session.get("status") == "expired":
+            checkout.expires_at = now
+            if expired is not None:
+                expired.append(checkout.session_id)
+            logger.info("Expired checkout %s, replaced by a new one from the same person", checkout.session_id)
+
+
+async def record_expired_checkouts(db: AsyncSession, session_ids: list[str], at: datetime) -> None:
+    """Record checkouts Stripe has expired, after the transaction that expired them rolled back.
+
+    Without this they would keep counting against the window of everyone else in the organization
+    until their own expiry, and a retry under the same key would get back an expired Stripe page.
+    Commits.
+    """
+    if not session_ids:
+        return
+    await db.execute(
+        update(NrStripeCheckout)
+        .where(
+            NrStripeCheckout.session_id.in_(session_ids),
+            NrStripeCheckout.fulfilled_at.is_(None),
+            NrStripeCheckout.expires_at > at,
+        )
+        .values(expires_at=at)
+    )
+    await db.commit()
 
 
 async def customer_for(
@@ -274,12 +375,14 @@ async def create_checkout(
     amount: Decimal,
     client_key: str,
     billing_url: str,
+    expired: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a Checkout Session for ``amount`` credits and record it. Returns ``{id, url, expires_at}``.
 
     A repeat under the same ``client_key`` gets the session it already made, without
     asking Stripe again: the parameters include an expiry time, so Stripe would refuse
-    the key once the clock has moved on.
+    the key once the clock has moved on. ``expired`` collects the person's open sessions
+    Stripe expired to make room, which the caller records if it rolls back.
     """
     now = datetime.now(UTC)
     quote = quote_purchase(amount, settings)
@@ -295,6 +398,7 @@ async def create_checkout(
     if existing is not None:
         return _reuse_checkout(existing, credits, now)
     await check_rate_limits(db, org, user_id, now)
+    await check_purchase_limit(db, client, settings, org, user_id, credits, now, expired)
     customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),
@@ -304,13 +408,14 @@ async def create_checkout(
     }
     product: dict[str, Any] = {
         "name": PRODUCT_NAME,
-        "description": f"{credits:.2f} credits for {organization_name}. One credit is one Canadian dollar.",
+        "description": f"{credits:.0f} credits for {organization_name}.",
     }
     fee_product: dict[str, Any] = {"name": SERVICE_FEE_NAME}
     if settings.stripe_tax_code is not None:
         product["tax_code"] = settings.stripe_tax_code
         fee_product["tax_code"] = settings.stripe_tax_code
-    line_items = [_line_item(to_minor(credits), product)]
+    # One line item per credit at $1.00, so Checkout and the receipt read "North Router credits × 80".
+    line_items = [_line_item(to_minor(CREDIT_PRICE), product, quantity=int(credits))]
     if quote.service_fee > 0:
         line_items.append(_line_item(to_minor(quote.service_fee), fee_product))
     expires_at = now + CHECKOUT_LIFETIME
@@ -334,7 +439,7 @@ async def create_checkout(
     if settings.stripe_invoice_creation:
         params["invoice_creation"] = {
             "enabled": True,
-            "invoice_data": {"description": f"{credits:.2f} North Router credits", "metadata": metadata},
+            "invoice_data": {"description": f"{credits:.0f} North Router credits", "metadata": metadata},
         }
     try:
         session = await client.post(
@@ -378,9 +483,9 @@ async def create_checkout(
     return {"id": session_id, "url": url, "expires_at": expiry.isoformat()}
 
 
-def _line_item(unit_amount: int, product: dict[str, Any]) -> dict[str, Any]:
+def _line_item(unit_amount: int, product: dict[str, Any], *, quantity: int = 1) -> dict[str, Any]:
     return {
-        "quantity": 1,
+        "quantity": quantity,
         "price_data": {
             "currency": "cad",
             "unit_amount": unit_amount,
@@ -550,8 +655,9 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         logger.error("Stripe checkout %s was not credited: %s", session_id, exc.detail)
         await _alert_not_credited(db, session, exc.detail)
         return FulfilOutcome("rejected", credits=credits, detail=exc.detail)
+    fingerprint = fraud_alerts.session_fingerprint(session)
     # Recorded only once the credits are in, so a refund or dispute never reverses credits never granted.
-    await insert_if_absent(
+    recorded = await insert_if_absent(
         db,
         NrStripePayment,
         {
@@ -566,6 +672,7 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
             "currency": "CAD",
             "livemode": settings.stripe_livemode,
             "disputed": False,
+            "card_fingerprint": fingerprint,
             "created_at": datetime.now(UTC),
             "updated_at": datetime.now(UTC),
         },
@@ -575,6 +682,17 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
     if checkout is not None and checkout.fulfilled_at is None:
         checkout.fulfilled_at = datetime.now(UTC)
     await db.refresh(org)
+    payment = await db.get(NrStripePayment, session_id)
+    card_filled = False
+    if payment is not None and payment.card_fingerprint is None and fingerprint is not None:
+        # Credited earlier from a session read without its charge.
+        payment.card_fingerprint = fingerprint
+        card_filled = True
+    if recorded and payment is not None:
+        await _alert_after_purchase(db, settings, org, payment)
+    elif card_filled and payment is not None:
+        # The card was not known when the purchase was credited, so it was not checked then.
+        await fraud_alerts.alert_card_reused(db, payment, org)
     if result["granted"]:
         logger.info("Stripe checkout %s credited %s to organization %s", session_id, credits, organization_id)
         await notifications.enqueue(
@@ -585,6 +703,19 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
             payload={"credits": str(credits), "balance": str(_money(org.balance)), "checkout_session": session_id},
         )
     return FulfilOutcome("paid", credits=credits, balance_after=_money(org.balance), granted=bool(result["granted"]))
+
+
+async def _alert_after_purchase(
+    db: AsyncSession, settings: BillingSettings, org: NrOrg, payment: NrStripePayment
+) -> None:
+    """The operator alerts a newly credited purchase can raise: a card tied to fraud, a full window."""
+    await fraud_alerts.alert_card_reused(db, payment, org)
+    if settings.purchase_limit_alerts:
+        now = datetime.now(UTC)
+        # Credited purchases only: an open checkout may be abandoned, and the alert is sent once a period.
+        limit = await purchase_limit(db, settings, org, now, count_open_checkouts=False)
+        if limit.reached(settings.purchase_min):
+            await fraud_alerts.alert_limit_reached(db, org, limit, now)
 
 
 # What an operator alert about a paid, uncredited purchase tells the operator to do.
@@ -626,7 +757,10 @@ async def payment_for(
     payment = await db.scalar(select(NrStripePayment).where(NrStripePayment.payment_intent_id == payment_intent))
     if payment is not None:
         return payment
-    found = await client.get("/v1/checkout/sessions", {"payment_intent": payment_intent, "limit": 1})
+    found = await client.get(
+        "/v1/checkout/sessions",
+        {"payment_intent": payment_intent, "limit": 1, "expand": ["data.payment_intent.latest_charge"]},
+    )
     sessions = found.get("data") if isinstance(found.get("data"), list) else []
     if not sessions or not is_ours(sessions[0]):
         return None
@@ -798,7 +932,14 @@ async def apply_dispute(
                 if result["granted"]:
                     payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
             taken = await db.get(NrGrantEvent, withdrawn_key)
+        # Read here, not only for the withdrawal's alert: when the reinstatement arrives first, the
+        # late withdrawal changes nothing, and the card would never be read.
+        await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
         payment.disputed = True
+        if payment.dispute_opened_at is None:
+            # Stays set if the dispute is won, so the purchase never counts towards a higher limit.
+            payment.dispute_opened_at = when
+            payment.fraud_recorded_at = datetime.now(UTC)
         await db.refresh(org)
         # An operator's suspension is left as it is, so winning the dispute can never lift it.
         # A suspension from another dispute is taken over: it is lifted only once no dispute is open.
@@ -828,6 +969,10 @@ async def apply_dispute(
                     "Respond to the dispute in the Stripe Dashboard. If it is won, the credits are restored and",
                     "the suspension lifted automatically. If it is lost, the organization stays suspended until",
                     "an operator reactivates it.",
+                    *await fraud_alerts.same_card_lines(db, payment),
+                    *fraud_alerts.limit_lines(
+                        await purchase_limit(db, settings, org, datetime.now(UTC)), datetime.now(UTC)
+                    ),
                 ],
             )
         logger.error(
@@ -872,3 +1017,76 @@ async def apply_dispute(
         )
     logger.info("Stripe dispute %s on organization %s: funds reinstated", dispute_id, org.otari_org_id)
     return "credits restored"
+
+
+async def record_dispute_already_won(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, dispute: Mapping[str, Any]
+) -> str:
+    """Mark a purchase as once disputed, for a dispute that opened and was won while both its webhooks were missed.
+
+    The dispute moved no credits in the end, so none are moved and the status is left alone. The
+    purchase still never counts towards a higher purchase limit, and an older override is set aside.
+    """
+    payment = await db.scalar(
+        select(NrStripePayment).where(
+            NrStripePayment.payment_intent_id == object_id(dispute.get("payment_intent")),
+            NrStripePayment.livemode == settings.stripe_livemode,
+        )
+    )
+    if payment is None:
+        return "dispute is not for a credited North Router purchase"
+    await _locked_payment(db, payment)
+    if payment.dispute_opened_at is not None:
+        return "already recorded"
+    opened = dispute.get("created")
+    payment.dispute_opened_at = datetime.fromtimestamp(opened, UTC) if isinstance(opened, int) else datetime.now(UTC)
+    payment.fraud_recorded_at = datetime.now(UTC)
+    await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
+    logger.warning(
+        "Stripe dispute %s on PaymentIntent %s was opened and won while its webhooks were missed; recorded",
+        object_id(dispute),
+        payment.payment_intent_id,
+    )
+    return "recorded a dispute already won"
+
+
+EARLY_FRAUD_WARNING_APPLIED = "operator alerted"
+
+
+async def apply_early_fraud_warning(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, warning: Mapping[str, Any]
+) -> str:
+    """Record a Radar early fraud warning on its purchase and alert the operator.
+
+    The purchase then never counts towards a higher purchase limit, the organization is held at the
+    first tier, and an override set before it no longer raises the limit. Its status and credits do
+    not change.
+    """
+    payment_intent = object_id(warning.get("payment_intent"))
+    charge: Any = warning.get("charge")
+    if payment_intent is None and object_id(charge) is not None:
+        # Older API versions name only the charge.
+        charge = await client.get(f"/v1/charges/{object_id(charge)}")
+        payment_intent = object_id(charge.get("payment_intent"))
+    if payment_intent is None:
+        return "warning is not tied to a payment"
+    payment = await payment_for(db, client, settings, payment_intent)
+    if payment is None:
+        return "warning is not for a North Router credit purchase"
+    org = await _locked_payment(db, payment)
+    await fraud_alerts.remember_card(client, payment, charge)
+    if payment.early_fraud_warning_at is None:
+        created = warning.get("created")
+        payment.early_fraud_warning_at = (
+            datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
+        )
+        payment.fraud_recorded_at = datetime.now(UTC)
+    limit = await purchase_limit(db, settings, org, datetime.now(UTC))
+    await fraud_alerts.alert_early_fraud_warning(db, payment, org, warning, limit)
+    logger.error(
+        "Radar early fraud warning %s on organization %s, PaymentIntent %s",
+        object_id(warning),
+        org.otari_org_id,
+        payment_intent,
+    )
+    return EARLY_FRAUD_WARNING_APPLIED

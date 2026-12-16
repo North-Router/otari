@@ -1,5 +1,6 @@
 """The overlay's environment configuration, validated once when the overlay is bound."""
 
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -34,7 +35,7 @@ _EMAIL = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
 # only a preview version serves it; confirm the current one before changing this.
 DEFAULT_FX_STRIPE_API_VERSION = "2026-11-18.preview"
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
-DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("25"), Decimal("100"))
+DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("20"), Decimal("50"))
 DEFAULT_PURCHASE_MIN = Decimal("5")
 DEFAULT_PURCHASE_MAX = Decimal("500")
 # The stable Stripe API version every call but FX Quotes pins, so an account
@@ -54,6 +55,31 @@ MAX_STRIPE_FEE_PERCENT = Decimal("20")
 MAX_STRIPE_FEE_FIXED_CAD = Decimal("5")
 # Keeps a defaulted expiry within the one year an explicit one is allowed.
 MAX_FREE_CREDIT_EXPIRY_DAYS = 365
+
+
+@dataclass(frozen=True)
+class PurchaseTier:
+    """One step of the purchase-limit ladder, in credits (CAD)."""
+
+    settled: Decimal
+    """The settled purchases an organization needs to reach this tier."""
+    per_purchase: Decimal
+    """The most one checkout may buy."""
+    window: Decimal
+    """The most the organization may buy in the rolling window."""
+
+
+# Placeholders, to be reviewed and tested: see overlays/docs/purchase-limits-plan.md.
+DEFAULT_PURCHASE_TIERS = (
+    PurchaseTier(settled=Decimal("0"), per_purchase=Decimal("20"), window=Decimal("40")),
+    PurchaseTier(settled=Decimal("20"), per_purchase=Decimal("80"), window=Decimal("200")),
+    PurchaseTier(settled=Decimal("120"), per_purchase=Decimal("200"), window=Decimal("800")),
+    PurchaseTier(settled=Decimal("600"), per_purchase=Decimal("800"), window=Decimal("4000")),
+)
+MAX_PURCHASE_TIERS = 10
+DEFAULT_PURCHASE_SETTLE_DAYS = 14
+DEFAULT_PURCHASE_WINDOW_DAYS = 30
+MAX_PURCHASE_LIMIT_DAYS = 365
 
 SERVICE = "service"
 SERVICE_PREVIOUS = "service_previous"
@@ -97,6 +123,13 @@ class BillingSettings:
     """The credit purchases the dashboard offers as one-click amounts, in CAD."""
     purchase_min: Decimal = DEFAULT_PURCHASE_MIN
     purchase_max: Decimal = DEFAULT_PURCHASE_MAX
+    """The most any one checkout may buy, a ceiling above every organization's purchase limit."""
+    purchase_tiers: tuple[PurchaseTier, ...] = DEFAULT_PURCHASE_TIERS
+    """The purchase-limit ladder, lowest first; the first tier is where every organization starts."""
+    purchase_settle_days: int = DEFAULT_PURCHASE_SETTLE_DAYS
+    """How old a purchase must be before it counts towards a higher tier."""
+    purchase_window_days: int = DEFAULT_PURCHASE_WINDOW_DAYS
+    """The rolling window an organization's purchase total is counted over."""
     stripe_api_version: str = DEFAULT_STRIPE_API_VERSION
     stripe_webhook_secrets: tuple[str, ...] = ()
     """Each accepted webhook signing secret: the current one, then the previous during rotation."""
@@ -114,7 +147,10 @@ class BillingSettings:
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
     """The low-balance threshold, in credits, of an organization that has not set its own."""
     operator_alert_emails: tuple[str, ...] = ()
-    """Where billing alerts for the operator go: payments not credited, disputes, drift, FX fallback, stale rates."""
+    """Where billing alerts for the operator go: payments not credited, disputes, fraud warnings, drift, FX
+    fallback, stale rates."""
+    purchase_limit_alerts: bool = True
+    """Alert the operator when a purchase fills an organization's window, once per window period."""
 
     @property
     def stripe_livemode(self) -> bool:
@@ -139,14 +175,17 @@ class BillingSettings:
             f"price_currency_default={self.price_currency_default!r}, "
             f"tool_price_currency={self.tool_price_currency!r}, billing_url={self.billing_url!r}, "
             f"purchase_presets={tuple(str(p) for p in self.purchase_presets)}, purchase_min={self.purchase_min}, "
-            f"purchase_max={self.purchase_max}, stripe_api_version={self.stripe_api_version!r}, "
+            f"purchase_max={self.purchase_max}, purchase_tiers={len(self.purchase_tiers)}, "
+            f"purchase_settle_days={self.purchase_settle_days}, purchase_window_days={self.purchase_window_days}, "
+            f"stripe_api_version={self.stripe_api_version!r}, "
             f"stripe_webhook_secrets=<{len(self.stripe_webhook_secrets)} hidden>, "
             f"stripe_purchases_switch={self.stripe_purchases_switch}, "
             f"stripe_automatic_tax={self.stripe_automatic_tax}, "
             f"stripe_invoice_creation={self.stripe_invoice_creation}, stripe_tax_code={self.stripe_tax_code!r}, "
             f"stripe_fee_percent={self.stripe_fee_percent}, stripe_fee_fixed={self.stripe_fee_fixed}, "
             f"low_balance_default={self.low_balance_default}, "
-            f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>)"
+            f"operator_alert_emails=<{len(self.operator_alert_emails)} addresses>, "
+            f"purchase_limit_alerts={self.purchase_limit_alerts})"
         )
 
 
@@ -186,7 +225,7 @@ def _positive_int(environ: Mapping[str, str], name: str, default: int, maximum: 
 
 def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: Decimal) -> tuple[Decimal, ...]:
     raw = environ.get(name, "").strip()
-    error = f"{name} must be a comma-separated list of amounts, to the cent, within the purchase minimum and maximum"
+    error = f"{name} must be a comma-separated list of whole-dollar amounts within the purchase minimum and maximum"
     values: tuple[Decimal, ...]
     if not raw:
         values = DEFAULT_PURCHASE_PRESETS
@@ -196,11 +235,66 @@ def _presets(environ: Mapping[str, str], name: str, minimum: Decimal, maximum: D
         except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError(error) from exc
     presets = tuple(sorted({_money(value) for value in values}))
-    if not presets or any(
-        not minimum <= value <= maximum or value != value.quantize(Decimal("0.01")) for value in presets
-    ):
+    if not presets or any(not minimum <= value <= maximum or value != value.to_integral_value() for value in presets):
         raise ValueError(error)
     return presets
+
+
+def _purchase_tiers(environ: Mapping[str, str], name: str) -> tuple[PurchaseTier, ...]:
+    """The tier ladder: the default, or a JSON list of ``{"settled", "per_purchase", "window"}`` objects."""
+    raw = environ.get(name, "").strip()
+    error = (
+        f"{name} must be a JSON list of up to {MAX_PURCHASE_TIERS} objects with settled, per_purchase and window "
+        "amounts (settled to the cent, per_purchase and window in whole dollars, per_purchase at least 1). "
+        "The first tier starts at "
+        "settled 0, each tier needs more settled purchases than the "
+        "one before and allows at least as much, and a tier's per_purchase must not be above its window"
+    )
+    tiers: tuple[PurchaseTier, ...]
+    if not raw:
+        tiers = DEFAULT_PURCHASE_TIERS
+    else:
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list) or not all(
+                isinstance(item, dict) and set(item) == {"settled", "per_purchase", "window"} for item in parsed
+            ):
+                raise ValueError(error)
+            tiers = tuple(
+                PurchaseTier(
+                    settled=Decimal(str(item["settled"])),
+                    per_purchase=Decimal(str(item["per_purchase"])),
+                    window=Decimal(str(item["window"])),
+                )
+                for item in parsed
+            )
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(error) from exc
+    amounts = [amount for tier in tiers for amount in (tier.settled, tier.per_purchase, tier.window)]
+    if (
+        not 1 <= len(tiers) <= MAX_PURCHASE_TIERS
+        # Finite and within range before anything rounds them: quantize raises on a value too long.
+        or not all(amount.is_finite() and 0 <= amount <= MONEY_MAX for amount in amounts)
+        or not all(amount == amount.quantize(Decimal("0.01")) for amount in amounts)
+        # Purchases are whole numbers of credits, so a limit with cents could never be bought up to.
+        or not all(
+            amount == amount.to_integral_value() for tier in tiers for amount in (tier.per_purchase, tier.window)
+        )
+        or any(tier.per_purchase < 1 for tier in tiers)
+        or tiers[0].settled != 0
+        or any(tier.per_purchase > tier.window for tier in tiers)
+        or any(
+            later.settled <= earlier.settled
+            or later.per_purchase < earlier.per_purchase
+            or later.window < earlier.window
+            for earlier, later in zip(tiers, tiers[1:], strict=False)
+        )
+    ):
+        raise ValueError(error)
+    return tuple(
+        PurchaseTier(settled=_money(tier.settled), per_purchase=_money(tier.per_purchase), window=_money(tier.window))
+        for tier in tiers
+    )
 
 
 def _flag(environ: Mapping[str, str], name: str, default: bool) -> bool:
@@ -307,11 +401,19 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         raise ValueError("NORTHROUTER_BILLING_URL must be an https:// URL")
 
     purchase_min = _decimal(env, "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", DEFAULT_PURCHASE_MIN)
+    # A ceiling above every organization's purchase limit, an operator's override included.
     purchase_max = _decimal(env, "NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", DEFAULT_PURCHASE_MAX)
     if purchase_min < STRIPE_MIN_CAD:
         raise ValueError(f"NORTHROUTER_STRIPE_MIN_PURCHASE_CAD must be at least {STRIPE_MIN_CAD}")
     if purchase_max < purchase_min:
         raise ValueError("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be below NORTHROUTER_STRIPE_MIN_PURCHASE_CAD")
+    # Purchases are whole numbers of credits.
+    for name, bound in (
+        ("NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", purchase_min),
+        ("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", purchase_max),
+    ):
+        if bound != bound.to_integral_value():
+            raise ValueError(f"{name} must be a whole number of dollars")
     presets = _presets(env, "NORTHROUTER_STRIPE_PRESETS_CAD", purchase_min, purchase_max)
 
     webhook_secret = _webhook_secret(env, "NORTHROUTER_STRIPE_WEBHOOK_SECRET")
@@ -331,6 +433,22 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     # amounts and presets that are always refused.
     if purchases_switch and purchase_max > max_grant:
         raise ValueError(f"NORTHROUTER_STRIPE_MAX_PURCHASE_CAD must not be above {max_grant_name}")
+    purchase_tiers = _purchase_tiers(env, "NORTHROUTER_PURCHASE_TIERS")
+    if purchases_switch and purchase_tiers[0].per_purchase < purchase_min:
+        # A new organization could never buy anything.
+        raise ValueError(
+            "NORTHROUTER_PURCHASE_TIERS: the first tier's per_purchase must not be below "
+            "NORTHROUTER_STRIPE_MIN_PURCHASE_CAD"
+        )
+    settle_days = _positive_int(
+        env, "NORTHROUTER_PURCHASE_SETTLE_DAYS", DEFAULT_PURCHASE_SETTLE_DAYS, MAX_PURCHASE_LIMIT_DAYS
+    )
+    window_days = _positive_int(
+        env, "NORTHROUTER_PURCHASE_WINDOW_DAYS", DEFAULT_PURCHASE_WINDOW_DAYS, MAX_PURCHASE_LIMIT_DAYS
+    )
+    # Then the first tier's window total is the most a new organization can buy before anything settles.
+    if window_days < settle_days:
+        raise ValueError("NORTHROUTER_PURCHASE_WINDOW_DAYS must not be shorter than NORTHROUTER_PURCHASE_SETTLE_DAYS")
     fee_percent = _decimal(env, "NORTHROUTER_STRIPE_FEE_PERCENT", DEFAULT_STRIPE_FEE_PERCENT)
     if not Decimal("0") <= fee_percent <= MAX_STRIPE_FEE_PERCENT:
         raise ValueError(f"NORTHROUTER_STRIPE_FEE_PERCENT must be between 0 and {MAX_STRIPE_FEE_PERCENT}")
@@ -380,6 +498,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         purchase_presets=presets,
         purchase_min=purchase_min,
         purchase_max=purchase_max,
+        purchase_tiers=purchase_tiers,
+        purchase_settle_days=settle_days,
+        purchase_window_days=window_days,
         stripe_api_version=env.get("NORTHROUTER_STRIPE_API_VERSION", "").strip() or DEFAULT_STRIPE_API_VERSION,
         stripe_webhook_secrets=webhook_secrets,
         stripe_purchases_switch=purchases_switch,
@@ -390,6 +511,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         stripe_tax_code=tax_code,
         low_balance_default=low_balance_default,
         operator_alert_emails=alert_emails,
+        purchase_limit_alerts=_flag(env, "NORTHROUTER_PURCHASE_LIMIT_ALERTS", True),
     )
 
 

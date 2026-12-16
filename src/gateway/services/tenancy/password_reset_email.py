@@ -70,10 +70,6 @@ def _either(labels: list[str]) -> str:
 def render_account_exists_email(
     *, sign_in_link: str, has_password: bool, provider: str | None, asset_root: str | None
 ) -> MailMessage:
-    """Render the notice that the address already has an account, saying how it signs in.
-
-    ``provider`` is the label of the provider the account signs in with, or ``None`` when that is not known.
-    """
     if has_password:
         hint = _PASSWORD_HINT
     elif provider is not None:

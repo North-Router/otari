@@ -38,17 +38,21 @@ from northrouter_billing.models import (
     _money,
 )
 from northrouter_billing.purchases import (
+    EARLY_FRAUD_WARNING_APPLIED,
     NOT_CREDITED_ADVICE,
     PURCHASE_GRANT_PREFIX,
     FulfilOutcome,
     PurchaseRefused,
     apply_dispute,
+    apply_early_fraud_warning,
     apply_refund,
     create_checkout,
     fulfil_session,
     is_ours,
     parse_purchase_amount,
     quote_purchase,
+    record_dispute_already_won,
+    record_expired_checkouts,
 )
 from northrouter_billing.routes import SettingsDep, require_billing_service
 from northrouter_billing.settings import BillingSettings
@@ -173,6 +177,8 @@ async def create_checkout_session(
         raise HTTPException(status_code=403, detail="Verify your email address before buying credits.")
     billing_url = _billing_url(settings, config)
     organization = await OrganizationService(db, membership_listener=None).organizations.get(otari_org_id)
+    # Open checkouts Stripe expired to make room. They are recorded even if this request rolls back.
+    expired: list[str] = []
     try:
         amount = parse_purchase_amount(body.amount_cad, settings)
         created = await create_checkout(
@@ -186,12 +192,15 @@ async def create_checkout_session(
             amount=amount,
             client_key=body.idempotency_key,
             billing_url=billing_url,
+            expired=expired,
         )
     except PurchaseRefused as exc:
         await db.rollback()
+        await record_expired_checkouts(db, expired, datetime.now(UTC))
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except StripeError as exc:
         await db.rollback()
+        await record_expired_checkouts(db, expired, datetime.now(UTC))
         logger.error("Stripe refused a checkout for organization %s: %s", otari_org_id, exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
     await db.commit()
@@ -213,7 +222,7 @@ async def confirm_checkout_session(
     if checkout is None or org is None or checkout.org_id != org.id or checkout.livemode != settings.stripe_livemode:
         raise HTTPException(status_code=404, detail="Purchase not found")
     try:
-        session = await stripe.get(f"/v1/checkout/sessions/{session_id}")
+        session = await stripe.get(f"/v1/checkout/sessions/{session_id}", _WITH_CHARGE)
     except StripeError as exc:
         if exc.is_not_found:
             # Stripe reached and answered: this key's account has no such session.
@@ -427,6 +436,10 @@ def verify_signature(payload: bytes, header: str | None, secrets: tuple[str, ...
         raise SignatureError("no signature matches")
 
 
+# A session read with its charge, which carries the card's fingerprint.
+_WITH_CHARGE = {"expand": ["payment_intent.latest_charge"]}
+
+
 def _event_time(event: Mapping[str, Any]) -> datetime:
     created = event.get("created")
     return datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
@@ -448,7 +461,7 @@ async def handle_event(
         return "ignored", "event has no object"
 
     if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
-        session = await client.get(f"/v1/checkout/sessions/{obj_id}")
+        session = await client.get(f"/v1/checkout/sessions/{obj_id}", _WITH_CHARGE)
         outcome = await fulfil_session(db, settings, session)
         if outcome.status == "paid":
             return "applied", "credited" if outcome.granted else "already credited"
@@ -477,6 +490,9 @@ async def handle_event(
             effective_at=_event_time(event),
         )
         return "applied", detail
+    if event_type == "radar.early_fraud_warning.created":
+        warning = await client.get(f"/v1/radar/early_fraud_warnings/{obj_id}")
+        return "applied", await apply_early_fraud_warning(db, client, settings, warning)
     return "ignored", "event type not handled"
 
 
@@ -591,6 +607,25 @@ async def _pages(client: StripeClient, path: str, params: dict[str, Any]) -> tup
     return items, True
 
 
+async def _recent_pages(client: StripeClient, path: str, since: datetime) -> tuple[list[Mapping[str, Any]], bool]:
+    """A Stripe list, newest first, read until it reaches objects created before ``since``.
+
+    For a list whose ``created`` filter is not relied on: the objects come back newest first,
+    so reading stops at the first page that reaches back past ``since``.
+    """
+    items: list[Mapping[str, Any]] = []
+    cursor: str | None = None
+    cutoff = int(since.timestamp())
+    for _ in range(RECONCILE_PAGES):
+        page = await client.get(path, {"limit": 100, **({"starting_after": cursor} if cursor else {})})
+        batch = [item for item in page.get("data") or [] if isinstance(item, Mapping)]
+        items.extend(item for item in batch if _int(item.get("created")) >= cutoff)
+        if not page.get("has_more") or not batch or any(_int(item.get("created")) < cutoff for item in batch):
+            return items, False
+        cursor = object_id(batch[-1])
+    return items, True
+
+
 def _expected_reversed(payment: NrStripePayment, charge: Mapping[str, Any]) -> Decimal:
     refunded = _int(charge.get("amount_refunded"))
     if payment.amount_total_minor <= 0:
@@ -623,7 +658,9 @@ async def reconcile_stripe(
     client: StripeDep,
     body: ReconcileRequest | None = None,
 ) -> dict[str, Any]:
-    """Credit any paid purchase and apply any refund or dispute the webhook missed, and report drift.
+    """Credit any paid purchase and apply any refund, dispute or early fraud warning the webhook missed.
+
+    Also reports drift.
 
     Looks back three days unless ``since`` says otherwise (at most 90). A dispute is found
     by when it opened, so a reinstatement more than the window after that needs a longer
@@ -651,11 +688,20 @@ async def reconcile_stripe(
     except StripeError as exc:
         logger.error("Reconcile could not read from Stripe: %s", exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
+    failures: list[dict[str, str]] = []
+    try:
+        warnings, more_warnings = await _recent_pages(client, "/v1/radar/early_fraud_warnings", since)
+    except StripeError as exc:
+        # A key without the Radar read still reconciles everything else; the failure alert says why.
+        logger.error("Reconcile could not read early fraud warnings from Stripe: %s", exc)
+        warnings, more_warnings = [], False
+        # A 403 means the key lacks the Radar early fraud warning read.
+        failures.append({"object": "early fraud warnings", "error": f"StripeError {exc.status or 'unreachable'}"})
 
     fulfilled = 0
     refunds_applied = 0
     disputes_applied = 0
-    failures: list[dict[str, str]] = []
+    warnings_applied = 0
     drift: list[dict[str, Any]] = []
     for session in sessions:
         if not is_ours(session) or bool(session.get("livemode")) != settings.stripe_livemode:
@@ -708,6 +754,14 @@ async def reconcile_stripe(
                 )
             )
             if taken is None and not disputed:
+                # The purchase is still marked as once disputed, so it never raises the purchase limit.
+                try:
+                    await record_dispute_already_won(db, client, settings, dispute)
+                    await db.commit()
+                except Exception as exc:
+                    await db.rollback()
+                    logger.exception("Reconcile could not record dispute %s", dispute_id)
+                    failures.append({"object": dispute_id, "error": type(exc).__name__})
                 continue
         try:
             # A dispute on a payment that isn't ours comes back as a sentence, and changes nothing.
@@ -718,6 +772,26 @@ async def reconcile_stripe(
             await db.rollback()
             logger.exception("Reconcile could not apply dispute %s", dispute_id)
             failures.append({"object": dispute_id, "error": type(exc).__name__})
+    for warning in warnings:
+        if bool(warning.get("livemode")) != settings.stripe_livemode:
+            continue
+        warning_id = object_id(warning) or ""
+        warned = await db.scalar(
+            select(NrStripePayment.early_fraud_warning_at).where(
+                NrStripePayment.payment_intent_id == object_id(warning.get("payment_intent"))
+            )
+        )
+        if warned is not None:
+            continue
+        try:
+            # The listed copy is a Stripe API read, as the webhook's re-fetch is.
+            detail = await apply_early_fraud_warning(db, client, settings, warning)
+            await db.commit()
+            warnings_applied += int(detail == EARLY_FRAUD_WARNING_APPLIED)
+        except Exception as exc:
+            await db.rollback()
+            logger.exception("Reconcile could not apply early fraud warning %s", warning_id)
+            failures.append({"object": warning_id, "error": type(exc).__name__})
 
     for session in sessions:
         if not is_ours(session) or session.get("payment_status") != "paid":
@@ -783,7 +857,9 @@ async def reconcile_stripe(
         "fulfilled": fulfilled,
         "refunds_applied": refunds_applied,
         "disputes_applied": disputes_applied,
+        "checked_early_fraud_warnings": len(warnings),
+        "early_fraud_warnings_applied": warnings_applied,
         "failures": failures,
         "drift": drift,
-        "more": more_sessions or more_refunds or more_disputes,
+        "more": more_sessions or more_refunds or more_disputes or more_warnings,
     }

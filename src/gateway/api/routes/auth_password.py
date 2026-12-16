@@ -88,19 +88,8 @@ from gateway.services.tenancy.email_address import validated_email
 from gateway.services.tenancy.provisioning_service import load_bootstrap_identity
 from gateway.services.tenancy.user_service import set_password, update_password
 
-# Auth is declared on the router rather than left to arrive through
-# ``CurrentIdentity``, matching `organizations.py`: the credential check is then
-# a property of the route and not of an argument a handler could forget.
-# A deliberately generous ceiling, and deliberately *not* ``MAX_PASSWORD_BYTES``.
-# The real limit is counted in bytes, so the readable refusal ("at most 72 bytes;
-# accented characters count for more than one") has to come from
-# ``validate_new_password`` in the service rather than from a character count here.
-# A schema bound of 72 would pre-empt it with a less useful 422 and would refuse
-# a 73-character password with the wrong explanation. This bound exists only to
-# stop an absurd body being buffered and hashed, which is a different job from
-# the policy. The sign-in schema bounds its own password at ``MAX_PASSWORD_BYTES``
-# for the opposite reason: nothing longer could match a stored hash, so there is
-# no policy message to preserve there.
+# Deliberately generous: the 72-byte limit is counted in bytes and its readable refusal comes from
+# validate_new_password.
 _MAX_SUBMITTED_PASSWORD = 1024
 
 router = APIRouter(
@@ -148,10 +137,7 @@ class SetPasswordRequest(BaseModel):
             "the identity has no sign-in address yet)."
         ),
     )
-    # The column is ``varchar(255)``, so a longer address is a 500 from the
-    # driver rather than a refusal the caller can read. This bounds the raw
-    # value; ``validated_email`` bounds the normalized one, which is a different
-    # number when lower-casing lengthens the string.
+    # The column is varchar(255), so a longer address would be a 500 from the driver.
     email: str | None = Field(
         default=None,
         max_length=MAX_STORED_ADDRESS_LENGTH,
@@ -233,40 +219,16 @@ async def set_dashboard_password(
     ``reauthentication_required``), except for the unclaimed deployment's first
     claim.
     """
-    # ``verify_master_key`` returns the raw key when the request was
-    # header-authenticated and None when the session cookie authenticated it, so
-    # this is the "does the caller hold the deployment credential" signal the
-    # table in the module docstring turns on, rather than a re-read of the
-    # headers here.
     by_master_key = master_key is not None
     keep_session = _caller_session_hash(request, by_master_key=by_master_key)
-    # Resubmitting the address the identity already holds is not a change, and
-    # refusing it would break any client that keeps one form for both claiming
-    # and changing a password. Normalized on both sides, because the stored
-    # value is only lower-cased when this tree wrote it: a row from a
-    # convergence backfill or from an operator's own SQL can carry any casing,
-    # which ``UserRepository.get_by_email`` already accounts for, and comparing
-    # a normalized candidate against a raw column would refuse an identity its
-    # own address.
-    #
-    # The stored side gets ``.strip().lower()`` and not ``validated_email``,
-    # matching how ``get_by_email`` normalizes its argument. Running the shape
-    # check over a column value would raise ``InvalidEmailError`` for a stored
-    # address that is malformed or over-width once normalized, which tells a
-    # caller who submitted a perfectly good address that theirs is invalid, and
-    # quotes the stored one back at them. Those rows are exactly the ones this
-    # comparison exists for, so it must not be the thing that refuses them.
+    # Compare with strip().lower() on both sides: stored rows may carry any casing, and
+    # validated_email would raise on a malformed one.
     if body.email is not None and identity.email is not None:
         if validated_email(body.email) != identity.email.strip().lower():
             raise EmailChangeNotSupportedError
         body = body.model_copy(update={"email": None})
-    # Resolved *before* the write, not read back after it. ``set_password`` and
-    # ``update_password`` each commit, so a read placed after that commit can
-    # fail on its own and turn a change that already landed into a 500; the
-    # caller would then retry with a ``current_password`` that is no longer the
-    # current one. Nothing about the answer needs the write to have happened:
-    # the operator either already holds a password, or this very call is the one
-    # giving them one, and no other identity's password moves the switch (#702).
+    # Resolved before the write: set_password and update_password commit, and a failing read
+    # afterwards would turn a landed change into a 500.
     operator = await load_bootstrap_identity(db)
     claims_the_deployment = operator is not None and operator.id == identity.id
     was_already_claimed = operator is not None and operator.hashed_password is not None
@@ -383,12 +345,8 @@ def _throttle_password_check(request: Request, account_id: uuid.UUID) -> None:
 
 
 def _caller_session_hash(request: Request, *, by_master_key: bool) -> str | None:
-    """The stored hash of the caller's own session, so the change does not sign them out.
-
-    None for a header-authenticated caller. A request carrying header
-    credentials is never authenticated by its cookie (``get_session_identity``
-    refuses to look), so a cookie that happens to ride along on such a request
-    is not "the caller's session" and gets no exemption.
+    """None for a header-authenticated caller: a cookie riding along on such a request is not the
+    caller's session.
     """
     if by_master_key:
         return None
