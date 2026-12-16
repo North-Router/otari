@@ -320,6 +320,26 @@ async def test_a_person_s_own_abandoned_checkouts_are_expired_to_make_room(
 
 
 @pytest.mark.asyncio
+async def test_checkouts_stripe_expired_stay_expired_when_the_new_checkout_fails(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        first_key = uuid.uuid4().hex
+        first = (await _buy(client, "20", key=first_key))["id"]
+        second = (await _buy(client, "20"))["id"]
+        fake.fail_session_creates = 1
+        failed = await _try_buy(client, "20")
+        assert failed.status_code == 502
+        assert sorted(_expires(fake)) == sorted([first, second])
+        # The request rolled back, but Stripe expired both: they no longer count for anyone.
+        assert (await client.get(url, headers=SERVICE)).json()["window_used"] == "0.00"
+        retried = await _try_buy(client, "20", key=first_key)
+        assert retried.status_code == 409, "the expired page is not handed out again"
+
+
+@pytest.mark.asyncio
 async def test_a_checkout_stripe_will_not_expire_keeps_counting(
     limits_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:

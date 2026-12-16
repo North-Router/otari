@@ -625,7 +625,9 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
   covered by write access to Checkout Sessions). Each one stops counting only
   once Stripe answers that it has expired. One that Stripe does not expire,
   because it was paid in the meantime or Stripe could not be reached, keeps
-  counting. Another member's open checkout is never expired.
+  counting. If the new checkout is then refused or Stripe fails to create it,
+  the expirations Stripe confirmed are still recorded. Another member's open
+  checkout is never expired.
 - Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
   checkout, `/me/config` and operator read, so there is no cron.
 - Credits already bought can always be spent. The limits only affect buying.

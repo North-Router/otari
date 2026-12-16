@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
@@ -218,13 +218,14 @@ async def check_purchase_limit(
     user_id: uuid.UUID,
     amount: Decimal,
     now: datetime,
+    expired: list[str] | None = None,
 ) -> None:
     """Refuse a checkout above the organization's purchase limits.
 
     The person's own open checkouts count until they expire. When the amount fits only without
     them, they are expired on Stripe first: someone who backed out of a checkout and starts again
     is not held up by the checkout they left. Call under ``lock_checkouts``, so checkouts started
-    at the same time see each other.
+    at the same time see each other. ``expired`` collects the sessions Stripe expired.
     """
     limit = await purchase_limit(db, settings, org, now)
     if amount <= limit.max_purchase:
@@ -233,7 +234,7 @@ async def check_purchase_limit(
     if amount > without_own.max_purchase:
         # The same sentence /me/config's limit leads the dashboard to, which also leaves them out.
         raise PurchaseRefused(422, without_own.refusal(amount, settings.purchase_min))
-    await expire_open_checkouts(db, client, settings, org_id=org.id, user_id=user_id, now=now)
+    await expire_open_checkouts(db, client, settings, org_id=org.id, user_id=user_id, now=now, expired=expired)
     limit = await purchase_limit(db, settings, org, now)
     if amount > limit.max_purchase:
         # Stripe did not expire one of them: it may be being paid right now.
@@ -248,12 +249,15 @@ async def expire_open_checkouts(
     org_id: uuid.UUID,
     user_id: uuid.UUID,
     now: datetime,
+    expired: list[str] | None = None,
 ) -> None:
     """Expire on Stripe the person's unpaid checkouts in the organization, so they stop counting.
 
     A checkout stops counting only once Stripe answers that it has expired; its recorded expiry
     is then set to ``now``. One that Stripe does not expire (paid in the meantime, or Stripe not
-    reachable) keeps counting until it is credited or expires on its own.
+    reachable) keeps counting until it is credited or expires on its own. Each session Stripe
+    expired is added to ``expired``, so the caller can record it even if its transaction rolls back
+    (``record_expired_checkouts``).
     """
     open_checkouts = (
         await db.scalars(
@@ -277,7 +281,30 @@ async def expire_open_checkouts(
             continue
         if session.get("status") == "expired":
             checkout.expires_at = now
+            if expired is not None:
+                expired.append(checkout.session_id)
             logger.info("Expired checkout %s, replaced by a new one from the same person", checkout.session_id)
+
+
+async def record_expired_checkouts(db: AsyncSession, session_ids: list[str], at: datetime) -> None:
+    """Record checkouts Stripe has expired, after the transaction that expired them rolled back.
+
+    Without this they would keep counting against the window of everyone else in the organization
+    until their own expiry, and a retry under the same key would get back an expired Stripe page.
+    Commits.
+    """
+    if not session_ids:
+        return
+    await db.execute(
+        update(NrStripeCheckout)
+        .where(
+            NrStripeCheckout.session_id.in_(session_ids),
+            NrStripeCheckout.fulfilled_at.is_(None),
+            NrStripeCheckout.expires_at > at,
+        )
+        .values(expires_at=at)
+    )
+    await db.commit()
 
 
 async def customer_for(
@@ -348,12 +375,14 @@ async def create_checkout(
     amount: Decimal,
     client_key: str,
     billing_url: str,
+    expired: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a Checkout Session for ``amount`` credits and record it. Returns ``{id, url, expires_at}``.
 
     A repeat under the same ``client_key`` gets the session it already made, without
     asking Stripe again: the parameters include an expiry time, so Stripe would refuse
-    the key once the clock has moved on.
+    the key once the clock has moved on. ``expired`` collects the person's open sessions
+    Stripe expired to make room, which the caller records if it rolls back.
     """
     now = datetime.now(UTC)
     quote = quote_purchase(amount, settings)
@@ -369,7 +398,7 @@ async def create_checkout(
     if existing is not None:
         return _reuse_checkout(existing, credits, now)
     await check_rate_limits(db, org, user_id, now)
-    await check_purchase_limit(db, client, settings, org, user_id, credits, now)
+    await check_purchase_limit(db, client, settings, org, user_id, credits, now, expired)
     customer = await customer_for(db, client, settings, org=org, organization_name=organization_name, email=email)
     metadata = {
         "organization_id": str(org.otari_org_id),

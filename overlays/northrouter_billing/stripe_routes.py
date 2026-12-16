@@ -51,6 +51,7 @@ from northrouter_billing.purchases import (
     is_ours,
     parse_purchase_amount,
     quote_purchase,
+    record_expired_checkouts,
 )
 from northrouter_billing.routes import SettingsDep, require_billing_service
 from northrouter_billing.settings import BillingSettings
@@ -175,6 +176,8 @@ async def create_checkout_session(
         raise HTTPException(status_code=403, detail="Verify your email address before buying credits.")
     billing_url = _billing_url(settings, config)
     organization = await OrganizationService(db, membership_listener=None).organizations.get(otari_org_id)
+    # Open checkouts Stripe expired to make room. They are recorded even if this request rolls back.
+    expired: list[str] = []
     try:
         amount = parse_purchase_amount(body.amount_cad, settings)
         created = await create_checkout(
@@ -188,12 +191,15 @@ async def create_checkout_session(
             amount=amount,
             client_key=body.idempotency_key,
             billing_url=billing_url,
+            expired=expired,
         )
     except PurchaseRefused as exc:
         await db.rollback()
+        await record_expired_checkouts(db, expired, datetime.now(UTC))
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except StripeError as exc:
         await db.rollback()
+        await record_expired_checkouts(db, expired, datetime.now(UTC))
         logger.error("Stripe refused a checkout for organization %s: %s", otari_org_id, exc)
         raise HTTPException(status_code=502, detail=_STRIPE_DOWN) from exc
     await db.commit()
