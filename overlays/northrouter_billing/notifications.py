@@ -15,12 +15,13 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 from importlib import resources
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,6 +57,10 @@ RETRY_MAX_DELAY = timedelta(hours=1)
 RETRY_WINDOW = timedelta(hours=72)
 SWEEP_BATCH = 50
 _CENT = Decimal("0.01")
+# Mirrors the private namespace in src/gateway/services/health_checks/_alerts.py, duplicated rather
+# than imported across domains, the way gateway/services/mail/transports.py duplicates the event
+# filename; keep the literal in sync with that file.
+_OPERATOR_EVENT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://otari.ai/operator_event.v1")
 
 
 def credits_text(amount: Decimal) -> str:
@@ -280,10 +285,16 @@ def customer_message(
     )
 
 
-def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
+def _normalized_alert(payload: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """The title and detail lines of one operator alert, which the mail text and the event both read."""
     title = str(payload.get("title") or "Billing alert")
     lines = payload.get("lines")
-    details = "\n".join(str(line) for line in lines) if isinstance(lines, list) else ""
+    return title, [str(line) for line in lines] if isinstance(lines, list) else []
+
+
+def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
+    title, lines = _normalized_alert(payload)
+    details = "\n".join(lines)
     return render(
         "billing_operator_alert",
         subject=f"[North Router billing] {title}",
@@ -291,6 +302,24 @@ def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
         preheader=title,
         asset_root=mailer.asset_root,
     )
+
+
+def _operator_event(row: NrNotification, payload: Mapping[str, Any], deployment: str) -> dict[str, Any]:
+    """The same alert on core's machine-readable operator event schema, so a consumer reads both alike."""
+    title, lines = _normalized_alert(payload)
+    return {
+        "schema": "otari.operator_event.v1",
+        # The sweep retries a failed row for up to RETRY_WINDOW, re-rendering the same row, and
+        # insert_if_absent guarantees one row per dedupe_key, so the dedupe key is the stable
+        # identity of one alert; unlike the health path, no failure streak anchors it.
+        "event_id": str(uuid.uuid5(_OPERATOR_EVENT_NAMESPACE, row.dedupe_key)),
+        "type": "billing_operator_alert",
+        "severity": "warning",
+        # The row's own creation time, not now(): every retry of one alert must report the same moment.
+        "occurred_at": _aware(row.created_at).isoformat(),
+        "deployment": deployment,
+        "data": {"key": row.dedupe_key.removeprefix("operator:"), "title": title, "lines": lines},
+    }
 
 
 # Sending
@@ -395,7 +424,9 @@ async def _deliver(
         recipients = list(settings.operator_alert_emails)
         if not recipients:
             return "skipped", "NORTHROUTER_OPERATOR_ALERT_EMAILS is not set"
-        message = operator_message(payload, mailer)
+        # The deployment, named the way core names it: the host the mail's links point at.
+        deployment = urlsplit(mailer.asset_root or "").hostname or "this deployment"
+        message = replace(operator_message(payload, mailer), event=_operator_event(row, payload, deployment))
     else:
         reason = await _skip_reason(session, row, settings)
         if reason is not None:

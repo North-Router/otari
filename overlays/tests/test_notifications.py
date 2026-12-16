@@ -45,11 +45,15 @@ class FakeMailer:
         self.asset_root = "https://app.example.ca"
         self.refuse = refuse or set()
         self.sent: list[tuple[str, MailMessage]] = []
+        # Every send the sweep attempted, refused ones included, so a retry can be compared with the
+        # render it repeats.
+        self.attempts: list[tuple[str, MailMessage]] = []
 
     def link(self, path: str) -> str:
         return f"https://app.example.ca{path}"
 
     async def send(self, *, to: str, message: MailMessage, **_kwargs: Any) -> MailDelivery:
+        self.attempts.append((to, message))
         if to in self.refuse or "*" in self.refuse:
             return MailDelivery(delivered=False, transport="fake", reason="mailbox unavailable")
         self.sent.append((to, message))
@@ -488,6 +492,109 @@ async def test_operator_alerts_without_addresses_are_kept_and_skipped(db: AsyncS
     assert (await _sweep(db, FakeMailer()))["skipped"] == 1
     row = await db.scalar(select(NrNotification))
     assert row is not None and row.last_error == "NORTHROUTER_OPERATOR_ALERT_EMAILS is not set"
+
+
+@pytest.mark.asyncio
+async def test_an_operator_alert_mail_carries_the_event_a_consumer_parses(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_OPERATOR_ALERT_EMAILS", "ops@example.ca")
+    configure_from_environment()
+    lines = ["Checkout Session: cs_test_1", "Why: <credits> do not match"]
+    assert await notifications.alert_operator(
+        db, key="test:event", title="A paid purchase was not credited", lines=lines
+    )
+    await db.commit()
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["sent"] == 1
+    [(to, message)] = mailer.sent
+    assert to == "ops@example.ca"
+    event = message.event
+    assert event is not None
+    assert event["schema"] == "otari.operator_event.v1"
+    uuid.UUID(event["event_id"])  # A valid UUID, not merely a string.
+    assert event["type"] == "billing_operator_alert"
+    assert event["severity"] == "warning"
+    row = await db.scalar(select(NrNotification))
+    assert row is not None
+    assert event["occurred_at"] == _utc(row.created_at).isoformat()
+    assert event["deployment"] == "app.example.ca"  # The mailer's asset_root host.
+    assert event["data"] == {"key": "test:event", "title": "A paid purchase was not credited", "lines": lines}
+
+
+@pytest.mark.asyncio
+async def test_the_operator_event_and_the_mail_text_cannot_drift_apart(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NORTHROUTER_OPERATOR_ALERT_EMAILS", "ops@example.ca")
+    configure_from_environment()
+    lines = ["Checkout Session: cs_test_1", "Why: <credits> do not match"]
+    await notifications.alert_operator(db, key="test:parity", title="A paid purchase was not credited", lines=lines)
+    await db.commit()
+    mailer = FakeMailer()
+    await _sweep(db, mailer)
+    [(_to, message)] = mailer.sent
+    event = message.event
+    assert event is not None
+    data = event["data"]
+    assert data["title"] in message.text
+    for line in data["lines"]:
+        assert line in message.text
+
+
+@pytest.mark.asyncio
+async def test_an_operator_alert_retried_by_the_sweep_repeats_its_event(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The consumer's dedupe contract: one alert delivered twice is still one event.
+
+    The sweep re-renders a failed row and tries it again, so the re-sent message
+    must carry the same event_id and occurred_at as the first attempt.
+    """
+    monkeypatch.setenv("NORTHROUTER_OPERATOR_ALERT_EMAILS", "ops@example.ca")
+    configure_from_environment()
+    await notifications.alert_operator(db, key="test:retry", title="A purchase was not credited", lines=["a"])
+    await db.commit()
+    [row] = await _rows(db)
+    start = _utc(row.created_at)
+
+    failing = FakeMailer(refuse={"*"})
+    assert (await _sweep(db, failing, start))["retrying"] == 1
+    working = FakeMailer()
+    assert (await _sweep(db, working, start + timedelta(minutes=1)))["sent"] == 1
+
+    first = failing.attempts[0][1].event
+    again = working.sent[0][1].event
+    assert first is not None and again is not None
+    assert again["event_id"] == first["event_id"]
+    assert again["occurred_at"] == first["occurred_at"]
+
+
+@pytest.mark.asyncio
+async def test_two_operator_alerts_get_two_event_ids(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NORTHROUTER_OPERATOR_ALERT_EMAILS", "ops@example.ca")
+    configure_from_environment()
+    await notifications.alert_operator(db, key="test:first", title="First", lines=[])
+    await notifications.alert_operator(db, key="test:second", title="Second", lines=[])
+    await db.commit()
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["sent"] == 2
+    event_ids = []
+    for _to, message in mailer.sent:
+        assert message.event is not None
+        event_ids.append(message.event["event_id"])
+    assert len(set(event_ids)) == 2
+
+
+@pytest.mark.asyncio
+async def test_customer_mail_carries_no_event(db: AsyncSession) -> None:
+    org_id, _org_row, _owner = await _org(db, "20")
+    await _spend(db, org_id, "16")  # 4: at or below the default 5
+    mailer = FakeMailer()
+    assert (await _sweep(db, mailer))["sent"] == 1
+    [(_to, message)] = mailer.sent
+    assert message.subject.endswith("is low on credits")
+    assert message.event is None
 
 
 def test_every_overlay_mail_renders_against_the_current_layout() -> None:
