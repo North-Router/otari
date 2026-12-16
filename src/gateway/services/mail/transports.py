@@ -107,37 +107,38 @@ def build_mime(envelope: MailEnvelope) -> MIMEMultipart:
     Shared rather than per-transport: what a message *is* does not depend on how
     it travels.
     """
-    message = MIMEMultipart("alternative")
-    # Plain text first, then HTML: per RFC 2046, a mail client renders the last
-    # alternative it understands, so this is the order that prefers HTML.
-    message.attach(MIMEText(envelope.message.text, "plain"))
-    message.attach(MIMEText(envelope.message.html, "html"))
     event = envelope.message.event
-    top: MIMEMultipart = message
-    if event is not None:
-        top = MIMEMultipart("mixed")
-        top.attach(message)
-        top.attach(_event_part(event))
+    message = MIMEMultipart("mixed" if event is not None else "alternative")
+    # With an event the two body parts sit in an inner alternative beside it; without one,
+    # this stays the plain multipart/alternative it has always been.
+    body = MIMEMultipart("alternative") if event is not None else message
     subject = sanitize_header_value(envelope.message.subject)
     # A subject that holds "=?" is encoded, because a mail client would decode it as an encoded word.
-    top["Subject"] = Charset("utf-8").header_encode(subject) if "=?" in subject else subject
+    message["Subject"] = Charset("utf-8").header_encode(subject) if "=?" in subject else subject
     # sender_name is not a value a caller would already have sanitized (unlike
     # the subject): a stray CR/LF in it would raise HeaderParseError on every
     # send, silently and from then on, with one warning line that never points
     # at the From name as the cause.
-    top["From"] = _from_header(
+    message["From"] = _from_header(
         sanitize_header_value(envelope.sender_name), sanitize_header_value(envelope.sender_email)
     )
-    top["To"] = sanitize_header_value(envelope.to)
+    message["To"] = sanitize_header_value(envelope.to)
     if envelope.reply_to:
-        top["Reply-To"] = sanitize_header_value(envelope.reply_to)
+        message["Reply-To"] = sanitize_header_value(envelope.reply_to)
     # Receivers score their absence as spam and smtplib adds neither. The
     # Message-ID domain follows the sender so the id stays a real domain-literal
     # where the host's own hostname is meaningless (containers).
-    top["Date"] = formatdate(usegmt=True)
+    message["Date"] = formatdate(usegmt=True)
     sender_domain = sanitize_header_value(envelope.sender_email).rpartition("@")[2].strip()
-    top["Message-ID"] = make_msgid(domain=sender_domain or None)
-    return top
+    message["Message-ID"] = make_msgid(domain=sender_domain or None)
+    # Plain text first, then HTML: per RFC 2046, a mail client renders the last
+    # alternative it understands, so this is the order that prefers HTML.
+    body.attach(MIMEText(envelope.message.text, "plain"))
+    body.attach(MIMEText(envelope.message.html, "html"))
+    if event is not None:
+        message.attach(body)
+        message.attach(_event_part(event))
+    return message
 
 
 _REFUSED_STEPS: tuple[tuple[type[smtplib.SMTPResponseException], str], ...] = (
