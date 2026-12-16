@@ -270,7 +270,9 @@ async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | No
         await db.execute(
             select(NrPurchaseLimitEvent.action, NrPurchaseLimitEvent.created_at)
             .where(NrPurchaseLimitEvent.org_id == org_id)
-            .order_by(NrPurchaseLimitEvent.created_at.desc())
+            # Override changes are made under the organization's row lock, so times do not tie in
+            # practice; the id makes the order the same on every read if they ever do.
+            .order_by(NrPurchaseLimitEvent.created_at.desc(), NrPurchaseLimitEvent.id.desc())
             .limit(1)
         )
     ).first()

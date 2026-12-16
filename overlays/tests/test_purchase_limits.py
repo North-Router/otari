@@ -785,6 +785,22 @@ async def test_an_organization_not_allowed_to_buy_shows_no_limit(
     assert config["purchase_blocked_reason"] == "not_allowed" and config["purchase_limit"] is None
 
 
+@pytest.mark.asyncio
+async def test_reading_the_limits_of_an_organization_never_billed_creates_nothing(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, _user, _workspace, _key = await seed_tenancy_org(db)
+    async with _client(db, fake) as client:
+        read = await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)
+        unknown = await client.get(f"{BASE}/orgs/{uuid.uuid4()}/purchase-limits", headers=SERVICE)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert (body["purchases_allowed"], body["automatic_tier"], body["per_purchase_max"]) == (False, 0, "20.00")
+    assert body["history"] == []
+    assert await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id)) is None
+    assert unknown.status_code == 404
+
+
 # Concurrency
 
 
