@@ -35,7 +35,7 @@ _EMAIL = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
 # only a preview version serves it; confirm the current one before changing this.
 DEFAULT_FX_STRIPE_API_VERSION = "2026-11-18.preview"
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
-DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("25"), Decimal("100"))
+DEFAULT_PURCHASE_PRESETS = (Decimal("10"), Decimal("20"), Decimal("50"))
 DEFAULT_PURCHASE_MIN = Decimal("5")
 DEFAULT_PURCHASE_MAX = Decimal("500")
 # The stable Stripe API version every call but FX Quotes pins, so an account
