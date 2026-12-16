@@ -707,7 +707,8 @@ async def _alert_after_purchase(
     await fraud_alerts.alert_card_reused(db, payment, org)
     if settings.purchase_limit_alerts:
         now = datetime.now(UTC)
-        limit = await purchase_limit(db, settings, org, now)
+        # Credited purchases only: an open checkout may be abandoned, and the alert is sent once a period.
+        limit = await purchase_limit(db, settings, org, now, count_open_checkouts=False)
         if limit.reached(settings.purchase_min):
             await fraud_alerts.alert_limit_reached(db, org, limit, now)
 

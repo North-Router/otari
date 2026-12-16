@@ -366,6 +366,40 @@ async def test_a_purchase_that_fills_the_window_alerts_the_operator_once(
 
 
 @pytest.mark.asyncio
+async def test_an_open_checkout_does_not_count_towards_the_limit_alert(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        abandoned = (await _buy(client, "20"))["id"]
+        paid = (await _buy(client, "20"))["id"]
+        fake.pay(paid)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[paid]))
+        assert await _alerts(db) == {}, "$20 is bought; the open checkout may never be paid"
+        # It is paid after all: now the window is full, and the alert for this period is still owed.
+        fake.pay(abandoned)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[abandoned]))
+    org = await _org(db, org_id)
+    lines = (await _alerts(db))[f"limit-reached:{org.id}:{window_period(datetime.now(UTC), 30)}"]
+    assert "Bought in the last 30 days: $40" in lines
+
+
+@pytest.mark.asyncio
+async def test_the_limit_alert_names_an_override_in_force(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        override = {"per_purchase_max": "30", "window_max": "30", "reason": "Trial customer"}
+        url = f"{BASE}/orgs/{org_id}/purchase-limits"
+        assert (await client.put(url, json=override, headers=SERVICE)).status_code == 200
+        session_id = (await _buy(client, "30"))["id"]
+        fake.pay(session_id)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+    org = await _org(db, org_id)
+    lines = (await _alerts(db))[f"limit-reached:{org.id}:{window_period(datetime.now(UTC), 30)}"]
+    assert "Limit: an operator's override, $30 per purchase and $30 per 30 days" in lines
+
+
+@pytest.mark.asyncio
 async def test_limit_alerts_can_be_turned_off(
     limits_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
 ) -> None:

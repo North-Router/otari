@@ -278,7 +278,13 @@ async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | No
 
 
 async def purchase_limit(
-    db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime, *, releasing: uuid.UUID | None = None
+    db: AsyncSession,
+    settings: BillingSettings,
+    org: NrOrg,
+    now: datetime,
+    *,
+    releasing: uuid.UUID | None = None,
+    count_open_checkouts: bool = True,
 ) -> PurchaseLimit:
     """``org``'s limits at ``now``, and when it can next buy if it cannot now.
 
@@ -286,20 +292,27 @@ async def purchase_limit(
     person starts expires their open ones first when it needs their room (``create_checkout``), so
     what they are shown does not count checkouts they abandoned. Under ``lock_checkouts`` on
     PostgreSQL, checkouts started at the same time see each other.
+
+    With ``count_open_checkouts`` false, only credited purchases fill the window: what an alert
+    about a full window needs, since an open checkout may never be paid.
     """
     tiers = settings.purchase_tiers
     # Open checkouts are read before payments. Crediting does not take lock_checkouts, so a checkout
     # credited between the two reads is then counted twice, as open and as paid, rather than not at all.
     checkouts = (
-        await db.execute(
-            select(NrStripeCheckout.credits, NrStripeCheckout.expires_at, NrStripeCheckout.user_id).where(
-                NrStripeCheckout.org_id == org.id,
-                NrStripeCheckout.livemode == settings.stripe_livemode,
-                NrStripeCheckout.fulfilled_at.is_(None),
-                NrStripeCheckout.expires_at > now,
+        (
+            await db.execute(
+                select(NrStripeCheckout.credits, NrStripeCheckout.expires_at, NrStripeCheckout.user_id).where(
+                    NrStripeCheckout.org_id == org.id,
+                    NrStripeCheckout.livemode == settings.stripe_livemode,
+                    NrStripeCheckout.fulfilled_at.is_(None),
+                    NrStripeCheckout.expires_at > now,
+                )
             )
-        )
-    ).all()
+        ).all()
+        if count_open_checkouts
+        else []
+    )
     settled = await settled_credits(db, settings, org.id, now)
     flags = await _flags(db, settings, org.id)
     override = override_of(org)
