@@ -635,8 +635,12 @@ dashboard shows as it is, and no call reaches Stripe:
 `max_purchase` is the smaller of the per-purchase maximum and the room left in
 the window, so the dashboard greys out any preset above it, and
 `purchase_limit` gives `window_days`, `per_purchase_max`,
-`window_max`, `window_used`, `window_remaining` and `room_frees_at` (when the
-oldest purchase or open checkout in the window stops counting). When the room
+`window_max`, `window_used`, `window_remaining` and `room_frees_at`.
+`room_frees_at` is set only while less than the minimum purchase can be bought:
+it is the first time the minimum purchase can be bought again, if nothing else
+is bought before then. It counts purchases leaving the window, open checkouts
+expiring, purchases settling into a higher tier and an override expiring. The
+refusal sentence and the operator's limit alert give the same date. When the room
 left is below the minimum purchase, `purchase_blocked_reason` is
 `limit_reached`. Tiers and how to reach the next are never returned.
 

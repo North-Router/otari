@@ -252,9 +252,6 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         await _buy(client, "15")
         config = await _config(client)
         assert config["max_purchase"] == "5.000000" and config["can_purchase"] is True
-        # The first open checkout is the first to stop counting, when it expires.
-        frees = datetime.fromisoformat(config["purchase_limit"]["room_frees_at"])
-        assert frees == datetime.fromisoformat(first["expires_at"])
         refused = await _try_buy(client, "10")
         assert refused.status_code == 422
         assert refused.json()["detail"] == "Your organization can add up to $5 more for now."
@@ -263,6 +260,9 @@ async def test_a_new_organization_can_buy_its_first_tier_and_open_checkouts_coun
         config = await _config(client)
         assert config["can_purchase"] is False and config["purchase_blocked_reason"] == "limit_reached"
         assert config["purchase_limit"]["window_remaining"] == "0.00"
+        # More can be bought once the first open checkout expires.
+        frees = datetime.fromisoformat(config["purchase_limit"]["room_frees_at"])
+        assert frees == datetime.fromisoformat(first["expires_at"])
         reached = await _try_buy(client, "5")
         assert reached.status_code == 422
         assert reached.json()["detail"].startswith("Your organization has reached its purchase limit for now.")
@@ -323,8 +323,56 @@ async def test_a_purchase_leaves_the_window_after_its_days(limits_on: None, db: 
         limit = (await _config(client))["purchase_limit"]
     # Both have settled (tier 1: 200 in the window), but only the newer one is still in the window.
     assert limit["window_used"] == "30.00" and limit["window_remaining"] == "170.00"
-    frees = datetime.fromisoformat(limit["room_frees_at"])
-    assert timedelta(hours=11) < frees - datetime.now(UTC) < timedelta(hours=13)
+    assert limit["room_frees_at"] is None, "it can buy now, so there is no date to wait for"
+
+
+def _days_until(value: str) -> float:
+    return (datetime.fromisoformat(value) - datetime.now(UTC)) / timedelta(days=1)
+
+
+@pytest.mark.asyncio
+async def test_the_date_more_can_be_bought_counts_purchases_settling(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "20", days_ago=1)
+    await _payment(db, org_id, "20", days_ago=1)
+    async with await _signed_in(db, owner, fake) as client:
+        config = await _config(client)
+        assert config["purchase_blocked_reason"] == "limit_reached"
+        # The window frees up in 29 days, but the purchases settle in 13 and reach tier 1 (200 per 30 days).
+        assert 12.9 < _days_until(config["purchase_limit"]["room_frees_at"]) < 13.1
+        refused = await _try_buy(client, "5")
+    frees = datetime.fromisoformat(config["purchase_limit"]["room_frees_at"])
+    assert refused.json()["detail"].endswith(f"You can add more credits starting {frees:%b} {frees.day}, {frees.year}.")
+
+
+@pytest.mark.asyncio
+async def test_the_date_more_can_be_bought_is_when_the_window_is_back_under_its_limit(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    # Bought before the limits existed: 110 in the window, far over tier 0's 40.
+    await _payment(db, org_id, "10", days_ago=29)
+    await _payment(db, org_id, "100", days_ago=5)
+    async with await _signed_in(db, owner, fake) as client:
+        limit = (await _config(client))["purchase_limit"]
+    # The 10 leaves the window tomorrow, but 100 is still over 40. In 9 days the 100 settles, which
+    # reaches tier 1 (110 settled), and 200 per 30 days leaves room for 80 more.
+    assert 8.9 < _days_until(limit["room_frees_at"]) < 9.1
+
+
+@pytest.mark.asyncio
+async def test_the_date_more_can_be_bought_while_held_by_a_fraud_warning(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "20", days_ago=1, warned=True)
+    await _payment(db, org_id, "20", days_ago=2)
+    async with await _signed_in(db, owner, fake) as client:
+        limit = (await _config(client))["purchase_limit"]
+    # Held at tier 0, so settling raises nothing: more can be bought when the older purchase leaves the window.
+    assert 27.9 < _days_until(limit["room_frees_at"]) < 28.1
 
 
 # Promotion
@@ -670,4 +718,3 @@ async def test_pg_a_purchase_credited_while_the_window_is_read_still_counts(
     assert credited
     # 20 paid and 20 open: the paid one may be counted twice, but never left out.
     assert limit.window_used >= Decimal("40")
-

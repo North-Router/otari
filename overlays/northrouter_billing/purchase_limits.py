@@ -108,7 +108,9 @@ class PurchaseLimit:
     purchased_in_window: Decimal
     open_checkouts: Decimal
     room_frees_at: datetime | None
-    """When the oldest purchase or open checkout in the window stops counting; ``None`` when nothing counts."""
+    """When the organization can next buy the minimum purchase, if it cannot now: when enough purchases or
+    checkouts stop counting, or purchases settle into a higher tier. ``None`` when it can buy now, or when
+    no date can be given."""
 
     @property
     def window_used(self) -> Decimal:
@@ -124,7 +126,7 @@ class PurchaseLimit:
 
         Rounded down to whole credits, which is all a checkout can buy.
         """
-        return _money(min(self.per_purchase_max, self.window_remaining).to_integral_value(rounding=ROUND_FLOOR))
+        return _whole(min(self.per_purchase_max, self.window_remaining))
 
     def customer_view(self, minimum: Decimal) -> dict[str, Any]:
         """What ``/me/config`` shows: the limit in force and the room left, never the tier or how to reach the next."""
@@ -167,6 +169,22 @@ class PurchaseLimit:
                 text += f" You can add more credits starting {_date(self.room_frees_at)}."
             return text
         return f"Your organization can add up to {dollars(self.max_purchase)} more for now."
+
+
+@dataclass(frozen=True)
+class _Recent:
+    """A purchase in the window."""
+
+    credits: Decimal
+    """What it counts in the window: the credits it granted, refunded or not."""
+    settles: Decimal
+    """What it adds to the settled purchases once it is old enough: its net credits, or nothing if flagged."""
+    created_at: datetime
+
+
+def _whole(value: Decimal) -> Decimal:
+    """Rounded down to whole credits, which is all a checkout can buy."""
+    return _money(value.to_integral_value(rounding=ROUND_FLOOR))
 
 
 def _amount(value: Decimal | None) -> str | None:
@@ -252,7 +270,10 @@ async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | No
 
 
 async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime) -> PurchaseLimit:
-    """``org``'s limits at ``now``. Under ``lock_checkouts`` on PostgreSQL the window count is exact."""
+    """``org``'s limits at ``now``, and when it can next buy if it cannot now.
+
+    Under ``lock_checkouts`` on PostgreSQL, checkouts started at the same time see each other.
+    """
     tiers = settings.purchase_tiers
     # Open checkouts are read before payments. Crediting does not take lock_checkouts, so a checkout
     # credited between the two reads is then counted twice, as open and as paid, rather than not at all.
@@ -268,8 +289,6 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
     ).all()
     settled = await settled_credits(db, settings, org.id, now)
     flags = await _flags(db, settings, org.id)
-    tier_index = automatic_tier(tiers, settled, held=flags.disputed or flags.warned)
-    per_purchase, window = tiers[tier_index].per_purchase, tiers[tier_index].window
     override = override_of(org)
     if override is not None:
         override = replace(override, set_at=await _override_set_at(db, org.id))
@@ -279,28 +298,76 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
         and flags.flagged_at is not None
         and (override.set_at is None or override.set_at <= flags.flagged_at)
     )
-    amounts = override.amounts(tiers) if override is not None and override.applies(now) else None
-    if amounts is not None and superseded:
-        # Set before a dispute or early fraud warning: it can still lower the limit, but not raise it.
-        per_purchase, window = min(per_purchase, amounts[0]), min(window, amounts[1])
-    elif amounts is not None:
-        per_purchase, window = amounts
-    # The deployment's ceiling applies to every organization, an override included. A tier above it
-    # is read as the ceiling: NORTHROUTER_STRIPE_MAX_PURCHASE_CAD is at most the max grant.
-    per_purchase = min(per_purchase, settings.purchase_max)
-
-    window_start = now - timedelta(days=settings.purchase_window_days)
-    purchases = (
-        await db.execute(
-            select(NrStripePayment.credits_granted, NrStripePayment.created_at).where(
-                NrStripePayment.org_id == org.id,
-                NrStripePayment.livemode == settings.stripe_livemode,
-                NrStripePayment.created_at > window_start,
-            )
+    settle = timedelta(days=settings.purchase_settle_days)
+    window_length = timedelta(days=settings.purchase_window_days)
+    recent = [
+        _Recent(
+            credits=_money(granted),
+            # What it adds to the settled purchases once it is old enough: nothing if it was flagged.
+            settles=_money(granted - reversed_) if disputed_at is None and warned_at is None else _ZERO,
+            created_at=_utc(created),
         )
-    ).all()
-    frees = [_utc(created) + timedelta(days=settings.purchase_window_days) for _credits, created in purchases]
-    frees += [_utc(expires) for _credits, expires in checkouts]
+        for granted, reversed_, created, disputed_at, warned_at in (
+            await db.execute(
+                select(
+                    NrStripePayment.credits_granted,
+                    NrStripePayment.credits_reversed,
+                    NrStripePayment.created_at,
+                    NrStripePayment.dispute_opened_at,
+                    NrStripePayment.early_fraud_warning_at,
+                ).where(
+                    NrStripePayment.org_id == org.id,
+                    NrStripePayment.livemode == settings.stripe_livemode,
+                    NrStripePayment.created_at > now - window_length,
+                )
+            )
+        ).all()
+    ]
+    opens = [(_money(credits), _utc(expires)) for credits, expires in checkouts]
+
+    def limits_at(at: datetime) -> tuple[int, Decimal, Decimal, bool]:
+        """The automatic tier, the per-purchase and window maximums, and whether the override is in force.
+
+        ``at`` is now or later: purchases settle and overrides expire as time passes. Settled purchases
+        are those at ``now`` plus the ones in the window that are old enough by ``at``; the window is at
+        least as long as the settling period, so no purchase that can still settle is outside it.
+        """
+        settled_then = settled + sum(
+            (purchase.settles for purchase in recent if now - settle < purchase.created_at <= at - settle), _ZERO
+        )
+        tier_index = automatic_tier(tiers, settled_then, held=flags.disputed or flags.warned)
+        per_purchase, window = tiers[tier_index].per_purchase, tiers[tier_index].window
+        amounts = override.amounts(tiers) if override is not None and override.applies(at) else None
+        if amounts is not None and superseded:
+            # Set before a dispute or early fraud warning: it can still lower the limit, but not raise it.
+            per_purchase, window = min(per_purchase, amounts[0]), min(window, amounts[1])
+        elif amounts is not None:
+            per_purchase, window = amounts
+        # The deployment's ceiling applies to every organization, an override included. A tier above it
+        # is read as the ceiling: NORTHROUTER_STRIPE_MAX_PURCHASE_CAD is at most the max grant.
+        return tier_index, min(per_purchase, settings.purchase_max), window, amounts is not None and not superseded
+
+    def most_at(at: datetime) -> Decimal:
+        """The most one checkout could buy at ``at`` if nothing else were bought until then."""
+        _tier, per_purchase, window, _in_force = limits_at(at)
+        used = sum((purchase.credits for purchase in recent if purchase.created_at > at - window_length), _ZERO)
+        used += sum((credits for credits, expires in opens if expires > at), _ZERO)
+        return _whole(min(per_purchase, max(_ZERO, window - used)))
+
+    # When the next minimum purchase is possible. The limit changes only when a purchase leaves the
+    # window or settles, a checkout expires or the override expires, so those are the times to try.
+    next_purchase_at = None
+    if most_at(now) < settings.purchase_min:
+        changes = {purchase.created_at + window_length for purchase in recent}
+        changes |= {purchase.created_at + settle for purchase in recent if purchase.settles > 0}
+        changes |= {expires for _credits, expires in opens}
+        if override is not None and override.expires_at is not None:
+            changes.add(override.expires_at)
+        next_purchase_at = next(
+            (at for at in sorted(changes) if at > now and most_at(at) >= settings.purchase_min), None
+        )
+
+    tier_index, per_purchase, window, in_force = limits_at(now)
     return PurchaseLimit(
         automatic_tier=tier_index,
         settled=settled,
@@ -308,11 +375,11 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
         held_by_fraud_warning=flags.warned,
         override=override,
         override_superseded=superseded,
-        override_in_force=amounts is not None and not superseded,
+        override_in_force=in_force,
         per_purchase_max=_money(per_purchase),
         window_max=_money(window),
         window_days=settings.purchase_window_days,
-        purchased_in_window=_money(sum((_money(credits) for credits, _created in purchases), _ZERO)),
-        open_checkouts=_money(sum((_money(credits) for credits, _expires in checkouts), _ZERO)),
-        room_frees_at=min(frees) if frees else None,
+        purchased_in_window=_money(sum((purchase.credits for purchase in recent), _ZERO)),
+        open_checkouts=_money(sum((credits for credits, _expires in opens), _ZERO)),
+        room_frees_at=next_purchase_at,
     )
