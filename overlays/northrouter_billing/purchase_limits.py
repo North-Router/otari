@@ -52,8 +52,9 @@ class PurchaseLimitOverride:
     def amounts(self, tiers: tuple[PurchaseTier, ...]) -> tuple[Decimal, Decimal] | None:
         """The per-purchase and window amounts it sets; ``None`` if the stored values are incomplete."""
         if self.tier is not None:
-            # A tier the ladder no longer has is read as its top tier.
-            chosen = tiers[min(self.tier, len(tiers) - 1)]
+            # A tier the ladder no longer has is read as its top tier. The routes never store a negative
+            # tier; one written to the database directly is read as the first tier, never the top.
+            chosen = tiers[max(0, min(self.tier, len(tiers) - 1))]
             return chosen.per_purchase, chosen.window
         if self.per_purchase is not None and self.window is not None:
             return self.per_purchase, self.window
@@ -102,6 +103,8 @@ class PurchaseLimit:
     Such an override can only lower the limit."""
     override_in_force: bool
     """Whether the override replaces the automatic tier now: it has not expired and is not superseded."""
+    override_lowering: bool
+    """Whether a superseded override lowers the limit below the automatic tier's now."""
     per_purchase_max: Decimal
     window_max: Decimal
     window_days: int
@@ -353,8 +356,9 @@ async def purchase_limit(
     ]
     opens = [(_money(credits), _utc(expires)) for credits, expires, user_id in checkouts if user_id != releasing]
 
-    def limits_at(at: datetime) -> tuple[int, Decimal, Decimal, bool]:
-        """The automatic tier, the per-purchase and window maximums, and whether the override is in force.
+    def limits_at(at: datetime) -> tuple[int, Decimal, Decimal, bool, bool]:
+        """The automatic tier, the per-purchase and window maximums, whether the override is in force,
+        and whether a superseded override lowers the limit.
 
         ``at`` is now or later: purchases settle and overrides expire as time passes. Settled purchases
         are those at ``now`` plus the ones in the window that are old enough by ``at``; the window is at
@@ -364,6 +368,7 @@ async def purchase_limit(
             (purchase.settles for purchase in recent if now - settle < purchase.created_at <= at - settle), _ZERO
         )
         tier_index = automatic_tier(tiers, settled_then, held=flags.disputed or flags.warned)
+        automatic = (min(tiers[tier_index].per_purchase, settings.purchase_max), tiers[tier_index].window)
         per_purchase, window = tiers[tier_index].per_purchase, tiers[tier_index].window
         amounts = override.amounts(tiers) if override is not None and override.applies(at) else None
         if amounts is not None and superseded:
@@ -373,11 +378,14 @@ async def purchase_limit(
             per_purchase, window = amounts
         # The deployment's ceiling applies to every organization, an override included. A tier above it
         # is read as the ceiling: NORTHROUTER_STRIPE_MAX_PURCHASE_CAD is at most the max grant.
-        return tier_index, min(per_purchase, settings.purchase_max), window, amounts is not None and not superseded
+        per_purchase = min(per_purchase, settings.purchase_max)
+        in_force = amounts is not None and not superseded
+        lowering = amounts is not None and superseded and (per_purchase, window) != automatic
+        return tier_index, per_purchase, window, in_force, lowering
 
     def most_at(at: datetime) -> Decimal:
         """The most one checkout could buy at ``at`` if nothing else were bought until then."""
-        _tier, per_purchase, window, _in_force = limits_at(at)
+        _tier, per_purchase, window, _in_force, _lowering = limits_at(at)
         used = sum((purchase.credits for purchase in recent if purchase.created_at > at - window_length), _ZERO)
         used += sum((credits for credits, expires in opens if expires > at), _ZERO)
         return _whole(min(per_purchase, max(_ZERO, window - used)))
@@ -395,7 +403,7 @@ async def purchase_limit(
             (at for at in sorted(changes) if at > now and most_at(at) >= settings.purchase_min), None
         )
 
-    tier_index, per_purchase, window, in_force = limits_at(now)
+    tier_index, per_purchase, window, in_force, lowering = limits_at(now)
     return PurchaseLimit(
         automatic_tier=tier_index,
         settled=settled,
@@ -404,6 +412,7 @@ async def purchase_limit(
         override=override,
         override_superseded=superseded,
         override_in_force=in_force,
+        override_lowering=lowering,
         per_purchase_max=_money(per_purchase),
         window_max=_money(window),
         window_days=settings.purchase_window_days,

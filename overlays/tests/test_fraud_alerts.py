@@ -1,7 +1,8 @@
 """Operator alerts about possible card fraud and full purchase windows.
 
 Radar early fraud warnings, a card tied to fraud paying for another organization, and a
-purchase filling an organization's window. None of them changes a status or a limit.
+purchase filling an organization's window. None of them changes a status or credits. A
+recorded early fraud warning holds the organization at the first purchase-limit tier.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from test_stripe import (
 )
 
 from conftest import SERVICE_TOKEN, configure_from_environment
+from northrouter_billing import fraud_alerts
 from northrouter_billing.fraud_alerts import window_period
 from northrouter_billing.models import NrNotification, NrOrg, NrStripeEvent, NrStripePayment
 from northrouter_billing.purchases import fulfil_session
@@ -99,7 +101,7 @@ async def test_a_purchase_records_the_card_that_paid(purchases_on: None, db: Asy
 
 
 @pytest.mark.asyncio
-async def test_an_early_fraud_warning_alerts_the_operator_once_and_changes_nothing(
+async def test_an_early_fraud_warning_alerts_the_operator_once_and_keeps_status_and_credits(
     purchases_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
     org_id, client, session_id = await _purchase(db, fake, amount="30")
@@ -433,6 +435,50 @@ async def test_a_warning_is_applied_when_its_charge_cannot_be_read(
     assert payment.early_fraud_warning_at is not None and payment.card_fingerprint is None
     lines = (await _alerts(db))[f"early-fraud-warning:{warning['id']}"]
     assert "The card that paid is not known, so other organizations it paid for cannot be listed." in lines
+
+
+@pytest.mark.asyncio
+async def test_card_lists_put_fraud_first_then_the_newest_and_say_when_more_are_left_out(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fraud_alerts, "SAME_CARD_LISTED", 2)
+    flagged_org, flagged_client, flagged_session = await _purchase(db, fake, card="fp_many")
+    async with aclosing(flagged_client):
+        first_warning = fake.early_fraud_warning(flagged_session)
+        await _deliver(flagged_client, fake.event("radar.early_fraud_warning.created", first_warning))
+    ordinary = []
+    for _ in range(3):
+        org_id, other, _session = await _purchase(db, fake, card="fp_many")
+        await other.aclose()
+        ordinary.append(org_id)
+    _org_id, client, session_id = await _purchase(db, fake, card="fp_many")
+    warning = fake.early_fraud_warning(session_id)
+    async with aclosing(client):
+        await _deliver(client, fake.event("radar.early_fraud_warning.created", warning))
+    lines = (await _alerts(db))[f"early-fraud-warning:{warning['id']}"]
+    start = lines.index("The same card also paid for these organizations' purchases:")
+    listed = lines[start + 1 : start + 4]
+    assert listed[0].startswith(f"- Organization {flagged_org}:") and "early fraud warning" in listed[0]
+    assert listed[1].startswith(f"- Organization {ordinary[-1]}:"), "then the newest"
+    assert listed[2] == "- More purchases with this card are not listed."
+
+
+@pytest.mark.asyncio
+async def test_a_second_warning_names_the_override_in_force_and_no_hold(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, client, session_id = await _purchase(db, fake)
+    async with aclosing(client):
+        await _deliver(client, fake.event("radar.early_fraud_warning.created", fake.early_fraud_warning(session_id)))
+        reviewed = {"per_purchase_max": "100", "window_max": "200", "reason": "Reviewed the warning"}
+        url = f"{BASE}/orgs/{org_id}/purchase-limits"
+        assert (await client.put(url, json=reviewed, headers=SERVICE)).status_code == 200
+        second = fake.early_fraud_warning(session_id)
+        await _deliver(client, fake.event("radar.early_fraud_warning.created", second))
+    lines = (await _alerts(db))[f"early-fraud-warning:{second['id']}"]
+    assert "Purchase limit now: $100 per purchase and $200 per 30 days." in lines
+    assert any(line.startswith("This is the operator's override set on") for line in lines)
+    assert not any("held at the first tier" in line for line in lines)
 
 
 # A full purchase window

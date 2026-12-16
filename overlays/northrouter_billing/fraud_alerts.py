@@ -1,7 +1,9 @@
 """Operator alerts about possible card fraud and about purchase limits.
 
-None of these alerts changes an organization's status or purchase limit; they tell an
-operator what to look at. They go through the alert outbox, in the caller's transaction.
+The alerts themselves change nothing; they tell an operator what to look at. (Recording an
+early fraud warning, which ``purchases.apply_early_fraud_warning`` does before its alert,
+holds the organization at the first purchase-limit tier.) They go through the alert outbox,
+in the caller's transaction.
 
 - A Radar early fraud warning on a purchase.
 - A card already tied to a dispute or an early fraud warning paying for another
@@ -18,7 +20,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from northrouter_billing import notifications
@@ -83,10 +85,15 @@ def unspent_at_most(payment: NrStripePayment, org: NrOrg) -> Decimal:
 
 async def same_card_elsewhere(
     db: AsyncSession, payment: NrStripePayment, *, flagged_only: bool = False
-) -> list[tuple[NrStripePayment, NrOrg]]:
-    """Other organizations' purchases paid by the payment's card, oldest first."""
+) -> tuple[list[tuple[NrStripePayment, NrOrg]], bool]:
+    """Up to ``SAME_CARD_LISTED`` other organizations' purchases paid by the payment's card, and whether
+    there are more.
+
+    Those disputed or with an early fraud warning come first, then the newest, so a long history of
+    ordinary purchases never hides one tied to fraud.
+    """
     if payment.card_fingerprint is None:
-        return []
+        return [], False
     query = (
         select(NrStripePayment, NrOrg)
         .join(NrOrg, NrOrg.id == NrStripePayment.org_id)
@@ -95,12 +102,16 @@ async def same_card_elsewhere(
             NrStripePayment.org_id != payment.org_id,
             NrStripePayment.livemode.is_(payment.livemode),
         )
-        .order_by(NrStripePayment.created_at)
-        .limit(SAME_CARD_LISTED)
+        .order_by(case((_FLAGGED, 0), else_=1), NrStripePayment.created_at.desc())
+        .limit(SAME_CARD_LISTED + 1)
     )
     if flagged_only:
         query = query.where(_FLAGGED)
-    return [(row, org) for row, org in (await db.execute(query)).all()]
+    rows = [(row, org) for row, org in (await db.execute(query)).all()]
+    return rows[:SAME_CARD_LISTED], len(rows) > SAME_CARD_LISTED
+
+
+_MORE_NOT_LISTED = "- More purchases with this card are not listed."
 
 
 def _day(value: datetime | None) -> str:
@@ -128,19 +139,20 @@ async def same_card_lines(db: AsyncSession, payment: NrStripePayment) -> list[st
     """Lines for an alert about a payment: the other organizations its card paid for, if any."""
     if payment.card_fingerprint is None:
         return ["", "The card that paid is not known, so other organizations it paid for cannot be listed."]
-    others = await same_card_elsewhere(db, payment)
+    others, more = await same_card_elsewhere(db, payment)
     if not others:
         return ["", "This card has not paid for any other organization."]
     return [
         "",
         "The same card also paid for these organizations' purchases:",
         *(_purchase_line(row, org) for row, org in others),
+        *([_MORE_NOT_LISTED] if more else []),
     ]
 
 
 async def alert_card_reused(db: AsyncSession, payment: NrStripePayment, org: NrOrg) -> bool:
     """Alert when a card tied to a dispute or early fraud warning pays for another organization."""
-    flagged = await same_card_elsewhere(db, payment, flagged_only=True)
+    flagged, more = await same_card_elsewhere(db, payment, flagged_only=True)
     if not flagged:
         return False
     logger.warning(
@@ -160,6 +172,7 @@ async def alert_card_reused(db: AsyncSession, payment: NrStripePayment, org: NrO
             "",
             "The same card paid for these purchases, which were disputed or had an early fraud warning:",
             *(_purchase_line(row, other) for row, other in flagged),
+            *([_MORE_NOT_LISTED] if more else []),
             "",
             *_actions(org),
         ],
@@ -173,7 +186,14 @@ def limit_lines(limit: PurchaseLimit, now: datetime) -> list[str]:
         f"Purchase limit now: {dollars(limit.per_purchase_max)} per purchase and "
         f"{dollars(limit.window_max)} per {limit.window_days} days.",
     ]
-    if limit.held_by_fraud_warning:
+    if limit.override is not None and limit.override_in_force:
+        # Set after every dispute and fraud warning recorded so far, so the hold does not apply.
+        lines.append(
+            f"This is the operator's override set on {_day(limit.override.set_at)}, which replaces the "
+            "automatic tier. It was set after the organization's disputes and early fraud warnings were "
+            "recorded. Remove it or set a lower one if this changes the decision."
+        )
+    elif limit.held_by_fraud_warning:
         lines.append(
             "The organization is held at the first tier because a purchase had an early fraud warning. "
             "The hold stays until an operator sets an override."
@@ -237,6 +257,11 @@ async def alert_limit_reached(db: AsyncSession, org: NrOrg, limit: PurchaseLimit
     """Tell the operator a purchase filled an organization's window, at most once per window period."""
     if limit.override_in_force:
         tier = "an operator's override"
+    elif limit.override_lowering:
+        tier = (
+            f"tier {limit.automatic_tier}, lowered by an operator's override set before a dispute or "
+            "early fraud warning"
+        )
     else:
         tier = f"tier {limit.automatic_tier}"
     return await notifications.alert_operator(

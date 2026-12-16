@@ -1056,7 +1056,12 @@ EARLY_FRAUD_WARNING_APPLIED = "operator alerted"
 async def apply_early_fraud_warning(
     db: AsyncSession, client: StripeClient, settings: BillingSettings, warning: Mapping[str, Any]
 ) -> str:
-    """Record a Radar early fraud warning on its purchase and alert the operator. Nothing else changes."""
+    """Record a Radar early fraud warning on its purchase and alert the operator.
+
+    The purchase then never counts towards a higher purchase limit, the organization is held at the
+    first tier, and an override set before it no longer raises the limit. Its status and credits do
+    not change.
+    """
     payment_intent = object_id(warning.get("payment_intent"))
     charge: Any = warning.get("charge")
     if payment_intent is None and object_id(charge) is not None:

@@ -147,9 +147,10 @@ class BillingSettings:
     low_balance_default: Decimal = DEFAULT_LOW_BALANCE_THRESHOLD
     """The low-balance threshold, in credits, of an organization that has not set its own."""
     operator_alert_emails: tuple[str, ...] = ()
+    """Where billing alerts for the operator go: payments not credited, disputes, fraud warnings, drift, FX
+    fallback, stale rates."""
     purchase_limit_alerts: bool = True
     """Alert the operator when a purchase fills an organization's window, once per window period."""
-    """Where billing alerts for the operator go: payments not credited, disputes, drift, FX fallback, stale rates."""
 
     @property
     def stripe_livemode(self) -> bool:
@@ -244,7 +245,8 @@ def _purchase_tiers(environ: Mapping[str, str], name: str) -> tuple[PurchaseTier
     raw = environ.get(name, "").strip()
     error = (
         f"{name} must be a JSON list of up to {MAX_PURCHASE_TIERS} objects with settled, per_purchase and window "
-        "amounts (settled to the cent, per_purchase and window in whole dollars). The first tier starts at "
+        "amounts (settled to the cent, per_purchase and window in whole dollars, per_purchase at least 1). "
+        "The first tier starts at "
         "settled 0, each tier needs more settled purchases than the "
         "one before and allows at least as much, and a tier's per_purchase must not be above its window"
     )
@@ -271,12 +273,14 @@ def _purchase_tiers(environ: Mapping[str, str], name: str) -> tuple[PurchaseTier
     amounts = [amount for tier in tiers for amount in (tier.settled, tier.per_purchase, tier.window)]
     if (
         not 1 <= len(tiers) <= MAX_PURCHASE_TIERS
-        or not all(amount.is_finite() and amount == amount.quantize(Decimal("0.01")) for amount in amounts)
+        # Finite and within range before anything rounds them: quantize raises on a value too long.
+        or not all(amount.is_finite() and 0 <= amount <= MONEY_MAX for amount in amounts)
+        or not all(amount == amount.quantize(Decimal("0.01")) for amount in amounts)
         # Purchases are whole numbers of credits, so a limit with cents could never be bought up to.
         or not all(
             amount == amount.to_integral_value() for tier in tiers for amount in (tier.per_purchase, tier.window)
         )
-        or any(amount > MONEY_MAX for amount in amounts)
+        or any(tier.per_purchase < 1 for tier in tiers)
         or tiers[0].settled != 0
         or any(tier.per_purchase > tier.window for tier in tiers)
         or any(

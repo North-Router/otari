@@ -38,7 +38,7 @@ from gateway.models.tenancy import User as TenancyUser
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
 from northrouter_billing.adapter import NorthRouterBillingAdapter
 from northrouter_billing.models import NrNotification, NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
-from northrouter_billing.purchase_limits import automatic_tier, purchase_limit
+from northrouter_billing.purchase_limits import PurchaseLimitOverride, automatic_tier, purchase_limit
 from northrouter_billing.purchases import fulfil_session
 from northrouter_billing.settings import DEFAULT_PURCHASE_TIERS, PurchaseTier, current_settings, load_settings
 
@@ -175,6 +175,7 @@ def _ladder(*tiers: tuple[str, str, str]) -> str:
         _ladder(("0", "20", "40"), ("0", "20", "40")),
         _ladder(("0", "20", "40"), ("9", "10", "40")),
         _ladder(("0", "20", "40"), ("9", "20", "30")),
+        _ladder(("0", "20", "40"), ("1" + "0" * 30, "20", "40")),
     ],
     ids=[
         "not_json",
@@ -189,11 +190,23 @@ def _ladder(*tiers: tuple[str, str, str]) -> str:
         "settled_does_not_rise",
         "per_purchase_falls",
         "window_falls",
+        "too_long_to_round",
     ],
 )
 def test_a_ladder_that_does_not_rise_from_zero_is_refused(tiers: str) -> None:
     with pytest.raises(ValueError, match="NORTHROUTER_PURCHASE_TIERS"):
         load_settings({**PURCHASES, "NORTHROUTER_PURCHASE_TIERS": tiers})
+
+
+@pytest.mark.parametrize("tier", [("0", "-20", "40"), ("0", "0", "40"), ("0", "20", "-40")])
+def test_a_ladder_with_no_usable_amounts_is_refused_with_purchases_off(tier: tuple[str, str, str]) -> None:
+    with pytest.raises(ValueError, match="NORTHROUTER_PURCHASE_TIERS"):
+        load_settings({"NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN, "NORTHROUTER_PURCHASE_TIERS": _ladder(tier)})
+
+
+def test_a_negative_override_tier_reads_as_the_first() -> None:
+    override = PurchaseLimitOverride(tier=-1, per_purchase=None, window=None, expires_at=None)
+    assert override.amounts(DEFAULT_PURCHASE_TIERS) == (Decimal("20"), Decimal("40"))
 
 
 def test_the_window_must_cover_the_settling_period_and_the_first_tier_the_minimum() -> None:
@@ -727,6 +740,31 @@ async def test_an_older_override_still_lowers_the_limit(limits_on: None, db: Asy
         status = (await client.get(url, headers=SERVICE)).json()
     assert (status["automatic_tier"], status["held_by_dispute"], status["override"]["superseded"]) == (3, False, True)
     assert (status["source"], status["per_purchase_max"], status["window_max"]) == ("automatic", "10.00", "100.00")
+
+
+@pytest.mark.asyncio
+async def test_the_limit_alert_says_when_an_older_override_lowers_the_tier(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "600", days_ago=40)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        pinned = {"per_purchase_max": "10", "window_max": "30", "reason": "Watching this one"}
+        assert (await client.put(url, json=pinned, headers=SERVICE)).status_code == 200
+        await _backdate_overrides(db, org_id, timedelta(days=1))
+        # A dispute opened after the override and was won: the override is older, and still lowers.
+        await _payment(db, org_id, "10", days_ago=0.01, dispute_opened=True)
+        for _ in range(2):
+            session_id = (await _buy(client, "10"))["id"]
+            fake.pay(session_id)
+            await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+    alerts = (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+    [lines] = [json.loads(row.payload_json)["lines"] for row in alerts if "limit-reached" in row.dedupe_key]
+    assert (
+        "Limit: tier 3, lowered by an operator's override set before a dispute or early fraud warning, "
+        "$10 per purchase and $30 per 30 days"
+    ) in lines
 
 
 @pytest.mark.asyncio
