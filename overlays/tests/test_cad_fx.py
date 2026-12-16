@@ -163,7 +163,7 @@ def test_settings_read_credit_names_and_still_accept_the_usd_spellings() -> None
 def test_settings_default_to_usd_prices_and_the_agreed_purchase_options() -> None:
     settings = load_settings(TOKEN)
     assert (settings.price_currency_default, settings.tool_price_currency) == ("USD", "USD")
-    assert settings.purchase_presets == (Decimal("10.000000"), Decimal("25.000000"), Decimal("100.000000"))
+    assert settings.purchase_presets == (Decimal("10.000000"), Decimal("20.000000"), Decimal("50.000000"))
     assert (settings.purchase_min, settings.purchase_max) == (Decimal("5.000000"), Decimal("500.000000"))
     assert settings.fx_margin_percent == Decimal("0") and settings.fx_max_age_minutes == 90
     assert (settings.fx_refuse_after_hours, settings.fx_max_change_percent) == (24, Decimal("5"))
@@ -775,16 +775,17 @@ async def test_billing_config_is_readable_by_any_member_and_offers_no_purchase_b
         "can_purchase": False,
         "purchase_blocked_reason": "unavailable",
         "automatic_tax": True,
-        "presets": ["10.000000", "25.000000", "100.000000"],
+        "presets": ["10.000000", "20.000000", "50.000000"],
         "preset_quotes": [
             {"credits": "10.00", "service_fee": "0.91", "subtotal": "10.91"},
-            {"credits": "25.00", "service_fee": "1.67", "subtotal": "26.67"},
-            {"credits": "100.00", "service_fee": "5.48", "subtotal": "105.48"},
+            {"credits": "20.00", "service_fee": "1.42", "subtotal": "21.42"},
+            {"credits": "50.00", "service_fee": "2.94", "subtotal": "52.94"},
         ],
         "service_fee": {"percent": "4.2", "fixed": "0.37", "tax_allowance_percent": "15"},
         "invoices_enabled": False,
         "min_purchase": "5.000000",
         "max_purchase": "500.000000",
+        "purchase_limit": None,
         "min_available": "1.000000",
         "billing_url": None,
     }

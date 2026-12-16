@@ -41,6 +41,8 @@ NORTHROUTER_FX_FALLBACK=bank_of_canada
 NORTHROUTER_BILLING_URL=https://app.northrouter.ca/billing
 NORTHROUTER_STRIPE_WEBHOOK_SECRET=whsec_...       # with the key, turns on the webhook
 NORTHROUTER_STRIPE_PURCHASES_ENABLED=true         # off by default: purchases deploy dark
+NORTHROUTER_PURCHASE_SETTLE_DAYS=14
+NORTHROUTER_PURCHASE_WINDOW_DAYS=30
 NORTHROUTER_LOW_BALANCE_DEFAULT=5.00
 NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 ```
@@ -63,11 +65,14 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_FX_MAX_CHANGE_PERCENT` | A refreshed base rate that moves more than this percentage from the stored one is not stored, so an inverted or malformed quote cannot misprice every call. Above 0 and at most 50; defaults to 5. See [Refreshing rates](#refreshing-rates) for storing a real move. |
 | `NORTHROUTER_FX_FALLBACK` | Where a refresh turns when Stripe is not configured, fails, or its rate is refused: `bank_of_canada` (the default) or `none`. |
 | `NORTHROUTER_BILLING_URL` | Where a customer adds funds. A refused request carries it as `billing_url` and the `Otari-Billing-Url` header. Unset, refusals carry no link. |
-| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,25,100`, `5` and `500`. Each preset is to the cent. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_STRIPE_PRESETS_CAD`, `NORTHROUTER_STRIPE_MIN_PURCHASE_CAD`, `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` | The purchase amounts `/me/config` offers: `10,20,50`, `5` and `500`. The presets suit the first [purchase limit](#purchase-limits) tier ($20 per purchase): a new organization can choose $10 or $20, and $50 opens at the next tier. Purchases are whole numbers of credits, so the presets and both bounds are whole dollars. The maximum is a ceiling above every organization's [purchase limit](#purchase-limits), an operator's override included. With purchases enabled, the maximum must not be above `NORTHROUTER_MAX_GRANT`, or the overlay refuses to start. |
+| `NORTHROUTER_PURCHASE_TIERS` | The [purchase limit](#purchase-limits) ladder, as JSON: `[{"settled": "0", "per_purchase": "20", "window": "40"}, ...]`, up to 10 tiers, amounts in credits, none negative: `settled` to the cent, `per_purchase` and `window` in whole dollars, `per_purchase` at least 1. The first tier starts at `settled` 0; each later tier needs more settled purchases and allows at least as much; `per_purchase` is never above `window`. With purchases enabled, the first tier's `per_purchase` must not be below the minimum purchase. Unset, the default ladder below applies. Changing it needs a restart. |
+| `NORTHROUTER_PURCHASE_SETTLE_DAYS`, `NORTHROUTER_PURCHASE_WINDOW_DAYS` | How old a purchase must be to count towards a higher tier, and the rolling window an organization's purchases are totalled over. 1 to 365; default 14 and 30. The window must not be shorter than the settling period. |
+| `NORTHROUTER_PURCHASE_LIMIT_ALERTS` | `false` stops the operator alert sent when a purchase fills an organization's window (see [Fraud alerts](#fraud-alerts)). Defaults to on. |
 | `NORTHROUTER_STRIPE_WEBHOOK_SECRET`, `NORTHROUTER_STRIPE_WEBHOOK_SECRET_PREVIOUS` | The webhook endpoint's signing secret, and a second one accepted while it rotates. Needs the secret key. Unset, the webhook answers `404`. |
 | `NORTHROUTER_STRIPE_PURCHASES_ENABLED` | `true` lets owners and admins buy credits in the organizations an operator has allowed (see [Allowing purchases](#allowing-purchases)). Needs the key and a webhook secret, and refuses to start without them. Defaults to off, so the key can be set for exchange rates alone. |
 | `NORTHROUTER_LOW_BALANCE_DEFAULT` | The low-balance mail's threshold, in credits, for an organization that has not set its own. Zero or more; defaults to 5. |
-| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
+| `NORTHROUTER_OPERATOR_ALERT_EMAILS` | Up to 10 comma-separated addresses that get operator alerts: a paid purchase not credited, a dispute, a Radar early fraud warning, a card tied to fraud paying for another organization, a purchase filling an organization's window, reconcile drift, a refresh that fell back to the Bank of Canada, an exchange rate no source can refresh. Unset, alerts are recorded and skipped. |
 | `NORTHROUTER_STRIPE_AUTOMATIC_TAX` | Stripe Tax on every purchase. Defaults on; switch it off only in a sandbox whose Stripe Tax is not set up. |
 | `NORTHROUTER_STRIPE_INVOICE_CREATION` | A Stripe invoice for every purchase, which Stripe bills for. Defaults off: the customer still gets Stripe's receipt, and `/me/config` reports `invoices_enabled: false` so the dashboard hides the invoice links. |
 | `NORTHROUTER_STRIPE_FEE_PERCENT`, `NORTHROUTER_STRIPE_FEE_FIXED_CAD` | What the [service fee](#the-service-fee) assumes Stripe keeps from a payment: a percentage of the total, tax included, 0 to 20, and a fixed amount in CAD, 0 to 5, to the cent. Default `4.2` and `0.37` (the C$0.30 card fee plus C$0.07 for Radar). Set both to 0 for no fee. |
@@ -143,6 +148,8 @@ capability:
 | `POST /orgs/{organization_id}/grants` | Service token or master key |
 | `POST /orgs/{organization_id}/status` | Service token or master key |
 | `PUT /orgs/{organization_id}/purchases` | Service token or master key |
+| `GET /orgs/{organization_id}/purchase-limits` | Service token or master key |
+| `PUT /orgs/{organization_id}/purchase-limits`, `DELETE /orgs/{organization_id}/purchase-limits` | Service token or master key |
 | `POST /orgs/{organization_id}/lots/{lot_id}/expire` | Service token or master key |
 | `GET /free-tier/models` | Service token or master key |
 | `PUT /free-tier/models` | Service token or master key |
@@ -442,13 +449,14 @@ Stripe Customer, creates a Checkout Session (card only, CAD, Stripe Tax, an
 invoice only when `NORTHROUTER_STRIPE_INVOICE_CREATION` is on, 31-minute expiry)
 and returns its `url`; the dashboard sends the browser there. One credit is one
 Canadian dollar, and the session charges the credits plus a
-[service fee](#the-service-fee), before tax.
+[service fee](#the-service-fee), before tax. Purchases are whole numbers of
+credits: an amount with cents is refused with `422`.
 
 Only an owner or admin with a verified email address, in an organization that
 an operator has allowed and that is not suspended, can buy. `/me/config` says
 why the button is off in `purchase_blocked_reason`: `unavailable`,
-`not_allowed`, `not_a_manager`, `suspended` or `email_unverified`, in that
-order. `purchases_enabled` is the deployment's switch alone, and says the
+`not_allowed`, `not_a_manager`, `suspended`, `email_unverified` or
+`limit_reached` (see [Purchase limits](#purchase-limits)), in that order. `purchases_enabled` is the deployment's switch alone, and says the
 purchase history can be read. In an organization that is not allowed it stays
 `true`, `can_purchase` is `false` with `not_allowed`, and `POST
 /me/checkout-sessions` answers `404` without calling Stripe. Its purchase
@@ -525,7 +533,9 @@ extra cent. With the defaults the divisor is `1 - 0.042 * 1.15 = 0.9517`:
 | 100.00 | 5.48 | 105.48 | 119.19 |
 | 500.00 | 25.78 | 525.78 | 594.13 |
 
-Checkout shows two lines, "North Router credits" and "Service fee", both taxed
+Checkout shows two lines, "North Router credits" (one unit per credit at
+$1.00, so the receipt reads "North Router credits × 80") and "Service fee",
+both taxed
 the same way (`NORTHROUTER_STRIPE_TAX_CODE` applies to both), and Stripe adds
 the tax line. The session metadata carries `credits` and `service_fee`, and the
 recorded checkout keeps the credits and the amount before tax, which fulfilment
@@ -563,6 +573,201 @@ setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
 adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
 
+### Purchase limits
+
+Once purchases are allowed, each organization can buy only so much, until it
+has a payment history. North Router pays the upstream providers as soon as
+inference runs, and a stolen card's dispute arrives weeks later, so the limits
+bound what one account can buy and spend before its first dispute could
+arrive. A customer cannot raise their own limit by buying quickly: only
+purchases old enough to have been disputed count. The design, the options
+considered and the open questions are in the [purchase limits
+plan](docs/purchase-limits-plan.md).
+
+Each tier gives two limits: the most one checkout may buy, and the most the
+organization may buy in the last `NORTHROUTER_PURCHASE_WINDOW_DAYS`. The
+default ladder, in credits (placeholders, to be reviewed):
+
+| Tier | Settled purchases at least | Per purchase | In the 30-day window |
+| --- | --- | --- | --- |
+| 0 | (starting tier) | 20 | 40 |
+| 1 | 20 | 80 | 200 |
+| 2 | 120 | 200 | 800 |
+| 3 | 600 | 800 | 4,000 |
+
+`NORTHROUTER_STRIPE_MAX_PURCHASE_CAD` (default 500) stays a ceiling on any
+one checkout, so tier 3 allows 500 per purchase unless it is raised.
+
+- **Settled purchases** are the credits of every purchase credited at least
+  `NORTHROUTER_PURCHASE_SETTLE_DAYS` ago, minus what its refunds took back. A
+  purchase that was ever disputed never counts, even once the dispute is won
+  (`nr_stripe_payments.dispute_opened_at`). A purchase that had a Radar early
+  fraud warning never counts either (`early_fraud_warning_at`). Grants and free
+  credit never count.
+- **An organization with a purchase still disputed** (a dispute open, or lost)
+  is held at tier 0. The dispute's own handling (credits removed, organization
+  suspended) is unchanged.
+- **An organization with a purchase that had an early fraud warning** is held
+  at tier 0 for good, even if the purchase is refunded. Only an operator's
+  override lifts the hold.
+- **The window** counts every purchase in it at the credits it granted (a
+  refund frees no room), plus every checkout still open and unexpired, so
+  several sessions opened at once cannot each fit the room left and then all
+  be paid. The count runs under the same advisory locks as the hourly limits,
+  so on PostgreSQL checkouts started at the same time cannot together go over
+  the limit. Crediting a purchase does not take those locks. The count reads
+  open checkouts before payments, so a purchase credited while the count runs
+  is counted twice (as open and as paid) rather than not at all.
+- **A person's own open checkouts** are left out of the limit `/me/config`
+  shows them, so someone who backed out of a checkout is not blocked by it.
+  When they start a checkout that fits only without them, the overlay first
+  expires those checkouts on Stripe (`POST /v1/checkout/sessions/{id}/expire`,
+  covered by write access to Checkout Sessions). Each one stops counting only
+  once Stripe answers that it has expired. One that Stripe does not expire,
+  because it was paid in the meantime or Stripe could not be reached, keeps
+  counting. If the new checkout is then refused or Stripe fails to create it,
+  the expirations Stripe confirmed are still recorded. Another member's open
+  checkout is never expired.
+- **A checkout paid but not yet credited** (the webhook is failing) counts as
+  open only until its recorded expiry, 31 minutes after it started. After that
+  it counts nowhere until it is credited, so during a webhook outage an
+  organization can pay for more than its window, and reconcile later credits
+  all of it. Run reconcile every 15 minutes, as [Reconcile](#reconcile) says,
+  to keep this short.
+- Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
+  checkout, `/me/config` and operator read, so there is no cron.
+- Credits already bought can always be spent. The limits only affect buying.
+
+A checkout above the limit is refused with `422` and a short sentence the
+dashboard shows as it is, and no call reaches Stripe:
+
+| Refused because | `detail` |
+| --- | --- |
+| Above the per-purchase maximum | This amount is above your organization's current purchase limit. |
+| Above the room left in the window | Your organization can add up to $5 of credits for now. |
+| Less than the minimum purchase left | Your organization has reached its purchase limit for now. You can add more credits starting Jan 9, 2027. |
+
+`/me/config` gives the organization's own limit once it is allowed to buy.
+`max_purchase` is the smaller of the per-purchase maximum and the room left in
+the window, so the dashboard greys out any preset above it, and
+`purchase_limit` gives `window_days`, `per_purchase_max`,
+`window_max`, `window_used`, `window_remaining` and `room_frees_at`.
+`room_frees_at` is set only while less than the minimum purchase can be bought:
+it is the first time the minimum purchase can be bought again, if nothing else
+is bought before then. It counts purchases leaving the window, open checkouts
+expiring, purchases settling into a higher tier and an override expiring. The
+refusal sentence and the operator's limit alert give the same date. When the room
+left is below the minimum purchase, `purchase_blocked_reason` is
+`limit_reached`. Tiers and how to reach the next are never returned.
+
+An operator reads an organization's limits, and why it has them:
+
+```bash
+curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN"
+```
+
+The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`,
+`held_by_fraud_warning`, the `override` if any, `source` (`automatic` or `override`), the limits in force,
+the window, and the last 50 override changes in `history`. Reading creates no
+billing row: an organization never billed is shown as a new one would be. Setting
+or removing an override takes the organization's row lock, so two changes at
+once are applied one after the other.
+
+An override replaces the automatic tier, to raise a limit (a known customer on
+day one) or lower it (pin a suspicious organization at tier 0). It gives either
+a `tier` of the ladder or both amounts, an optional `expires_at`, and a
+`reason` kept for audit:
+
+```bash
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"per_purchase_max": "300", "window_max": "5000", "expires_at": "2027-03-01T00:00:00Z", "reason": "Signed contract"}'
+
+curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"tier": 0, "reason": "Card shared with a disputed organization"}'
+
+curl -X DELETE "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
+  -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Back to automatic"}'
+```
+
+A `tier` override follows the ladder as configured, and reads a tier the
+ladder no longer has as its top tier. The routes never store a negative tier;
+one written to the database directly is read as tier 0. Explicit amounts are whole dollars, with `per_purchase_max`
+between the minimum purchase and `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`, and
+`window_max` at least that. An expired override stays visible (`active:
+false`) until it is replaced or removed, and the automatic tier applies. An
+organization that lost a dispute, or had an early fraud warning, stays at tier
+0 until an operator sets an override.
+
+An override set before one of the organization's purchases was disputed (a won
+dispute included) or had an early fraud warning no longer raises the limit. It
+still lowers it: the limit is the smaller of the override and the automatic
+tier. The read shows it with `superseded: true` and `source: automatic`. To
+raise the limit again, the operator sets a new override. When an override was
+set is read from `nr_purchase_limit_events`, and is in the read as `set_at`. It
+is compared with when the overlay recorded the dispute or warning
+(`nr_stripe_payments.fraud_recorded_at`, added by migration
+`nr_0014_fraud_recorded_at`), not with Stripe's time for it. Stripe's time can be
+earlier than an override an operator set while the webhook was still on its way,
+and that override is set aside too. Each change is recorded in `nr_purchase_limit_events` with who made
+it, and logged. `PUT /orgs/{id}/purchases` stays the on/off switch. Migration
+`nr_0012_purchase_limits` adds the override columns, the history table and
+`dispute_opened_at`, which it sets for purchases still marked disputed; a
+dispute won before it ran cannot be told apart and counts again.
+
+### Fraud alerts
+
+These alerts go to `NORTHROUTER_OPERATOR_ALERT_EMAILS` through the mail outbox.
+None of them changes an organization's status: they say what to look at, and
+the operator decides. A recorded early fraud warning does lower the purchase
+limit, through the rules in [Purchase limits](#purchase-limits). Why they are alerts only is in the [purchase
+limits plan](docs/purchase-limits-plan.md#operator-alerts).
+
+| Alert | Sent when | Says |
+| --- | --- | --- |
+| Radar warned that a purchase may be fraudulent | Stripe sends `radar.early_fraud_warning.created` for a credit purchase. Once per warning. | The organization and its status, the purchase, the fraud type, whether it can still be refunded to avoid a dispute, the purchase's credits still unspent (at most), the other organizations the same card paid for, and the purchase limit now, with any override it set aside. |
+| A card tied to fraud paid for another organization | A purchase is credited with a card that paid for another organization's purchase that was disputed or had an early fraud warning. Once per purchase. | The new purchase and its credits still unspent, and the earlier purchases with that card. |
+| An organization reached its purchase limit | A credited purchase leaves less than the minimum purchase in the organization's window, counting credited purchases only (an open checkout may never be paid). At most once per organization per window period (`NORTHROUTER_PURCHASE_WINDOW_DAYS` days). Off with `NORTHROUTER_PURCHASE_LIMIT_ALERTS=false`. | The limit and whether it is an override, what was bought in the window, the settled purchases, when more can be bought, and the route to raise it. |
+
+The fraud alerts suggest suspending the organization (`POST
+/orgs/{id}/status`), refunding the purchase in the Stripe Dashboard (a refund
+before a dispute avoids the dispute fee, and takes the refunded credits back),
+or lowering its limit (`PUT /orgs/{id}/purchase-limits`). A dispute's own alert
+also lists the other organizations its card paid for, and the purchase limit
+now, with any override it set aside. Early fraud warnings
+usually arrive days or weeks before a dispute.
+
+Lists of other purchases with the same card show those disputed or with an
+early fraud warning first, then the newest, up to 20, and say when more are left
+out.
+
+Purchased credits join the organization's general balance, so what is left of
+one purchase is not recorded. "Still unspent" is an upper bound: the lesser of
+what the purchase added, net of refunds, and the balance.
+
+The card is recognised by Stripe's card fingerprint, which is the same for a
+card in every organization. It is read from the payment's charge when the
+purchase is credited and stored in `nr_stripe_payments.card_fingerprint`. A
+purchase credited before migration `nr_0013_fraud_alerts`, or from a session
+read without its charge, has none until a later read of the session, a dispute
+or a warning, when it is read from the charge. A card learned on a later read of
+the session is checked against fraud elsewhere then. If Stripe
+cannot return the charge then, the card stays unknown and the dispute or
+warning is still applied. Stripe
+Checkout cannot refuse a card before payment without Radar for Fraud Teams, so
+a card tied to fraud is reported after it has paid. The migration also adds
+`early_fraud_warning_at`, when the first warning arrived.
+
+To try the warning path in a Stripe sandbox, pay with test card
+4000 0000 0000 5423: the payment succeeds and then receives an early fraud
+warning. A warning the webhook missed is applied by [reconcile](#reconcile).
+
 ### Webhook
 
 Register `https://api.northrouter.ca/api/v1/nr/billing/stripe/webhook` in the
@@ -572,6 +777,7 @@ it, subscribed to:
 - `checkout.session.completed`, `checkout.session.async_payment_succeeded`
 - `refund.created`, `refund.updated`, `refund.failed`, `charge.refunded`
 - `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`
+- `radar.early_fraud_warning.created`
 
 Each event is verified against the signing secret (five-minute tolerance), then
 recorded in `nr_stripe_events` and applied in one transaction. A repeat of an
@@ -587,6 +793,7 @@ from Stripe rather than trusting the event body, so events may arrive in any ord
 | Refund failed or cancelled | Restores what that refund removed. |
 | Dispute funds withdrawn | Removes the disputed share and suspends the organization. An organization an operator already suspended keeps the operator's suspension. |
 | Dispute funds reinstated | Restores those credits. Lifts the suspension only when a dispute imposed it and none of the organization's other purchases is still disputed. An operator's suspension stays. A lost dispute keeps its purchase disputed, so after one an operator reactivates the organization. |
+| Radar early fraud warning created | Records the warning on its purchase, which holds the organization at tier 0 of the [purchase limits](#purchase-limits), and [alerts the operator](#fraud-alerts). The organization's status and credits are not changed. |
 
 Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
 in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
@@ -613,11 +820,16 @@ curl -fsS -X POST -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" 
   https://api.northrouter.ca/api/v1/nr/billing/stripe/reconcile
 ```
 
-It reads the last three days of completed sessions and refunds from Stripe
-(`{"since": "..."}` reaches back up to 90 days), credits any purchase and applies
-any refund the webhook missed, and reports `drift`: a paid purchase that was not
+It reads the last three days of completed sessions, refunds, disputes and Radar
+early fraud warnings from Stripe (`{"since": "..."}` reaches back up to 90 days),
+credits any purchase and applies any refund, dispute or early fraud warning the
+webhook missed, and reports `drift`: a paid purchase that was not
 credited, or credits removed that do not match the amount refunded. Drift is also
 logged as an error. `more` is true when the window held more than one pass reads.
+A dispute that opened and was won while both its webhooks were missed moves no
+credits and changes no status, but reconcile still records it on the purchase
+(`dispute_opened_at`), so the purchase never counts towards a higher purchase
+limit.
 
 Each drift item, and each object reconcile could not apply, also owes an
 [operator alert](#billing-mail), once per item (a failure once a day). A run
@@ -638,8 +850,12 @@ a session older than reconcile's 90-day reach can only be refunded.
 ### The Stripe key
 
 Use a restricted key with write access to Checkout Sessions and Customers, read
-access to Refunds, Disputes, Charges, PaymentIntents and Invoices, and FX Quotes
-for exchange rates. Stripe calls go over httpx with the version pinned; the
+access to Refunds, Disputes, Charges, PaymentIntents, Invoices and Radar early
+fraud warnings, and FX Quotes for exchange rates. Without the early fraud
+warning read, every `radar.early_fraud_warning.created` webhook answers `500`
+and is retried until Stripe gives up, and reconcile cannot read warnings (it
+reports that as a failure and reconciles the rest). Check the key has it before
+subscribing the webhook to that event. Stripe calls go over httpx with the version pinned; the
 overlay does not need the Stripe SDK.
 
 ## Billing mail
@@ -672,7 +888,7 @@ skipped if the organization topped up in the meantime.
 | Credits added | A Stripe purchase credited | Owners and admins |
 | Low balance | A charge takes the balance to or below the organization's threshold | Owners and admins |
 | Credits exhausted | A charge takes the balance below `NORTHROUTER_MIN_AVAILABLE`, where calls are refused | Owners and admins |
-| Operator alert | A paid purchase not credited, a dispute withdrawing funds, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
+| Operator alert | A paid purchase not credited, a dispute withdrawing funds, a Radar early fraud warning, a card tied to fraud paying for another organization, a purchase filling an organization's window, reconcile drift or a failure to apply, an exchange-rate refresh that fell back to the Bank of Canada, an exchange rate stale or missing and no source refreshing it | `NORTHROUTER_OPERATOR_ALERT_EMAILS` |
 
 Customer mail goes to the organization's active owners and admins with a
 verified address, read when the mail is sent, less anyone who turned that kind

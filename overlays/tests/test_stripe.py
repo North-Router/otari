@@ -48,6 +48,7 @@ from northrouter_billing.models import (
     NrStripeEvent,
     NrStripePayment,
 )
+from northrouter_billing.purchase_limit_routes import purchase_limit_router
 from northrouter_billing.purchases import (
     CHECKOUTS_PER_USER_PER_HOUR,
     NOT_CREDITED_ADVICE,
@@ -77,6 +78,7 @@ class FakeStripe:
         self.charges: dict[str, dict[str, Any]] = {}
         self.refunds: dict[str, dict[str, Any]] = {}
         self.disputes: dict[str, dict[str, Any]] = {}
+        self.warnings: dict[str, dict[str, Any]] = {}
         self.requests: list[httpx.Request] = []
         self.forms: list[dict[str, str]] = []
         self.idempotent: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
@@ -119,6 +121,8 @@ class FakeStripe:
             if earlier != form:
                 return httpx.Response(400, json={"error": {"type": "idempotency_error", "message": "Keys reused"}})
             return httpx.Response(200, json=response)
+        if request.method == "POST" and path.startswith("/v1/checkout/sessions/") and path.endswith("/expire"):
+            return self._expire(path.split("/")[-2])
         body = self._route(request.method, path, form, query)
         if body is None:
             return httpx.Response(404, json={"error": {"type": "invalid_request_error", "message": "No such object"}})
@@ -155,6 +159,13 @@ class FakeStripe:
             if "charge" in query:
                 rows = [row for row in rows if row["charge"] == query["charge"]]
             return self._list(rows, query)
+        if method == "GET" and parts[:2] == ["v1", "charges"] and len(parts) == 3:
+            return self.charges.get(parts[2])
+        if method == "GET" and parts[:3] == ["v1", "radar", "early_fraud_warnings"] and len(parts) == 4:
+            return self.warnings.get(parts[3])
+        if method == "GET" and path == "/v1/radar/early_fraud_warnings":
+            rows = sorted(self.warnings.values(), key=lambda row: row["created"], reverse=True)
+            return self._list(rows, query)
         if method == "GET" and parts[:2] == ["v1", "disputes"] and len(parts) == 3:
             return self.disputes.get(parts[2])
         if method == "GET" and path == "/v1/disputes":
@@ -163,6 +174,17 @@ class FakeStripe:
                 rows = [row for row in rows if row["created"] >= int(query["created[gte]"])]
             return self._list(sorted(rows, key=lambda row: row["created"], reverse=True), query)
         return None
+
+    def _expire(self, session_id: str) -> httpx.Response:
+        """Stripe expires only an open session, and refuses one that is paid or already expired."""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return httpx.Response(404, json={"error": {"type": "invalid_request_error", "message": "No such session"}})
+        if session["status"] != "open":
+            message = 'Only Checkout Sessions with a status in ["open"] can be expired.'
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": message}})
+        session["status"] = "expired"
+        return httpx.Response(200, json=session)
 
     def _list(self, rows: list[dict[str, Any]], query: dict[str, str]) -> dict[str, Any]:
         expanded = [self._view_session(row, query) if row.get("object") == "checkout.session" else row for row in rows]
@@ -223,18 +245,23 @@ class FakeStripe:
         self.sessions[session_id] = session
         return session
 
-    def pay(self, session_id: str, *, tax: int = 0) -> dict[str, Any]:
-        """The customer pays: the session completes with a payment, charge, invoice and receipt."""
+    def pay(self, session_id: str, *, tax: int = 0, card: str | None = None) -> dict[str, Any]:
+        """The customer pays: the session completes with a payment, charge, invoice and receipt.
+
+        ``card`` is the card's fingerprint; by default each payment uses a card of its own.
+        """
         session = self.sessions[session_id]
         payment_intent = self._id("pi")
+        charge_id = self._id("ch")
         charge = {
-            "id": self._id("ch"),
+            "id": charge_id,
             "object": "charge",
             "payment_intent": payment_intent,
             "amount": session["amount_subtotal"] + tax,
             "amount_refunded": 0,
             "disputed": False,
             "receipt_url": f"https://pay.stripe.com/receipts/{payment_intent}",
+            "payment_method_details": {"type": "card", "card": {"fingerprint": card or f"fp_{charge_id}"}},
         }
         self.charges[charge["id"]] = charge
         session.update(
@@ -291,6 +318,21 @@ class FakeStripe:
         self.disputes[dispute["id"]] = dispute
         return dispute
 
+    def early_fraud_warning(self, session_id: str, *, fraud_type: str = "stolen_card") -> dict[str, Any]:
+        charge = self.charge_for(session_id)
+        warning = {
+            "id": self._id("issfr"),
+            "object": "radar.early_fraud_warning",
+            "livemode": self.livemode,
+            "actionable": True,
+            "charge": charge["id"],
+            "payment_intent": charge["payment_intent"],
+            "fraud_type": fraud_type,
+            "created": next(self._clock),
+        }
+        self.warnings[warning["id"]] = warning
+        return warning
+
     def reinstate(self, dispute: dict[str, Any]) -> None:
         dispute["balance_transactions"].append({"amount": dispute["amount"], "created": next(self._clock)})
 
@@ -307,10 +349,21 @@ class FakeStripe:
     def posts(self, path: str) -> list[httpx.Request]:
         return [request for request in self.requests if request.method == "POST" and request.url.path == path]
 
+    def posts_ending(self, suffix: str) -> list[httpx.Request]:
+        return [request for request in self.requests if request.method == "POST" and request.url.path.endswith(suffix)]
+
+
+# One tier wide enough that no test here meets a purchase limit; test_purchase_limits.py covers the ladder.
+UNLIMITED_TIERS = '[{"settled": "0", "per_purchase": "500", "window": "1000000"}]'
+
 
 @pytest.fixture
 def stripe_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Purchases on, with no service fee so a test's amounts are the credits; ``service_fee_on`` adds it."""
+    """Purchases on, with no service fee so a test's amounts are the credits; ``service_fee_on`` adds it.
+
+    Purchase limits are as good as off: ``limits_on`` puts the default ladder back.
+    """
+    monkeypatch.setenv("NORTHROUTER_PURCHASE_TIERS", UNLIMITED_TIERS)
     monkeypatch.setenv("NORTHROUTER_STRIPE_SECRET_KEY", SECRET_KEY)
     monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_PERCENT", "0")
     monkeypatch.setenv("NORTHROUTER_STRIPE_FEE_FIXED_CAD", "0")
@@ -347,7 +400,7 @@ def _fake_client(fake: FakeStripe) -> StripeClient:
 def _app(db: AsyncSession, fake: FakeStripe | None) -> FastAPI:
     app = FastAPI()
     app.state.container = build_container("northrouter_billing.overlay:register")
-    for router in (billing_router, credit_router, stripe_router):
+    for router in (billing_router, credit_router, stripe_router, purchase_limit_router):
         app.include_router(router, prefix="/api/v1")
 
     @app.exception_handler(TenancyError)
@@ -636,16 +689,20 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     org_id, owner = await _owner(db)
     async with await _signed_in(db, owner, fake) as client:
         assert (await client.get(f"{BASE}/me/config")).json()["can_purchase"] is True
-        created = await _buy(client, "25.50", key="dashboard-key-0001")
+        created = await _buy(client, "25", key="dashboard-key-0001")
     assert created["url"].startswith("https://checkout.stripe.test/")
     form = fake.forms[-1]
     assert form["mode"] == "payment" and form["payment_method_types[0]"] == "card"
     assert form["line_items[0][price_data][currency]"] == "cad"
-    assert form["line_items[0][price_data][unit_amount]"] == "2550"
+    # One credit per unit at $1.00, so Checkout and the receipt read "North Router credits × 25".
+    assert form["line_items[0][price_data][unit_amount]"] == "100" and form["line_items[0][quantity]"] == "25"
+    assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
+    assert form["line_items[0][price_data][product_data][description]"].startswith("25 credits for ")
+    assert "Canadian dollar" not in form["line_items[0][price_data][product_data][description]"]
     assert form["line_items[0][price_data][tax_behavior]"] == "exclusive"
     assert "line_items[1][price_data][unit_amount]" not in form, "no service fee line when the fee is 0"
     assert form["metadata[organization_id]"] == str(org_id) == form["client_reference_id"]
-    assert form["metadata[credits]"] == "25.50" and form["metadata[user_id]"] == str(owner.id)
+    assert form["metadata[credits]"] == "25.00" and form["metadata[user_id]"] == str(owner.id)
     assert form["payment_intent_data[metadata][organization_id]"] == str(org_id)
     assert form["automatic_tax[enabled]"] == "true" and form["invoice_creation[enabled]"] == "true"
     assert form["billing_address_collection"] == "required"
@@ -655,7 +712,7 @@ async def test_checkout_asks_stripe_for_a_card_payment_in_cad_with_tax_invoice_a
     key = fake.posts("/v1/checkout/sessions")[-1].headers["Idempotency-Key"]
     assert key.endswith(f":{owner.id}:dashboard-key-0001"), "the client's key is scoped to its organization and person"
     row = await db.get(NrStripeCheckout, created["id"])
-    assert row is not None and row.credits == Decimal("25.5") and row.amount_minor == 2550
+    assert row is not None and row.credits == Decimal("25") and row.amount_minor == 2500
 
 
 # The service fee
@@ -738,9 +795,9 @@ async def test_checkout_charges_the_credits_and_the_service_fee_on_two_lines_and
     assert config["service_fee"] == {"percent": "4.2", "fixed": "0.37", "tax_allowance_percent": "15"}
     assert config["preset_quotes"][0] == {"credits": "10.00", "service_fee": "0.91", "subtotal": "10.91"}
     assert quoted == {"currency": "CAD", "credits": "5.00", "service_fee": "0.66", "subtotal": "5.66"}
-    assert form["line_items[0][price_data][unit_amount]"] == "500"
+    assert form["line_items[0][price_data][unit_amount]"] == "100" and form["line_items[0][quantity]"] == "5"
     assert form["line_items[0][price_data][product_data][name]"] == "North Router credits"
-    assert form["line_items[1][price_data][unit_amount]"] == "66"
+    assert form["line_items[1][price_data][unit_amount]"] == "66" and form["line_items[1][quantity]"] == "1"
     assert form["line_items[1][price_data][product_data][name]"] == "Service fee"
     assert "line_items[1][price_data][product_data][description]" not in form
     assert form["line_items[1][price_data][tax_behavior]"] == "exclusive"
@@ -957,7 +1014,7 @@ async def test_a_key_whose_session_was_never_recorded_asks_for_a_new_purchase(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("amount", ["4.99", "500.01", "10.001", "abc", "NaN", "-10"])
+@pytest.mark.parametrize("amount", ["4", "501", "10.50", "10.001", "abc", "NaN", "-10"])
 async def test_amounts_outside_the_purchase_range_are_refused(
     stripe_on: None, db: AsyncSession, fake: FakeStripe, amount: str
 ) -> None:
@@ -1794,3 +1851,22 @@ async def test_pg_inference_billing_does_not_wait_for_a_checkouts_stripe_calls(
     finally:
         release.set()
     assert (await started).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("NORTHROUTER_STRIPE_PRESETS_CAD", "10,25.50,100"),
+        ("NORTHROUTER_STRIPE_MIN_PURCHASE_CAD", "5.50"),
+        ("NORTHROUTER_STRIPE_MAX_PURCHASE_CAD", "499.99"),
+    ],
+)
+def test_purchase_amounts_are_whole_dollars(name: str, value: str) -> None:
+    env = {
+        "NORTHROUTER_BILLING_SERVICE_TOKEN": SERVICE_TOKEN,
+        "NORTHROUTER_STRIPE_SECRET_KEY": SECRET_KEY,
+        "NORTHROUTER_STRIPE_WEBHOOK_SECRET": WEBHOOK_SECRET,
+        "NORTHROUTER_STRIPE_PURCHASES_ENABLED": "true",
+    }
+    with pytest.raises(ValueError, match=name):
+        load_settings({**env, name: value})

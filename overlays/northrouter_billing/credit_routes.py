@@ -44,6 +44,7 @@ from northrouter_billing.models import (
     NrPriceCurrency,
     _money,
 )
+from northrouter_billing.purchase_limits import purchase_limit
 from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX, SALES_TAX_ALLOWANCE_PERCENT, quote_purchase
 from northrouter_billing.routes import (
     _HIDDEN_LEDGER_TYPES,
@@ -121,6 +122,16 @@ async def get_my_billing_config(
         blocked = "suspended"
     elif identity.email_verified_at is None:
         blocked = "email_unverified"
+    # The organization's own limit, once it may buy at all: the most the next checkout may buy, and
+    # the room left in its window. Members see it too, so the dashboard can say why a button is off.
+    # The caller's own open checkouts are left out: a new checkout expires them if it needs their room.
+    limit = None
+    max_purchase = settings.purchase_max
+    if purchases_enabled and org is not None and org.purchases_allowed:
+        limit = await purchase_limit(db, settings, org, datetime.now(UTC), releasing=identity.id)
+        max_purchase = limit.max_purchase
+        if blocked is None and limit.reached(settings.purchase_min):
+            blocked = "limit_reached"
     return {
         "currency": CREDIT_CURRENCY,
         "purchases_enabled": purchases_enabled,
@@ -136,7 +147,8 @@ async def get_my_billing_config(
         },
         "invoices_enabled": settings.stripe_invoice_creation,
         "min_purchase": str(_money(settings.purchase_min)),
-        "max_purchase": str(_money(settings.purchase_max)),
+        "max_purchase": str(_money(max_purchase)),
+        "purchase_limit": limit.customer_view(settings.purchase_min) if limit is not None else None,
         "min_available": str(_money(settings.min_available)),
         "billing_url": settings.billing_url,
     }

@@ -12,6 +12,7 @@ from northrouter_billing.adapter import NorthRouterBillingAdapter
 from northrouter_billing.credit_routes import credit_router
 from northrouter_billing.entitlements import NorthRouterEntitlementAdapter
 from northrouter_billing.notification_routes import notification_router
+from northrouter_billing.purchase_limit_routes import purchase_limit_router
 from northrouter_billing.routes import billing_router
 from northrouter_billing.settings import CREDIT_CURRENCY, FX_FALLBACK_BANK_OF_CANADA, configure, load_settings
 from northrouter_billing.stripe_routes import stripe_router
@@ -34,6 +35,7 @@ def register(container: Container) -> None:
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=billing_router))
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=credit_router))
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=notification_router))
+    container.contribute_router(RouterContribution(capability="northrouter_billing", router=purchase_limit_router))
     # Mounted always; each route answers 404 until Stripe is configured, so purchases deploy dark.
     container.contribute_router(RouterContribution(capability="northrouter_billing", router=stripe_router))
     priced_abroad = {settings.price_currency_default, settings.tool_price_currency} != {CREDIT_CURRENCY}

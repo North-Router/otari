@@ -36,6 +36,7 @@ PAID_IN_TYPES = ("grant", "refund")
 ORG_STATUSES = ("active", "suspended")
 MODEL_CATEGORIES = ("text", "vision", "embedding", "audio", "other")
 STRIPE_EVENT_OUTCOMES = ("applied", "ignored", "failed")
+PURCHASE_LIMIT_ACTIONS = ("set", "removed")
 # Mail owners and admins of an organization get, each of which a person may opt out of.
 CUSTOMER_NOTIFICATION_KINDS = ("credits_added", "low_balance", "credits_exhausted")
 # Mail to the addresses in NORTHROUTER_OPERATOR_ALERT_EMAILS.
@@ -123,6 +124,13 @@ class NrOrg(BillingBase):
     exhausted_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     purchases_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     """Whether the organization's owners and admins may buy credits. Off until an operator allows it."""
+    # An operator's purchase-limit override, in place of the automatic tier: either a tier of the
+    # configured ladder, or explicit amounts. All ``None`` when there is none.
+    purchase_limit_tier: Mapped[int | None] = mapped_column(Integer)
+    purchase_limit_per_purchase: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    purchase_limit_window: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    purchase_limit_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the override stops applying; ``None`` for never."""
 
     __table_args__ = (CheckConstraint(_in_list("status", ORG_STATUSES), name="ck_nr_orgs_status"),)
 
@@ -281,6 +289,28 @@ class NrStatusEvent(BillingBase):
     __table_args__ = (Index("ix_nr_status_events_org_created", "org_id", "created_at"),)
 
 
+class NrPurchaseLimitEvent(BillingBase):
+    """Audit record of every purchase-limit override an operator set or removed."""
+
+    __tablename__ = "nr_purchase_limit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("nr_orgs.id", ondelete="CASCADE"), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    tier: Mapped[int | None] = mapped_column(Integer)
+    per_purchase: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    window: Mapped[Decimal | None] = mapped_column(UsdAmount())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    principal: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    __table_args__ = (
+        CheckConstraint(_in_list("action", PURCHASE_LIMIT_ACTIONS), name="ck_nr_purchase_limit_events_action"),
+        Index("ix_nr_purchase_limit_events_org_created", "org_id", "created_at"),
+    )
+
+
 class NrFxRate(BillingBase):
     """One exchange rate as fetched, append-only, so every rate ever applied stays explainable."""
 
@@ -398,12 +428,28 @@ class NrStripePayment(BillingBase):
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     livemode: Mapped[bool] = mapped_column(Boolean, nullable=False)
     disputed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    dispute_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the payment was first disputed. Unlike ``disputed`` it stays set when a dispute is won,
+    so a disputed purchase never counts towards a higher purchase limit."""
+    card_fingerprint: Mapped[str | None] = mapped_column(String(255))
+    """Stripe's fingerprint of the card that paid: the same card has the same fingerprint in every
+    organization, so an operator is told when a card tied to fraud pays for another one."""
+    early_fraud_warning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When Radar first sent an early fraud warning for the payment, by Stripe's clock. The payment then
+    never counts towards a higher purchase limit, and holds its organization at the first tier."""
+    fraud_recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the overlay last recorded a dispute opening or an early fraud warning on the payment, by its
+    own clock. An operator's override set before this time no longer raises the organization's limit.
+    Stripe's times above can be earlier than an override set while the webhook was still on its way."""
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
 
-    __table_args__ = (Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_nr_stripe_payments_org_created", "org_id", "created_at"),
+        Index("ix_nr_stripe_payments_card_fingerprint", "card_fingerprint"),
+    )
 
 
 class NrNotification(BillingBase):
