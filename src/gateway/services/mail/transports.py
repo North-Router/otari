@@ -2,6 +2,7 @@
 affordance that depends on it.
 """
 
+import json
 import smtplib
 import ssl
 from email.charset import Charset
@@ -9,7 +10,7 @@ from email.errors import MessageError
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
-from typing import Protocol
+from typing import Any, Protocol
 
 from gateway.core.addresses import normalized_address
 from gateway.core.config import GatewayConfig
@@ -50,8 +51,40 @@ def _from_header(name: str, address: str) -> str:
     return formataddr((name, address))
 
 
+def _event_part(event: dict[str, Any]) -> MIMEText:
+    """One event payload as a named JSON attachment, keyed stably for a consumer to parse.
+
+    Constructed as UTF-8 because that is what makes ``MIMEText`` base64-wrap the
+    payload: ``json.dumps`` puts a whole event on one line, and a large one
+    would run past RFC 5322's 998-octet line limit unwrapped. The charset is
+    then dropped from the header, since RFC 8259 defines none for
+    ``application/json`` and ``json.dumps`` escapes everything outside ASCII,
+    which is UTF-8 as it stands.
+    """
+    part = MIMEText(json.dumps(event, sort_keys=True), "plain", "utf-8")
+    part.replace_header("Content-Type", "application/json")
+    part.set_param("name", "otari-event.json", header="Content-Type")
+    part.add_header("Content-Disposition", "attachment", filename="otari-event.json")
+    return part
+
+
 def build_mime(envelope: MailEnvelope) -> MIMEMultipart:
-    message = MIMEMultipart("alternative")
+    """Assemble the message a transport puts on the wire.
+
+    Without ``envelope.message.event`` this is the ``multipart/alternative`` of
+    plain text and HTML every message has always been. With one, the
+    alternative becomes the first part of a ``multipart/mixed`` whose second
+    part is the event as a JSON attachment. The headers sit on the top-level
+    message either way.
+
+    Shared rather than per-transport: what a message *is* does not depend on how
+    it travels.
+    """
+    event = envelope.message.event
+    message = MIMEMultipart("mixed" if event is not None else "alternative")
+    # With an event the two body parts sit in an inner alternative beside it; without one,
+    # this stays the plain multipart/alternative it has always been.
+    body = MIMEMultipart("alternative") if event is not None else message
     subject = sanitize_header_value(envelope.message.subject)
     # A subject that holds "=?" is encoded, because a mail client would decode it as an encoded word.
     message["Subject"] = Charset("utf-8").header_encode(subject) if "=?" in subject else subject
@@ -71,8 +104,11 @@ def build_mime(envelope: MailEnvelope) -> MIMEMultipart:
     message["Message-ID"] = make_msgid(domain=sender_domain or None)
     # Plain text first, then HTML: per RFC 2046, a mail client renders the last
     # alternative it understands, so this is the order that prefers HTML.
-    message.attach(MIMEText(envelope.message.text, "plain"))
-    message.attach(MIMEText(envelope.message.html, "html"))
+    body.attach(MIMEText(envelope.message.text, "plain"))
+    body.attach(MIMEText(envelope.message.html, "html"))
+    if event is not None:
+        message.attach(body)
+        message.attach(_event_part(event))
     return message
 
 

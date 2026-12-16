@@ -1,13 +1,38 @@
-from collections.abc import Iterator
+"""Unit tests for the provider health service.
+
+The service is a thin view over ``discover_provider_models`` (the existing
+per-provider test path); these tests pin the mapping from a discovery result to a
+``ProviderHealth``, the concurrent fan-out, the forced-refresh cache clear (and
+its debounce), and the honest wall-clock ``checked_at`` read from the discovery
+cache. The last test also pins, at the service level, that the scheduled checks
+thread the database's failure streaks into the alert event, which the renderer
+tests above cannot see.
+"""
+
+import uuid
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from any_llm.types.model import Model
 
 from gateway.core.config import GatewayConfig
+from gateway.core.unit_of_work import UnitOfWork
+from gateway.models.health_checks import HealthCheckResult, HealthCheckRun, HealthCheckSettings
+from gateway.repositories.health_checks import (
+    HealthCheckRecoveryRepository,
+    HealthCheckResultRepository,
+    HealthCheckRunRepository,
+    HealthCheckSettingsRepository,
+)
 from gateway.services import provider_health_service as phs
+from gateway.services.health_checks import HealthCheckService
+from gateway.services.health_checks._probe import HealthCheckOffering, ProbeOutcome
+from gateway.services.health_checks._service import HostedRoster
+from gateway.services.mail import MailDelivery, Mailer, MailMessage
 from gateway.services.model_discovery_service import DiscoveryDial, ProviderDiscovery, get_model_cache
 
 
@@ -273,3 +298,124 @@ async def test_a_configured_instance_shadows_the_hosted_provider_of_its_name() -
         results = await phs.check_all_provider_health(config, hosted=hosted)
 
     assert [(item.instance, item.ok) for item in results] == [("openai", True)]
+
+
+class _NoDatabase:
+    """Stands in for a UnitOfWork: the fake repositories below answer from memory, with no session."""
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *exception: object) -> None:
+        return None
+
+
+class _FakeSettingsRepository:
+    def __init__(self, row: HealthCheckSettings) -> None:
+        self._row = row
+
+    async def get_or_create(self) -> HealthCheckSettings:
+        return self._row
+
+    async def update(self, row: HealthCheckSettings, changes: dict[str, Any]) -> HealthCheckSettings:
+        for name, value in changes.items():
+            setattr(row, name, value)
+        return row
+
+
+class _FakeRunRepository:
+    def __init__(self, runs: list[HealthCheckRun]) -> None:
+        self._runs = runs
+
+    async def finished_since(self, since: datetime) -> Sequence[HealthCheckRun]:
+        return sorted(
+            (run for run in self._runs if run.finished_at is not None and run.started_at >= since),
+            key=lambda run: run.started_at,
+        )
+
+
+class _FakeResultRepository:
+    def __init__(self, results: list[HealthCheckResult]) -> None:
+        self._results = results
+
+    async def for_runs(
+        self, run_ids: Sequence[uuid.UUID], selectors: Collection[str] | None = None
+    ) -> Sequence[HealthCheckResult]:
+        wanted = set(run_ids)
+        return [
+            result
+            for result in self._results
+            if result.run_id in wanted and (selectors is None or result.selector in selectors)
+        ]
+
+
+def _check_service(
+    settings: HealthCheckSettings, runs: list[HealthCheckRun], results: list[HealthCheckResult]
+) -> HealthCheckService:
+    """A scheduled-checks service whose repositories answer from memory, so its alert path runs without a database."""
+    return HealthCheckService(
+        cast("UnitOfWork", _NoDatabase()),
+        cast("HealthCheckSettingsRepository", _FakeSettingsRepository(settings)),
+        cast("HealthCheckRunRepository", _FakeRunRepository(runs)),
+        cast("HealthCheckResultRepository", _FakeResultRepository(results)),
+        cast("HealthCheckRecoveryRepository", object()),
+        cast("HostedRoster", object()),
+        GatewayConfig(
+            mail_transport="smtp",
+            smtp_host="smtp.example.com",
+            mail_from_email="otari@example.com",
+            public_base_url="https://otari.example.com",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failing_run_threads_the_stored_streak_into_the_event_id() -> None:
+    """The event id anchors on the streak start the service reads from stored results.
+
+    The renderer tests hand the streaks over directly; this is the other half.
+    If ``_alert`` dropped ``failing_streaks`` or read them ``before=run_id``,
+    ids would silently revert to selector-only anchoring while every suite above
+    stayed green.
+    """
+    started = datetime(2026, 10, 16, 9, 0, tzinfo=UTC)
+    first_run = HealthCheckRun(id=uuid.uuid4(), started_at=started, finished_at=started + timedelta(minutes=5))
+    retry_run = HealthCheckRun(
+        id=uuid.uuid4(),
+        started_at=started + timedelta(minutes=5),
+        finished_at=started + timedelta(minutes=10),
+    )
+    stored = [
+        HealthCheckResult(
+            run_id=run.id, selector="acme:fast", provider="acme", status="fail", status_code=404, error="gone"
+        )
+        for run in (first_run, retry_run)
+    ]
+    service = _check_service(
+        HealthCheckSettings(id=1, alert_emails=["ops@example.com"], alerted_selectors=[]),
+        [first_run, retry_run],
+        stored,
+    )
+    offering = HealthCheckOffering("acme:fast", "acme", False, True, "acme", "fast")
+    outcomes = [ProbeOutcome(offering, "fail", 404, "gone", 10)]
+
+    sent: list[MailMessage] = []
+    deliveries = iter((False, True))  # The first send fails, so the list is not told and the next run retries.
+
+    async def send(_mailer: Mailer, *, to: str, message: MailMessage) -> MailDelivery:
+        sent.append(message)
+        delivered = next(deliveries, True)
+        return MailDelivery(delivered=delivered, transport="smtp", reason=None if delivered else "down")
+
+    with patch.object(Mailer, "send", new=send):
+        await service._alert(first_run.id, outcomes, {"acme:fast"}, started + timedelta(minutes=5))
+        await service._alert(retry_run.id, outcomes, {"acme:fast"}, started + timedelta(minutes=10))
+
+    assert len(sent) == 2
+    first, retry = sent[0].event, sent[1].event
+    assert first is not None and retry is not None
+    # The streak was read from the stored runs, not the alerted one: failed_since is the first run's start.
+    # Each call passes its own run id, so a read with before=run_id would lose the first failure and differ.
+    assert first["data"]["failing"][0]["failed_since"] == started.isoformat()
+    # The retry of one outage reuses the same streak start, so it keeps the one id the consumer dedupes on.
+    assert first["event_id"] == retry["event_id"]

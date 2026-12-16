@@ -15,12 +15,13 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape
 from importlib import resources
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -280,10 +281,16 @@ def customer_message(
     )
 
 
-def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
+def _normalized_alert(payload: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """The title and detail lines of one operator alert, which the mail text and the event both read."""
     title = str(payload.get("title") or "Billing alert")
     lines = payload.get("lines")
-    details = "\n".join(str(line) for line in lines) if isinstance(lines, list) else ""
+    return title, [str(line) for line in lines] if isinstance(lines, list) else []
+
+
+def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
+    title, lines = _normalized_alert(payload)
+    details = "\n".join(lines)
     return render(
         "billing_operator_alert",
         subject=f"[North Router billing] {title}",
@@ -291,6 +298,27 @@ def operator_message(payload: Mapping[str, Any], mailer: Mailer) -> MailMessage:
         preheader=title,
         asset_root=mailer.asset_root,
     )
+
+
+def _operator_event(row: NrNotification, payload: Mapping[str, Any], deployment: str) -> dict[str, Any]:
+    """The same alert on core's machine-readable operator event schema, so a consumer reads both alike."""
+    title, lines = _normalized_alert(payload)
+    return {
+        "schema": "otari.operator_event.v1",
+        # The row's own uuid4, written once and kept across every sweep retry: the row already IS
+        # the once-per-alert record (insert_if_absent on the unique dedupe_key), so its id is the
+        # alert's stable identity. Not a hash of the key: several deployments share one operator
+        # inbox, and keys like fx-missing:<currency>:<date> repeat across regions on one day.
+        "event_id": str(row.id),
+        "type": "billing_operator_alert",
+        # One severity for all billing operator alerts, like model_unavailable: the alert list is
+        # the operator's whole attention queue, and each kind's text says what to do.
+        "severity": "warning",
+        # The row's own creation time in UTC, not now(): every retry of one alert must report the same moment.
+        "occurred_at": _aware(row.created_at).astimezone(UTC).isoformat(),
+        "deployment": deployment,
+        "data": {"key": row.dedupe_key.removeprefix("operator:"), "title": title, "lines": lines},
+    }
 
 
 # Sending
@@ -395,7 +423,9 @@ async def _deliver(
         recipients = list(settings.operator_alert_emails)
         if not recipients:
             return "skipped", "NORTHROUTER_OPERATOR_ALERT_EMAILS is not set"
-        message = operator_message(payload, mailer)
+        # The deployment, named the way core names it: the host the mail's links point at.
+        deployment = urlsplit(mailer.asset_root or "").hostname or "this deployment"
+        message = replace(operator_message(payload, mailer), event=_operator_event(row, payload, deployment))
     else:
         reason = await _skip_reason(session, row, settings)
         if reason is not None:

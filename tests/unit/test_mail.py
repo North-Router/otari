@@ -7,6 +7,7 @@ transport proves a *templated message actually sends* with no SMTP server.
 """
 
 import ast
+import json
 import logging
 import random
 import smtplib
@@ -15,8 +16,10 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from email import message_from_string, policy
+from email.mime.base import MIMEBase
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -495,6 +498,110 @@ def test_reply_to_is_a_header_only_when_given() -> None:
 
     assert build_mime(envelope)["Reply-To"] is None
     assert build_mime(replace(envelope, reply_to="grace@example.com"))["Reply-To"] == "grace@example.com"
+
+
+ENVELOPE = MailEnvelope(
+    to="support@example.com", sender_email="otari@example.com", sender_name="Otari", message=MESSAGE
+)
+
+OPERATOR_EVENT = {
+    "schema": "otari.operator_event.v1",
+    "event_id": "0f0f9d8c-7b6a-5432-1098-76543210fedc",
+    "type": "health_change",
+    "severity": "warning",
+    "occurred_at": "2026-12-02T09:00:00+00:00",
+    "deployment": "us.otari.example",
+    "data": {"failing": [{"selector": "acme:retired", "status_code": 404}]},
+}
+
+
+def _multipart_parts(message: MIMEBase) -> list[MIMEBase]:
+    """The child parts of a multipart message.
+
+    ``get_payload`` is typed for every message, multipart or not, so the
+    multipart guarantee is asserted here once.
+    """
+    parts = message.get_payload()
+    assert isinstance(parts, list)
+    return cast("list[MIMEBase]", parts)
+
+
+def test_build_mime_without_an_event_is_the_two_part_alternative() -> None:
+    """Pins the zero change: every message without an event is exactly what it has always been."""
+    assembled = build_mime(ENVELOPE)
+
+    assert assembled.get_content_type() == "multipart/alternative"
+    parts = _multipart_parts(assembled)
+    assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    # The exact top-level header set and order, so adding one (or an event wrapper) is a conscious change.
+    assert list(assembled.keys()) == ["Content-Type", "MIME-Version", "Subject", "From", "To", "Date", "Message-ID"]
+
+
+def test_build_mime_attaches_an_event_beside_the_unchanged_alternative() -> None:
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=OPERATOR_EVENT))
+
+    assembled = build_mime(envelope)
+
+    assert assembled.get_content_type() == "multipart/mixed"
+    alternative, attachment = _multipart_parts(assembled)
+    assert alternative.get_content_type() == "multipart/alternative"
+    assert [part.get_content_type() for part in _multipart_parts(alternative)] == ["text/plain", "text/html"]
+    assert attachment.get_content_type() == "application/json"
+    assert attachment.get_param("name") == "otari-event.json"
+    assert attachment.get_content_disposition() == "attachment"
+    assert attachment.get_filename() == "otari-event.json"
+    payload = attachment.get_payload(decode=True)
+    assert isinstance(payload, bytes)
+    assert json.loads(payload.decode("utf-8")) == OPERATOR_EVENT
+    # The envelope headers live on the top-level message only, never on a part.
+    for header in ("Subject", "From", "To", "Date", "Message-ID"):
+        assert alternative[header] is None, header
+        assert attachment[header] is None, header
+
+
+def test_the_event_attachment_carries_the_headers_on_the_top_level_message() -> None:
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=OPERATOR_EVENT))
+
+    assembled = build_mime(envelope)
+
+    for header in ("Subject", "From", "To", "Date", "Message-ID"):
+        assert assembled[header] is not None, header
+    assert parsedate_to_datetime(assembled["Date"])
+
+
+def test_a_large_event_travels_base64_wrapped_within_the_wire_line_limit() -> None:
+    """``json.dumps`` puts a whole event on one line, so it must never go out unwrapped.
+
+    A 20-model event with real error strings measures thousands of octets on that
+    single line, past RFC 5322's 998-octet limit: the very limit the payload
+    travels as a MIME part rather than a header to respect.
+    """
+    event = {
+        **OPERATOR_EVENT,
+        "data": {
+            "failing": [
+                {
+                    "selector": f"acme:model-{i:02}",
+                    "provider": "acme",
+                    "status_code": 404,
+                    "error": "the upstream provider said no, at length, " * 8,
+                }
+                for i in range(20)
+            ],
+            "recovered": [],
+        },
+    }
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=event))
+
+    assembled = build_mime(envelope)
+
+    _alternative, attachment = _multipart_parts(assembled)
+    assert attachment["Content-Transfer-Encoding"] == "base64"
+    payload = attachment.get_payload(decode=True)
+    assert isinstance(payload, bytes)
+    assert json.loads(payload.decode("utf-8")) == event
+    for line in assembled.as_string().splitlines():
+        assert len(line.encode("utf-8")) <= 998, line[:80]
 
 
 @pytest.mark.parametrize(
