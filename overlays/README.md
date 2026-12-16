@@ -628,6 +628,12 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
   counting. If the new checkout is then refused or Stripe fails to create it,
   the expirations Stripe confirmed are still recorded. Another member's open
   checkout is never expired.
+- **A checkout paid but not yet credited** (the webhook is failing) counts as
+  open only until its recorded expiry, 31 minutes after it started. After that
+  it counts nowhere until it is credited, so during a webhook outage an
+  organization can pay for more than its window, and reconcile later credits
+  all of it. Run reconcile every 15 minutes, as [Reconcile](#reconcile) says,
+  to keep this short.
 - Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
   checkout, `/me/config` and operator read, so there is no cron.
 - Credits already bought can always be spent. The limits only affect buying.

@@ -34,6 +34,18 @@ Where the build differs from the plan:
   purchase leaves the window.
 - **Default presets** are $10, $20 and $50, as suggested under
   "Configuration" below.
+- **When an override was set is compared with when the overlay recorded the
+  dispute or warning** (`nr_stripe_payments.fraud_recorded_at`, migration
+  `nr_0014_fraud_recorded_at`), not with Stripe's time for it, so an override
+  set while the webhook was on its way is set aside too.
+- **Reconcile** also applies early fraud warnings the webhook missed, and
+  records a dispute that was opened and won while both its webhooks were
+  missed, so that purchase still never counts towards a higher tier.
+- **The limit-reached alert** counts credited purchases only, not open
+  checkouts.
+- **A known gap:** a checkout paid but not yet credited, during a webhook
+  outage, counts in the window only until its recorded expiry (31 minutes).
+  After that it counts nowhere until reconcile credits it.
 
 ## Problem
 
