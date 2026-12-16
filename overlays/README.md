@@ -743,8 +743,10 @@ what the purchase added, net of refunds, and the balance.
 The card is recognised by Stripe's card fingerprint, which is the same for a
 card in every organization. It is read from the payment's charge when the
 purchase is credited and stored in `nr_stripe_payments.card_fingerprint`. A
-purchase credited before migration `nr_0013_fraud_alerts` has none until a
-dispute or warning arrives for it, when it is read from the charge. If Stripe
+purchase credited before migration `nr_0013_fraud_alerts`, or from a session
+read without its charge, has none until a later read of the session, a dispute
+or a warning, when it is read from the charge. A card learned on a later read of
+the session is checked against fraud elsewhere then. If Stripe
 cannot return the charge then, the card stays unknown and the dispute or
 warning is still applied. Stripe
 Checkout cannot refuse a card before payment without Radar for Fraud Teams, so
@@ -813,6 +815,10 @@ credits any purchase and applies any refund, dispute or early fraud warning the
 webhook missed, and reports `drift`: a paid purchase that was not
 credited, or credits removed that do not match the amount refunded. Drift is also
 logged as an error. `more` is true when the window held more than one pass reads.
+A dispute that opened and was won while both its webhooks were missed moves no
+credits and changes no status, but reconcile still records it on the purchase
+(`dispute_opened_at`), so the purchase never counts towards a higher purchase
+limit.
 
 Each drift item, and each object reconcile could not apply, also owes an
 [operator alert](#billing-mail), once per item (a failure once a day). A run

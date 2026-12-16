@@ -31,7 +31,8 @@ from test_stripe import (
 from conftest import SERVICE_TOKEN, configure_from_environment
 from northrouter_billing.fraud_alerts import window_period
 from northrouter_billing.models import NrNotification, NrOrg, NrStripeEvent, NrStripePayment
-from northrouter_billing.settings import load_settings
+from northrouter_billing.purchases import fulfil_session
+from northrouter_billing.settings import current_settings, load_settings
 
 
 @pytest.fixture
@@ -334,6 +335,103 @@ async def test_a_dispute_is_applied_when_its_charge_cannot_be_read(
     payment = await _payment(db, session_id)
     assert payment.disputed and payment.card_fingerprint is None
     lines = (await _alerts(db))[f"dispute:{dispute['id']}:withdrawn"]
+    assert "The card that paid is not known, so other organizations it paid for cannot be listed." in lines
+
+
+@pytest.mark.asyncio
+async def test_a_reinstatement_that_arrives_first_still_reads_the_card(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, client, session_id = await _purchase(db, fake, card="fp_early")
+    payment = await _payment(db, session_id)
+    payment.card_fingerprint = None  # as for a purchase credited before fingerprints were recorded
+    await db.commit()
+    dispute = fake.dispute(session_id)
+    fake.reinstate(dispute)
+    async with aclosing(client):
+        await _deliver(client, fake.event("charge.dispute.funds_reinstated", dispute))
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", dispute))
+    payment = await _payment(db, session_id)
+    assert payment.card_fingerprint == "fp_early" and payment.dispute_opened_at is not None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_records_a_dispute_opened_and_won_while_both_webhooks_were_missed(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, client, session_id = await _purchase(db, fake, amount="30", card="fp_won")
+    payment = await _payment(db, session_id)
+    payment.card_fingerprint = None
+    await db.commit()
+    dispute = fake.dispute(session_id)
+    fake.reinstate(dispute)
+    async with aclosing(client):
+        body = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+        again = (await client.post(f"{BASE}/stripe/reconcile", json={}, headers=SERVICE)).json()
+    assert body["failures"] == [] and body["disputes_applied"] == 0 and again["failures"] == []
+    payment = await _payment(db, session_id)
+    assert payment.dispute_opened_at is not None and payment.fraud_recorded_at is not None
+    assert not payment.disputed and payment.credits_reversed == 0
+    assert payment.card_fingerprint == "fp_won"
+    org = await _org(db, org_id)
+    assert (org.status, org.balance) == ("active", Decimal("30")), "no credits moved and no suspension"
+
+
+@pytest.mark.asyncio
+async def test_a_card_learned_on_a_later_pass_is_checked_against_fraud_elsewhere(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _first_org, first_client, first_session = await _purchase(db, fake, card="fp_shared")
+    warning = fake.early_fraud_warning(first_session)
+    async with aclosing(first_client):
+        await _deliver(first_client, fake.event("radar.early_fraud_warning.created", warning))
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        session_id = (await _buy(client, "20"))["id"]
+        fake.pay(session_id, card="fp_shared")
+        # Credited first from a session read without its charge, so the card is not known yet.
+        outcome = await fulfil_session(db, current_settings(), fake.sessions[session_id])
+        await db.commit()
+        assert outcome.granted and (await _payment(db, session_id)).card_fingerprint is None
+        assert f"card-reused:{session_id}" not in await _alerts(db)
+        # The customer comes back from Stripe: the session is read with its charge.
+        assert (await client.get(f"{BASE}/me/checkout-sessions/{session_id}")).status_code == 200
+    assert (await _payment(db, session_id)).card_fingerprint == "fp_shared"
+    lines = (await _alerts(db))[f"card-reused:{session_id}"]
+    assert f"Organization: {org_id}" in lines
+
+
+@pytest.mark.asyncio
+async def test_a_warning_reads_the_card_of_a_payment_credited_without_it(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, client, session_id = await _purchase(db, fake, card="fp_warned")
+    payment = await _payment(db, session_id)
+    payment.card_fingerprint = None
+    await db.commit()
+    warning = fake.early_fraud_warning(session_id)
+    async with aclosing(client):
+        await _deliver(client, fake.event("radar.early_fraud_warning.created", warning))
+    assert (await _payment(db, session_id)).card_fingerprint == "fp_warned"
+    assert any(request.url.path == f"/v1/charges/{warning['charge']}" for request in fake.requests)
+
+
+@pytest.mark.asyncio
+async def test_a_warning_is_applied_when_its_charge_cannot_be_read(
+    purchases_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    _org_id, client, session_id = await _purchase(db, fake, card="fp_lost")
+    payment = await _payment(db, session_id)
+    payment.card_fingerprint = None
+    await db.commit()
+    warning = fake.early_fraud_warning(session_id)
+    del fake.charges[warning["charge"]]  # Stripe answers 404 for the charge
+    async with aclosing(client):
+        response = await _deliver(client, fake.event("radar.early_fraud_warning.created", warning))
+    assert response.status_code == 200 and response.json()["outcome"] == "applied"
+    payment = await _payment(db, session_id)
+    assert payment.early_fraud_warning_at is not None and payment.card_fingerprint is None
+    lines = (await _alerts(db))[f"early-fraud-warning:{warning['id']}"]
     assert "The card that paid is not known, so other organizations it paid for cannot be listed." in lines
 
 

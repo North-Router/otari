@@ -51,6 +51,7 @@ from northrouter_billing.purchases import (
     is_ours,
     parse_purchase_amount,
     quote_purchase,
+    record_dispute_already_won,
     record_expired_checkouts,
 )
 from northrouter_billing.routes import SettingsDep, require_billing_service
@@ -753,6 +754,14 @@ async def reconcile_stripe(
                 )
             )
             if taken is None and not disputed:
+                # The purchase is still marked as once disputed, so it never raises the purchase limit.
+                try:
+                    await record_dispute_already_won(db, client, settings, dispute)
+                    await db.commit()
+                except Exception as exc:
+                    await db.rollback()
+                    logger.exception("Reconcile could not record dispute %s", dispute_id)
+                    failures.append({"object": dispute_id, "error": type(exc).__name__})
                 continue
         try:
             # A dispute on a payment that isn't ours comes back as a sentence, and changes nothing.

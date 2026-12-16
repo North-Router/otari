@@ -683,11 +683,16 @@ async def fulfil_session(db: AsyncSession, settings: BillingSettings, session: M
         checkout.fulfilled_at = datetime.now(UTC)
     await db.refresh(org)
     payment = await db.get(NrStripePayment, session_id)
+    card_filled = False
     if payment is not None and payment.card_fingerprint is None and fingerprint is not None:
         # Credited earlier from a session read without its charge.
         payment.card_fingerprint = fingerprint
+        card_filled = True
     if recorded and payment is not None:
         await _alert_after_purchase(db, settings, org, payment)
+    elif card_filled and payment is not None:
+        # The card was not known when the purchase was credited, so it was not checked then.
+        await fraud_alerts.alert_card_reused(db, payment, org)
     if result["granted"]:
         logger.info("Stripe checkout %s credited %s to organization %s", session_id, credits, organization_id)
         await notifications.enqueue(
@@ -927,6 +932,9 @@ async def apply_dispute(
                 if result["granted"]:
                     payment.credits_reversed = _money(_money(payment.credits_reversed) + credits)
             taken = await db.get(NrGrantEvent, withdrawn_key)
+        # Read here, not only for the withdrawal's alert: when the reinstatement arrives first, the
+        # late withdrawal changes nothing, and the card would never be read.
+        await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
         payment.disputed = True
         if payment.dispute_opened_at is None:
             # Stays set if the dispute is won, so the purchase never counts towards a higher limit.
@@ -946,7 +954,6 @@ async def apply_dispute(
         else:
             suspended = "yes" if applied else "no, a newer status decision stands"
         if withdrawn:
-            await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
             await notifications.alert_operator(
                 db,
                 key=f"dispute:{dispute_id}:withdrawn",
@@ -1010,6 +1017,37 @@ async def apply_dispute(
         )
     logger.info("Stripe dispute %s on organization %s: funds reinstated", dispute_id, org.otari_org_id)
     return "credits restored"
+
+
+async def record_dispute_already_won(
+    db: AsyncSession, client: StripeClient, settings: BillingSettings, dispute: Mapping[str, Any]
+) -> str:
+    """Mark a purchase as once disputed, for a dispute that opened and was won while both its webhooks were missed.
+
+    The dispute moved no credits in the end, so none are moved and the status is left alone. The
+    purchase still never counts towards a higher purchase limit, and an older override is set aside.
+    """
+    payment = await db.scalar(
+        select(NrStripePayment).where(
+            NrStripePayment.payment_intent_id == object_id(dispute.get("payment_intent")),
+            NrStripePayment.livemode == settings.stripe_livemode,
+        )
+    )
+    if payment is None:
+        return "dispute is not for a credited North Router purchase"
+    await _locked_payment(db, payment)
+    if payment.dispute_opened_at is not None:
+        return "already recorded"
+    opened = dispute.get("created")
+    payment.dispute_opened_at = datetime.fromtimestamp(opened, UTC) if isinstance(opened, int) else datetime.now(UTC)
+    payment.fraud_recorded_at = datetime.now(UTC)
+    await fraud_alerts.remember_card(client, payment, dispute.get("charge"))
+    logger.warning(
+        "Stripe dispute %s on PaymentIntent %s was opened and won while its webhooks were missed; recorded",
+        object_id(dispute),
+        payment.payment_intent_id,
+    )
+    return "recorded a dispute already won"
 
 
 EARLY_FRAUD_WARNING_APPLIED = "operator alerted"
