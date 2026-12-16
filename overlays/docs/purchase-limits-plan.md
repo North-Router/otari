@@ -20,6 +20,20 @@ Where the build differs from the plan:
 - **The Dashboard's sentences** are "New organizations start with a lower
   purchase limit. Larger amounts unlock as your account builds history." and,
   when the limit is reached, "You can add more credits starting Jan 9, 2027."
+- **Early fraud warnings** lower the limit, which the plan did not have them
+  do. A purchase with a warning never counts towards a higher tier, and an
+  organization with one is held at tier 0 until an operator sets an override.
+  The warning still changes no status and refunds nothing.
+- **Overrides and fraud.** An override set before a purchase was disputed (a
+  won dispute included) or had an early fraud warning only lowers the limit
+  from then on. The operator sets a new override to raise it again.
+- **A person's own open checkouts** are left out of the limit they are shown.
+  A checkout that needs their room expires them on Stripe first.
+- **`room_frees_at`** is the first time the minimum purchase can be bought
+  again, counting purchases settling into a higher tier, not when the oldest
+  purchase leaves the window.
+- **Default presets** are $10, $20 and $50, as suggested under
+  "Configuration" below.
 
 ## Problem
 
