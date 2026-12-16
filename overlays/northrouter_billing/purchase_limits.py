@@ -254,6 +254,18 @@ async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | No
 async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime) -> PurchaseLimit:
     """``org``'s limits at ``now``. Under ``lock_checkouts`` on PostgreSQL the window count is exact."""
     tiers = settings.purchase_tiers
+    # Open checkouts are read before payments. Crediting does not take lock_checkouts, so a checkout
+    # credited between the two reads is then counted twice, as open and as paid, rather than not at all.
+    checkouts = (
+        await db.execute(
+            select(NrStripeCheckout.credits, NrStripeCheckout.expires_at).where(
+                NrStripeCheckout.org_id == org.id,
+                NrStripeCheckout.livemode == settings.stripe_livemode,
+                NrStripeCheckout.fulfilled_at.is_(None),
+                NrStripeCheckout.expires_at > now,
+            )
+        )
+    ).all()
     settled = await settled_credits(db, settings, org.id, now)
     flags = await _flags(db, settings, org.id)
     tier_index = automatic_tier(tiers, settled, held=flags.disputed or flags.warned)
@@ -284,16 +296,6 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
                 NrStripePayment.org_id == org.id,
                 NrStripePayment.livemode == settings.stripe_livemode,
                 NrStripePayment.created_at > window_start,
-            )
-        )
-    ).all()
-    checkouts = (
-        await db.execute(
-            select(NrStripeCheckout.credits, NrStripeCheckout.expires_at).where(
-                NrStripeCheckout.org_id == org.id,
-                NrStripeCheckout.livemode == settings.stripe_livemode,
-                NrStripeCheckout.fulfilled_at.is_(None),
-                NrStripeCheckout.expires_at > now,
             )
         )
     ).all()

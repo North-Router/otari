@@ -614,7 +614,10 @@ one checkout, so tier 3 allows 500 per purchase unless it is raised.
   refund frees no room), plus every checkout still open and unexpired, so
   several sessions opened at once cannot each fit the room left and then all
   be paid. The count runs under the same advisory locks as the hourly limits,
-  so it is exact on PostgreSQL.
+  so on PostgreSQL checkouts started at the same time cannot together go over
+  the limit. Crediting a purchase does not take those locks. The count reads
+  open checkouts before payments, so a purchase credited while the count runs
+  is counted twice (as open and as paid) rather than not at all.
 - Nothing stores the tier. It is worked out from `nr_stripe_payments` at each
   checkout, `/me/config` and operator read, so there is no cron.
 - Credits already bought can always be spent. The limits only affect buying.

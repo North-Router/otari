@@ -37,7 +37,8 @@ from conftest import SERVICE_TOKEN, configure_from_environment
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
 from northrouter_billing.adapter import NorthRouterBillingAdapter
 from northrouter_billing.models import NrNotification, NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
-from northrouter_billing.purchase_limits import automatic_tier
+from northrouter_billing.purchase_limits import automatic_tier, purchase_limit
+from northrouter_billing.purchases import fulfil_session
 from northrouter_billing.settings import DEFAULT_PURCHASE_TIERS, PurchaseTier, current_settings, load_settings
 
 SECRET_KEY = "sk_test_fake0123456789"
@@ -633,3 +634,40 @@ async def test_pg_checkouts_started_together_stay_within_the_window(
     results = await asyncio.gather(*(_start(pg_session_factory, fake, token, "15") for _ in range(4)))
     # 40 in the window fits two checkouts of 15; the other two are refused.
     assert sorted(response.status_code for response in results) == [200, 200, 422, 422]
+
+
+@pytest.mark.asyncio
+async def test_pg_a_purchase_credited_while_the_window_is_read_still_counts(
+    limits_on: None, pg_session_factory: async_sessionmaker[AsyncSession], fake: FakeStripe
+) -> None:
+    async with pg_session_factory() as setup:
+        org_id, owner = await _owner(setup)
+        async with await _signed_in(setup, owner, fake) as client:
+            paid = (await _buy(client, "20"))["id"]
+            await _buy(client, "20")
+        fake.pay(paid)
+
+    async with pg_session_factory() as reader:
+        org = await _org_row(reader, org_id)
+        await reader.commit()
+        execute = reader.execute
+        credited = False
+
+        async def credit_before_reading_checkouts(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            # Just before the open checkouts are read, another connection credits the paid one. Had the
+            # payments been read already, the purchase would be in neither count.
+            nonlocal credited
+            if not credited and "nr_stripe_checkouts" in str(statement):
+                credited = True
+                async with pg_session_factory() as webhook:
+                    session = fake._view_session(fake.sessions[paid], {"expand[0]": "payment_intent.latest_charge"})
+                    assert (await fulfil_session(webhook, current_settings(), session)).status == "paid"
+                    await webhook.commit()
+            return await execute(statement, *args, **kwargs)
+
+        reader.execute = credit_before_reading_checkouts  # type: ignore[method-assign]
+        limit = await purchase_limit(reader, current_settings(), org, datetime.now(UTC))
+    assert credited
+    # 20 paid and 20 open: the paid one may be counted twice, but never left out.
+    assert limit.window_used >= Decimal("40")
+
