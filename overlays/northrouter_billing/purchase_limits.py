@@ -171,7 +171,7 @@ class PurchaseLimit:
             if self.room_frees_at is not None:
                 text += f" You can add more credits starting {_date(self.room_frees_at)}."
             return text
-        return f"Your organization can add up to {dollars(self.max_purchase)} more for now."
+        return f"Your organization can add up to {dollars(self.max_purchase)} of credits for now."
 
 
 @dataclass(frozen=True)
@@ -195,7 +195,7 @@ def _amount(value: Decimal | None) -> str | None:
 
 
 def dollars(value: Decimal) -> str:
-    """``$40`` for whole dollars, ``$12.50`` otherwise."""
+    """An amount of credits as the dashboard writes it: ``$40``, or ``$12.50``. One credit is one dollar."""
     return f"${value:,.0f}" if value == value.to_integral_value() else f"${value:,.2f}"
 
 

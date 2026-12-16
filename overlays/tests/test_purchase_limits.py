@@ -281,7 +281,7 @@ async def test_a_new_organization_can_buy_its_first_tier_and_others_open_checkou
         assert (config["max_purchase"], config["purchase_limit"]["window_used"]) == ("5.000000", "35.00")
         refused = await _try_buy(client, "10")
         assert refused.status_code == 422
-        assert refused.json()["detail"] == "Your organization can add up to $5 more for now."
+        assert refused.json()["detail"] == "Your organization can add up to $5 of credits for now."
         mine = (await _buy(client, "5"))["id"]
         fake.pay(mine)
         assert (await client.get(f"{BASE}/me/checkout-sessions/{mine}")).json()["status"] == "paid"
