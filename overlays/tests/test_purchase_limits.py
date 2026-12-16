@@ -36,7 +36,7 @@ from test_stripe import (
 from conftest import SERVICE_TOKEN, configure_from_environment
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
 from northrouter_billing.adapter import NorthRouterBillingAdapter
-from northrouter_billing.models import NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
+from northrouter_billing.models import NrNotification, NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment
 from northrouter_billing.purchase_limits import automatic_tier
 from northrouter_billing.settings import DEFAULT_PURCHASE_TIERS, PurchaseTier, current_settings, load_settings
 
@@ -442,12 +442,15 @@ async def test_an_operator_can_raise_lower_and_remove_an_override(
         assert pinned.status_code == 200, pinned.text
         body = pinned.json()
         assert (body["automatic_tier"], body["source"]) == (3, "override")
+        set_at = datetime.fromisoformat(body["override"].pop("set_at"))
+        assert abs(set_at - datetime.now(UTC)) < timedelta(minutes=1)
         assert body["override"] == {
             "tier": 0,
             "per_purchase_max": None,
             "window_max": None,
             "expires_at": None,
             "active": True,
+            "superseded": False,
         }
         assert (body["per_purchase_max"], body["window_max"]) == ("20.00", "40.00")
         assert (await _config(client))["max_purchase"] == "20.000000"
@@ -476,6 +479,73 @@ async def test_an_operator_can_raise_lower_and_remove_an_override(
         # Removing again changes nothing and records nothing.
         again = await client.request("DELETE", url, json={"reason": "again"}, headers=SERVICE)
         assert len(again.json()["history"]) == 3
+
+
+async def _backdate_overrides(db: AsyncSession, org_id: uuid.UUID, by: timedelta) -> None:
+    """Move the organization's override changes into the past, so a flag recorded now comes after them."""
+    org = await _org_row(db, org_id)
+    for event in (await db.scalars(select(NrPurchaseLimitEvent).where(NrPurchaseLimitEvent.org_id == org.id))).all():
+        event.created_at = event.created_at - by
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_an_override_set_before_a_dispute_no_longer_raises_the_limit(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    org_id, owner = await _owner(db)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        raised = {"per_purchase_max": "500", "window_max": "5000", "reason": "Known customer"}
+        assert (await client.put(url, json=raised, headers=SERVICE)).status_code == 200
+        await _backdate_overrides(db, org_id, timedelta(days=1))
+        session_id = (await _buy(client, "500"))["id"]
+        fake.pay(session_id)
+        await _deliver(client, fake.event("checkout.session.completed", fake.sessions[session_id]))
+        await _deliver(client, fake.event("charge.dispute.funds_withdrawn", fake.dispute(session_id)))
+        # The dispute is lost and an operator reactivates the organization.
+        reactivated = await client.post(
+            f"{BASE}/orgs/{org_id}/status",
+            json={"status": "active", "reason": "Reviewed", "effective_at": datetime.now(UTC).isoformat()},
+            headers=SERVICE,
+        )
+        assert reactivated.status_code == 200, reactivated.text
+
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert (status["source"], status["held_by_dispute"]) == ("automatic", True)
+        assert (status["override"]["active"], status["override"]["superseded"]) == (True, True)
+        assert (status["per_purchase_max"], status["window_max"]) == ("20.00", "40.00")
+        assert (await _try_buy(client, "500")).status_code == 422
+
+        alerts = (await db.scalars(select(NrNotification).where(NrNotification.kind == "operator_alert"))).all()
+        [lines] = [json.loads(row.payload_json)["lines"] for row in alerts if ":withdrawn" in row.dedupe_key]
+        assert "Purchase limit now: $20 per purchase and $40 per 30 days." in lines
+        assert any("was set before this" in line for line in lines)
+
+        # A new override, set after the dispute, replaces the limit again.
+        assert (await client.put(url, json={**raised, "reason": "Reviewed"}, headers=SERVICE)).status_code == 200
+        status = (await client.get(url, headers=SERVICE)).json()
+        assert (status["source"], status["override"]["superseded"], status["per_purchase_max"]) == (
+            "override",
+            False,
+            "500.00",
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_older_override_still_lowers_the_limit(limits_on: None, db: AsyncSession, fake: FakeStripe) -> None:
+    org_id, owner = await _owner(db)
+    await _payment(db, org_id, "600", days_ago=40)
+    url = f"{BASE}/orgs/{org_id}/purchase-limits"
+    async with await _signed_in(db, owner, fake) as client:
+        pinned = {"per_purchase_max": "10", "window_max": "100", "reason": "Watching this one"}
+        assert (await client.put(url, json=pinned, headers=SERVICE)).status_code == 200
+        await _backdate_overrides(db, org_id, timedelta(days=1))
+        # A dispute opened after the override and was won: it holds nothing, but the override is older.
+        await _payment(db, org_id, "10", days_ago=0.01, dispute_opened=True)
+        status = (await client.get(url, headers=SERVICE)).json()
+    assert (status["automatic_tier"], status["held_by_dispute"], status["override"]["superseded"]) == (3, False, True)
+    assert (status["source"], status["per_purchase_max"], status["window_max"]) == ("automatic", "10.00", "100.00")
 
 
 @pytest.mark.asyncio

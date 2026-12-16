@@ -6,7 +6,9 @@ old, minus what refunds took back. A purchase that was ever disputed, even if th
 was won, or that had a Radar early fraud warning never counts. An organization is held on
 the first tier while a purchase is still disputed (a dispute open or lost), and for good
 once a purchase has had an early fraud warning. An operator override replaces the
-automatic tier until it expires or is removed.
+automatic tier until it expires or is removed. An override set before a purchase was
+disputed or had an early fraud warning can still lower the limit, but no longer raises
+it: the operator sets a new override once they have looked at the organization.
 
 A tier gives two limits: the most one checkout may buy, and the most the organization may
 buy in the last ``NORTHROUTER_PURCHASE_WINDOW_DAYS``. The window counts every purchase at
@@ -18,7 +20,7 @@ no value to fall out of date and no cron. Nothing here commits.
 """
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
@@ -27,7 +29,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from northrouter_billing.adapter import _utc
-from northrouter_billing.models import NrOrg, NrStripeCheckout, NrStripePayment, _money
+from northrouter_billing.models import NrOrg, NrPurchaseLimitEvent, NrStripeCheckout, NrStripePayment, _money
 from northrouter_billing.settings import BillingSettings, PurchaseTier
 
 _ZERO = _money(0)
@@ -41,17 +43,31 @@ class PurchaseLimitOverride:
     per_purchase: Decimal | None
     window: Decimal | None
     expires_at: datetime | None
+    set_at: datetime | None = None
+    """When an operator set it, from ``nr_purchase_limit_events``; ``None`` when no record of it is found."""
 
     def applies(self, now: datetime) -> bool:
         return self.expires_at is None or self.expires_at > now
 
-    def view(self, now: datetime) -> dict[str, Any]:
+    def amounts(self, tiers: tuple[PurchaseTier, ...]) -> tuple[Decimal, Decimal] | None:
+        """The per-purchase and window amounts it sets; ``None`` if the stored values are incomplete."""
+        if self.tier is not None:
+            # A tier the ladder no longer has is read as its top tier.
+            chosen = tiers[min(self.tier, len(tiers) - 1)]
+            return chosen.per_purchase, chosen.window
+        if self.per_purchase is not None and self.window is not None:
+            return self.per_purchase, self.window
+        return None
+
+    def view(self, now: datetime, *, superseded: bool) -> dict[str, Any]:
         return {
             "tier": self.tier,
             "per_purchase_max": _amount(self.per_purchase),
             "window_max": _amount(self.window),
             "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
+            "set_at": self.set_at.isoformat() if self.set_at is not None else None,
             "active": self.applies(now),
+            "superseded": superseded,
         }
 
 
@@ -80,7 +96,12 @@ class PurchaseLimit:
     held_by_fraud_warning: bool
     """Whether a purchase with a Radar early fraud warning holds it on the first tier."""
     override: PurchaseLimitOverride | None
-    """The stored override, if any; ``override.applies`` says whether it is in force."""
+    """The stored override, if any, expired or not."""
+    override_superseded: bool
+    """Whether the override was set before a purchase was disputed or had an early fraud warning.
+    Such an override can only lower the limit."""
+    override_in_force: bool
+    """Whether the override replaces the automatic tier now: it has not expired and is not superseded."""
     per_purchase_max: Decimal
     window_max: Decimal
     window_days: int
@@ -117,14 +138,15 @@ class PurchaseLimit:
         }
 
     def operator_view(self, now: datetime, minimum: Decimal) -> dict[str, Any]:
-        override_applies = self.override is not None and self.override.applies(now)
         return {
             "automatic_tier": self.automatic_tier,
             "settled_credits": f"{self.settled:.2f}",
             "held_by_dispute": self.held_by_dispute,
             "held_by_fraud_warning": self.held_by_fraud_warning,
-            "override": self.override.view(now) if self.override is not None else None,
-            "source": "override" if override_applies else "automatic",
+            "override": (
+                self.override.view(now, superseded=self.override_superseded) if self.override is not None else None
+            ),
+            "source": "override" if self.override_in_force else "automatic",
             **self.customer_view(minimum),
             "purchased_in_window": f"{self.purchased_in_window:.2f}",
             "open_checkouts": f"{self.open_checkouts:.2f}",
@@ -190,34 +212,67 @@ async def settled_credits(db: AsyncSession, settings: BillingSettings, org_id: u
     return max(_ZERO, _money(total or 0))
 
 
-async def _holds(db: AsyncSession, settings: BillingSettings, org_id: uuid.UUID) -> tuple[bool, bool]:
-    """Whether a purchase is still disputed, and whether any purchase has had an early fraud warning."""
-    disputed, warned = (
+@dataclass(frozen=True)
+class _Flags:
+    """What the organization's purchases say about fraud, for the hold and for an older override."""
+
+    disputed: bool
+    """A purchase is still disputed (a dispute open or lost)."""
+    warned: bool
+    """A purchase has had an early fraud warning."""
+    flagged_at: datetime | None
+    """When a purchase was last disputed or had an early fraud warning, a won dispute included."""
+
+
+async def _flags(db: AsyncSession, settings: BillingSettings, org_id: uuid.UUID) -> _Flags:
+    disputed, dispute_at, warning_at = (
         await db.execute(
             select(
                 func.max(case((NrStripePayment.disputed.is_(True), 1), else_=0)),
+                func.max(NrStripePayment.dispute_opened_at),
                 func.max(NrStripePayment.early_fraud_warning_at),
             ).where(NrStripePayment.org_id == org_id, NrStripePayment.livemode == settings.stripe_livemode)
         )
     ).one()
-    return bool(disputed), warned is not None
+    times = [_utc(at) for at in (dispute_at, warning_at) if at is not None]
+    return _Flags(disputed=bool(disputed), warned=warning_at is not None, flagged_at=max(times) if times else None)
+
+
+async def _override_set_at(db: AsyncSession, org_id: uuid.UUID) -> datetime | None:
+    """When the stored override was set: the organization's latest override change, if it set one."""
+    latest = (
+        await db.execute(
+            select(NrPurchaseLimitEvent.action, NrPurchaseLimitEvent.created_at)
+            .where(NrPurchaseLimitEvent.org_id == org_id)
+            .order_by(NrPurchaseLimitEvent.created_at.desc())
+            .limit(1)
+        )
+    ).first()
+    return _utc(latest.created_at) if latest is not None and latest.action == "set" else None
 
 
 async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg, now: datetime) -> PurchaseLimit:
     """``org``'s limits at ``now``. Under ``lock_checkouts`` on PostgreSQL the window count is exact."""
     tiers = settings.purchase_tiers
     settled = await settled_credits(db, settings, org.id, now)
-    disputed, warned = await _holds(db, settings, org.id)
-    tier_index = automatic_tier(tiers, settled, held=disputed or warned)
+    flags = await _flags(db, settings, org.id)
+    tier_index = automatic_tier(tiers, settled, held=flags.disputed or flags.warned)
     per_purchase, window = tiers[tier_index].per_purchase, tiers[tier_index].window
     override = override_of(org)
-    if override is not None and override.applies(now):
-        if override.tier is not None:
-            # A tier the ladder no longer has is read as its top tier.
-            chosen = tiers[min(override.tier, len(tiers) - 1)]
-            per_purchase, window = chosen.per_purchase, chosen.window
-        elif override.per_purchase is not None and override.window is not None:
-            per_purchase, window = override.per_purchase, override.window
+    if override is not None:
+        override = replace(override, set_at=await _override_set_at(db, org.id))
+    # An override with no record of when it was set is treated as older than any flag.
+    superseded = (
+        override is not None
+        and flags.flagged_at is not None
+        and (override.set_at is None or override.set_at <= flags.flagged_at)
+    )
+    amounts = override.amounts(tiers) if override is not None and override.applies(now) else None
+    if amounts is not None and superseded:
+        # Set before a dispute or early fraud warning: it can still lower the limit, but not raise it.
+        per_purchase, window = min(per_purchase, amounts[0]), min(window, amounts[1])
+    elif amounts is not None:
+        per_purchase, window = amounts
     # The deployment's ceiling applies to every organization, an override included. A tier above it
     # is read as the ceiling: NORTHROUTER_STRIPE_MAX_PURCHASE_CAD is at most the max grant.
     per_purchase = min(per_purchase, settings.purchase_max)
@@ -247,9 +302,11 @@ async def purchase_limit(db: AsyncSession, settings: BillingSettings, org: NrOrg
     return PurchaseLimit(
         automatic_tier=tier_index,
         settled=settled,
-        held_by_dispute=disputed,
-        held_by_fraud_warning=warned,
+        held_by_dispute=flags.disputed,
+        held_by_fraud_warning=flags.warned,
         override=override,
+        override_superseded=superseded,
+        override_in_force=amounts is not None and not superseded,
         per_purchase_max=_money(per_purchase),
         window_max=_money(window),
         window_days=settings.purchase_window_days,

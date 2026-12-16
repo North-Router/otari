@@ -125,6 +125,8 @@ async def test_an_early_fraud_warning_alerts_the_operator_once_and_changes_nothi
     assert "Credits from it still unspent: at most $12" in lines
     assert "This card has not paid for any other organization." in lines
     assert f"- Suspending the organization: POST /orgs/{org_id}/status" in lines
+    assert "Purchase limit now: $500 per purchase and $1,000,000 per 30 days." in lines
+    assert any(line.startswith("The organization is held at the first tier because") for line in lines)
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -158,8 +158,31 @@ async def alert_card_reused(db: AsyncSession, payment: NrStripePayment, org: NrO
     )
 
 
+def limit_lines(limit: PurchaseLimit, now: datetime) -> list[str]:
+    """Lines for a dispute or fraud-warning alert: the organization's purchase limit now, and why."""
+    lines = [
+        "",
+        f"Purchase limit now: {dollars(limit.per_purchase_max)} per purchase and "
+        f"{dollars(limit.window_max)} per {limit.window_days} days.",
+    ]
+    if limit.held_by_fraud_warning:
+        lines.append(
+            "The organization is held at the first tier because a purchase had an early fraud warning. "
+            "The hold stays until an operator sets an override."
+        )
+    elif limit.held_by_dispute:
+        lines.append("The organization is held at the first tier while a purchase is disputed.")
+    if limit.override is not None and limit.override_superseded and limit.override.applies(now):
+        set_on = _day(limit.override.set_at)
+        lines.append(
+            f"The operator's override set on {set_on} was set before this. It now only lowers the limit "
+            "and does not raise it. Set a new override to raise the limit again."
+        )
+    return lines
+
+
 async def alert_early_fraud_warning(
-    db: AsyncSession, payment: NrStripePayment, org: NrOrg, warning: Mapping[str, Any]
+    db: AsyncSession, payment: NrStripePayment, org: NrOrg, warning: Mapping[str, Any], limit: PurchaseLimit
 ) -> bool:
     """Tell the operator Radar warned that a purchase may be fraudulent, once per warning."""
     warning_id = object_id(warning) or "unknown"
@@ -178,8 +201,10 @@ async def alert_early_fraud_warning(
             f"PaymentIntent {payment.payment_intent_id}",
             f"Credits from it still unspent: at most {dollars(unspent_at_most(payment, org))}",
             *await same_card_lines(db, payment),
+            *limit_lines(limit, datetime.now(UTC)),
             "",
-            "These warnings usually arrive days or weeks before a dispute. Nothing has been changed.",
+            "These warnings usually arrive days or weeks before a dispute. The organization's status and",
+            "credits have not been changed.",
             *_actions(org),
         ],
     )
@@ -202,7 +227,7 @@ def window_period(now: datetime, window_days: int) -> int:
 
 async def alert_limit_reached(db: AsyncSession, org: NrOrg, limit: PurchaseLimit, now: datetime) -> bool:
     """Tell the operator a purchase filled an organization's window, at most once per window period."""
-    if limit.override is not None and limit.override.applies(now):
+    if limit.override_in_force:
         tier = "an operator's override"
     else:
         tier = f"tier {limit.automatic_tier}"

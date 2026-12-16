@@ -875,6 +875,9 @@ async def apply_dispute(
                     "the suspension lifted automatically. If it is lost, the organization stays suspended until",
                     "an operator reactivates it.",
                     *await fraud_alerts.same_card_lines(db, payment),
+                    *fraud_alerts.limit_lines(
+                        await purchase_limit(db, settings, org, datetime.now(UTC)), datetime.now(UTC)
+                    ),
                 ],
             )
         logger.error(
@@ -943,7 +946,8 @@ async def apply_early_fraud_warning(
         payment.early_fraud_warning_at = (
             datetime.fromtimestamp(created, UTC) if isinstance(created, int) else datetime.now(UTC)
         )
-    await fraud_alerts.alert_early_fraud_warning(db, payment, org, warning)
+    limit = await purchase_limit(db, settings, org, datetime.now(UTC))
+    await fraud_alerts.alert_early_fraud_warning(db, payment, org, warning, limit)
     logger.error(
         "Radar early fraud warning %s on organization %s, PaymentIntent %s",
         object_id(warning),

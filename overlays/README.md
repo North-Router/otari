@@ -644,8 +644,8 @@ curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
   -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN"
 ```
 
-The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`, the
-`override` if any, `source` (`automatic` or `override`), the limits in force,
+The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`,
+`held_by_fraud_warning`, the `override` if any, `source` (`automatic` or `override`), the limits in force,
 the window, and the last 50 override changes in `history`.
 
 An override replaces the automatic tier, to raise a limit (a known customer on
@@ -675,8 +675,15 @@ ladder no longer has as its top tier. Explicit amounts are whole dollars, with `
 between the minimum purchase and `NORTHROUTER_STRIPE_MAX_PURCHASE_CAD`, and
 `window_max` at least that. An expired override stays visible (`active:
 false`) until it is replaced or removed, and the automatic tier applies. An
-organization that lost a dispute stays at tier 0 until an operator sets an
-override. Each change is recorded in `nr_purchase_limit_events` with who made
+organization that lost a dispute, or had an early fraud warning, stays at tier
+0 until an operator sets an override.
+
+An override set before one of the organization's purchases was disputed (a won
+dispute included) or had an early fraud warning no longer raises the limit. It
+still lowers it: the limit is the smaller of the override and the automatic
+tier. The read shows it with `superseded: true` and `source: automatic`. To
+raise the limit again, the operator sets a new override. When an override was
+set is read from `nr_purchase_limit_events`, and is in the read as `set_at`. Each change is recorded in `nr_purchase_limit_events` with who made
 it, and logged. `PUT /orgs/{id}/purchases` stays the on/off switch. Migration
 `nr_0012_purchase_limits` adds the override columns, the history table and
 `dispute_opened_at`, which it sets for purchases still marked disputed; a
@@ -685,13 +692,14 @@ dispute won before it ran cannot be told apart and counts again.
 ### Fraud alerts
 
 These alerts go to `NORTHROUTER_OPERATOR_ALERT_EMAILS` through the mail outbox.
-None of them changes an organization's status or limit: they say what to look
-at, and the operator decides. Why they are alerts only is in the [purchase
+None of them changes an organization's status: they say what to look at, and
+the operator decides. A recorded early fraud warning does lower the purchase
+limit, through the rules in [Purchase limits](#purchase-limits). Why they are alerts only is in the [purchase
 limits plan](docs/purchase-limits-plan.md#operator-alerts).
 
 | Alert | Sent when | Says |
 | --- | --- | --- |
-| Radar warned that a purchase may be fraudulent | Stripe sends `radar.early_fraud_warning.created` for a credit purchase. Once per warning. | The organization and its status, the purchase, the fraud type, whether it can still be refunded to avoid a dispute, the purchase's credits still unspent (at most), and the other organizations the same card paid for. |
+| Radar warned that a purchase may be fraudulent | Stripe sends `radar.early_fraud_warning.created` for a credit purchase. Once per warning. | The organization and its status, the purchase, the fraud type, whether it can still be refunded to avoid a dispute, the purchase's credits still unspent (at most), the other organizations the same card paid for, and the purchase limit now, with any override it set aside. |
 | A card tied to fraud paid for another organization | A purchase is credited with a card that paid for another organization's purchase that was disputed or had an early fraud warning. Once per purchase. | The new purchase and its credits still unspent, and the earlier purchases with that card. |
 | An organization reached its purchase limit | A credited purchase leaves less than the minimum purchase in the organization's window. At most once per organization per window period (`NORTHROUTER_PURCHASE_WINDOW_DAYS` days). Off with `NORTHROUTER_PURCHASE_LIMIT_ALERTS=false`. | The limit and whether it is an override, what was bought in the window, the settled purchases, when more can be bought, and the route to raise it. |
 
@@ -699,7 +707,8 @@ The fraud alerts suggest suspending the organization (`POST
 /orgs/{id}/status`), refunding the purchase in the Stripe Dashboard (a refund
 before a dispute avoids the dispute fee, and takes the refunded credits back),
 or lowering its limit (`PUT /orgs/{id}/purchase-limits`). A dispute's own alert
-also lists the other organizations its card paid for. Early fraud warnings
+also lists the other organizations its card paid for, and the purchase limit
+now, with any override it set aside. Early fraud warnings
 usually arrive days or weeks before a dispute.
 
 Purchased credits join the organization's general balance, so what is left of
@@ -740,7 +749,7 @@ from Stripe rather than trusting the event body, so events may arrive in any ord
 | Refund failed or cancelled | Restores what that refund removed. |
 | Dispute funds withdrawn | Removes the disputed share and suspends the organization. An organization an operator already suspended keeps the operator's suspension. |
 | Dispute funds reinstated | Restores those credits. Lifts the suspension only when a dispute imposed it and none of the organization's other purchases is still disputed. An operator's suspension stays. A lost dispute keeps its purchase disputed, so after one an operator reactivates the organization. |
-| Radar early fraud warning created | Records the warning on its purchase and [alerts the operator](#fraud-alerts). Changes nothing else. |
+| Radar early fraud warning created | Records the warning on its purchase, which holds the organization at tier 0 of the [purchase limits](#purchase-limits), and [alerts the operator](#fraud-alerts). The organization's status and credits are not changed. |
 
 Customers see these as "Credit purchase (Stripe)", "Refund (Stripe)" and so on
 in `/me/ledger`. A purchase's row carries its `purchase_id` (the Checkout
