@@ -343,7 +343,10 @@ class _FakeRunRepository:
         self._runs = runs
 
     async def finished_since(self, since: datetime) -> Sequence[HealthCheckRun]:
-        return [run for run in self._runs if run.started_at >= since]
+        return sorted(
+            (run for run in self._runs if run.finished_at is not None and run.started_at >= since),
+            key=lambda run: run.started_at,
+        )
 
 
 class _FakeResultRepository:
@@ -391,12 +394,22 @@ async def test_a_failing_run_threads_the_stored_streak_into_the_event_id() -> No
     stayed green.
     """
     started = datetime(2026, 10, 16, 9, 0, tzinfo=UTC)
-    run = HealthCheckRun(id=uuid.uuid4(), started_at=started)
-    stored = HealthCheckResult(
-        run_id=run.id, selector="acme:fast", provider="acme", status="fail", status_code=404, error="gone"
+    first_run = HealthCheckRun(id=uuid.uuid4(), started_at=started, finished_at=started + timedelta(minutes=5))
+    retry_run = HealthCheckRun(
+        id=uuid.uuid4(),
+        started_at=started + timedelta(minutes=5),
+        finished_at=started + timedelta(minutes=10),
     )
+    stored = [
+        HealthCheckResult(
+            run_id=run.id, selector="acme:fast", provider="acme", status="fail", status_code=404, error="gone"
+        )
+        for run in (first_run, retry_run)
+    ]
     service = _check_service(
-        HealthCheckSettings(id=1, alert_emails=["ops@example.com"], alerted_selectors=[]), [run], [stored]
+        HealthCheckSettings(id=1, alert_emails=["ops@example.com"], alerted_selectors=[]),
+        [first_run, retry_run],
+        stored,
     )
     offering = HealthCheckOffering("acme:fast", "acme", False, True, "acme", "fast")
     outcomes = [ProbeOutcome(offering, "fail", 404, "gone", 10)]
@@ -410,13 +423,14 @@ async def test_a_failing_run_threads_the_stored_streak_into_the_event_id() -> No
         return MailDelivery(delivered=delivered, transport="smtp", reason=None if delivered else "down")
 
     with patch.object(Mailer, "send", new=send):
-        await service._alert(uuid.uuid4(), outcomes, {"acme:fast"}, started + timedelta(minutes=5))
-        await service._alert(uuid.uuid4(), outcomes, {"acme:fast"}, started + timedelta(minutes=10))
+        await service._alert(first_run.id, outcomes, {"acme:fast"}, started + timedelta(minutes=5))
+        await service._alert(retry_run.id, outcomes, {"acme:fast"}, started + timedelta(minutes=10))
 
     assert len(sent) == 2
     first, retry = sent[0].event, sent[1].event
     assert first is not None and retry is not None
-    # The streak was read from the database, not from the run being alerted: failed_since is the stored run's start.
+    # The streak was read from the stored runs, not the alerted one: failed_since is the first run's start.
+    # Each call passes its own run id, so a read with before=run_id would lose the first failure and differ.
     assert first["data"]["failing"][0]["failed_since"] == started.isoformat()
     # The retry of one outage reuses the same streak start, so it keeps the one id the consumer dedupes on.
     assert first["event_id"] == retry["event_id"]

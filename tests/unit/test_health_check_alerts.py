@@ -238,13 +238,16 @@ def test_the_event_id_is_deterministic_across_re_renders_of_one_change() -> None
     """A failed send is re-rendered by the next run, under a new run id.
 
     The consumer dedupes retries by event_id, so the two renders of one diff
-    must produce the same id: the hash anchors on the streak start, and leaves
-    out both the run id and failed_runs, which move across retries.
+    must produce the same id: the hash anchors on the streak start, which the
+    retries of one outage share, and leaves out both the run id and
+    failed_runs, which move across retries. The second render is at a later
+    clock time to prove the clock does not leak into the anchor.
     """
     outcomes = [_outcome("acme:fast", "fail", 404)]
+    streaks = {"acme:fast": FailureStreak(_AT - timedelta(hours=1), 1)}
 
-    first = _alert_message([], outcomes).event
-    again = _alert_message([], outcomes).event
+    first = _alert_message([], outcomes, failing_streaks=streaks).event
+    again = _alert_message([], outcomes, failing_streaks=streaks, checked_at=_AT + timedelta(minutes=5)).event
     assert first is not None and again is not None
     assert first["event_id"] == again["event_id"]
 
