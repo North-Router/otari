@@ -512,11 +512,13 @@ async def test_an_operator_alert_mail_carries_the_event_a_consumer_parses(
     event = message.event
     assert event is not None
     assert event["schema"] == "otari.operator_event.v1"
-    uuid.UUID(event["event_id"])  # A valid UUID, not merely a string.
-    assert event["type"] == "billing_operator_alert"
-    assert event["severity"] == "warning"
     row = await db.scalar(select(NrNotification))
     assert row is not None
+    # The row's own id: stable across retries, and distinct per deployment even when two
+    # deployments enqueue the same dedupe key on the same day.
+    assert event["event_id"] == str(row.id)
+    assert event["type"] == "billing_operator_alert"
+    assert event["severity"] == "warning"
     assert event["occurred_at"] == _utc(row.created_at).isoformat()
     assert event["deployment"] == "app.example.ca"  # The mailer's asset_root host.
     assert event["data"] == {"key": "test:event", "title": "A paid purchase was not credited", "lines": lines}

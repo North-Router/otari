@@ -57,10 +57,6 @@ RETRY_MAX_DELAY = timedelta(hours=1)
 RETRY_WINDOW = timedelta(hours=72)
 SWEEP_BATCH = 50
 _CENT = Decimal("0.01")
-# Mirrors the private namespace in src/gateway/services/health_checks/_alerts.py, duplicated rather
-# than imported across domains, the way gateway/services/mail/transports.py duplicates the event
-# filename; keep the literal in sync with that file.
-_OPERATOR_EVENT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://otari.ai/operator_event.v1")
 
 
 def credits_text(amount: Decimal) -> str:
@@ -309,14 +305,17 @@ def _operator_event(row: NrNotification, payload: Mapping[str, Any], deployment:
     title, lines = _normalized_alert(payload)
     return {
         "schema": "otari.operator_event.v1",
-        # The sweep retries a failed row for up to RETRY_WINDOW, re-rendering the same row, and
-        # insert_if_absent guarantees one row per dedupe_key, so the dedupe key is the stable
-        # identity of one alert; unlike the health path, no failure streak anchors it.
-        "event_id": str(uuid.uuid5(_OPERATOR_EVENT_NAMESPACE, row.dedupe_key)),
+        # The row's own uuid4, written once and kept across every sweep retry: the row already IS
+        # the once-per-alert record (insert_if_absent on the unique dedupe_key), so its id is the
+        # alert's stable identity. Not a hash of the key: several deployments share one operator
+        # inbox, and keys like fx-missing:<currency>:<date> repeat across regions on one day.
+        "event_id": str(row.id),
         "type": "billing_operator_alert",
+        # One severity for all billing operator alerts, like model_unavailable: the alert list is
+        # the operator's whole attention queue, and each kind's text says what to do.
         "severity": "warning",
-        # The row's own creation time, not now(): every retry of one alert must report the same moment.
-        "occurred_at": _aware(row.created_at).isoformat(),
+        # The row's own creation time in UTC, not now(): every retry of one alert must report the same moment.
+        "occurred_at": _aware(row.created_at).astimezone(UTC).isoformat(),
         "deployment": deployment,
         "data": {"key": row.dedupe_key.removeprefix("operator:"), "title": title, "lines": lines},
     }
