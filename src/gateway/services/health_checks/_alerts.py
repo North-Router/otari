@@ -182,7 +182,7 @@ def _health_event(
     change: AlertChange,
     runs: dict[str, _ProviderRun],
     down_for: Mapping[str, FailureStreak],
-    failing_streaks: Mapping[str, FailureStreak] | None,
+    failing_streaks: Mapping[str, FailureStreak],
     checked_at: datetime,
     deployment: str,
 ) -> dict[str, Any]:
@@ -196,7 +196,6 @@ def _health_event(
     """
     failing = sorted(change.failing, key=lambda o: o.target.selector)
     recovered = sorted(change.recovered, key=lambda o: o.target.selector)
-    streaks = failing_streaks or {}
     failing_providers = {o.target.provider for o in change.failing}
     if any(runs[provider].answered == 0 for provider in failing_providers):
         severity = "critical"
@@ -210,8 +209,10 @@ def _health_event(
             "provider": o.target.provider,
             "status_code": o.status_code,
             "error": o.error,
-            "failed_since": _utc_iso(streaks[o.target.selector].since) if o.target.selector in streaks else None,
-            "failed_runs": streaks[o.target.selector].runs if o.target.selector in streaks else None,
+            "failed_since": _utc_iso(failing_streaks[o.target.selector].since)
+            if o.target.selector in failing_streaks
+            else None,
+            "failed_runs": failing_streaks[o.target.selector].runs if o.target.selector in failing_streaks else None,
         }
         for o in failing
     ]
@@ -224,6 +225,9 @@ def _health_event(
         }
         for o in recovered
     ]
+    # Entries without a readable streak anchor on the render time, so distinct renders never dedupe onto one
+    # another; a duplicate alarm is the safe direction, a collision drops a real event.
+    anchor = _utc_iso(checked_at)
     return {
         "schema": OPERATOR_EVENT_SCHEMA,
         "event_id": _event_id(
@@ -231,8 +235,8 @@ def _health_event(
             json.dumps(
                 [
                     deployment,
-                    [[entry["selector"], entry["failed_since"]] for entry in failing_entries],
-                    [[entry["selector"], entry["failed_since"]] for entry in recovered_entries],
+                    [[entry["selector"], entry["failed_since"] or anchor] for entry in failing_entries],
+                    [[entry["selector"], entry["failed_since"] or anchor] for entry in recovered_entries],
                 ],
                 sort_keys=True,
             ),
@@ -250,7 +254,7 @@ def render_health_alert(
     outcomes: Sequence[ProbeOutcome],
     *,
     down_for: Mapping[str, FailureStreak],
-    failing_streaks: Mapping[str, FailureStreak] | None = None,
+    failing_streaks: Mapping[str, FailureStreak],
     checked_at: datetime,
     deployment: str,
     health_link: str,

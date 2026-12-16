@@ -569,6 +569,41 @@ def test_the_event_attachment_carries_the_headers_on_the_top_level_message() -> 
     assert parsedate_to_datetime(assembled["Date"])
 
 
+def test_a_large_event_travels_base64_wrapped_within_the_wire_line_limit() -> None:
+    """``json.dumps`` puts a whole event on one line, so it must never go out unwrapped.
+
+    A 20-model event with real error strings measures thousands of octets on that
+    single line, past RFC 5322's 998-octet limit: the very limit the payload
+    travels as a MIME part rather than a header to respect.
+    """
+    event = {
+        **OPERATOR_EVENT,
+        "data": {
+            "failing": [
+                {
+                    "selector": f"acme:model-{i:02}",
+                    "provider": "acme",
+                    "status_code": 404,
+                    "error": "the upstream provider said no, at length, " * 8,
+                }
+                for i in range(20)
+            ],
+            "recovered": [],
+        },
+    }
+    envelope = replace(ENVELOPE, message=replace(MESSAGE, event=event))
+
+    assembled = build_mime(envelope)
+
+    _alternative, attachment = _multipart_parts(assembled)
+    assert attachment["Content-Transfer-Encoding"] == "base64"
+    payload = attachment.get_payload(decode=True)
+    assert isinstance(payload, bytes)
+    assert json.loads(payload.decode("utf-8")) == event
+    for line in assembled.as_string().splitlines():
+        assert len(line.encode("utf-8")) <= 998, line[:80]
+
+
 @pytest.mark.parametrize(
     "name",
     [

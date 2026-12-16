@@ -81,13 +81,14 @@ def _from_header(name: str, address: str) -> str:
 def _event_part(event: dict[str, Any]) -> MIMEText:
     """One event payload as a named JSON attachment, keyed stably for a consumer to parse.
 
-    ``MIMEText`` labels every part ``text/...``, so the type is corrected to
-    ``application/json`` (what a consumer keys on) after construction. No
-    charset parameter: RFC 8259 defines none for ``application/json``, and
-    ``json.dumps`` escapes everything outside ASCII, which is UTF-8 as it
-    stands.
+    Constructed as UTF-8 because that is what makes ``MIMEText`` base64-wrap the
+    payload: ``json.dumps`` puts a whole event on one line, and a large one
+    would run past RFC 5322's 998-octet line limit unwrapped. The charset is
+    then dropped from the header, since RFC 8259 defines none for
+    ``application/json`` and ``json.dumps`` escapes everything outside ASCII,
+    which is UTF-8 as it stands.
     """
-    part = MIMEText(json.dumps(event, sort_keys=True), "plain")
+    part = MIMEText(json.dumps(event, sort_keys=True), "plain", "utf-8")
     part.replace_header("Content-Type", "application/json")
     part.set_param("name", "otari-event.json", header="Content-Type")
     part.add_header("Content-Disposition", "attachment", filename="otari-event.json")

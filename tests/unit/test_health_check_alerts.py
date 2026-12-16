@@ -42,14 +42,15 @@ def _alert_message(
     *,
     deployment: str = _DEPLOYMENT,
     failing_streaks: dict[str, FailureStreak] | None = None,
+    checked_at: datetime = _AT,
 ) -> MailMessage:
     change = diff_alerts(alerted, outcomes, {o.target.selector for o in outcomes})
     return render_health_alert(
         change,
         outcomes,
         down_for=down_for or {},
-        failing_streaks=failing_streaks,
-        checked_at=_AT,
+        failing_streaks=failing_streaks or {},
+        checked_at=checked_at,
         deployment=deployment,
         health_link="https://us.otari.example/health-checks",
         asset_root=None,
@@ -289,6 +290,25 @@ def test_a_flapping_model_gets_a_new_event_id_for_each_outage() -> None:
 
     assert first is not None and recovery is not None and again is not None
     assert [entry["selector"] for entry in recovery["data"]["recovered"]] == ["acme:fast"]
+    assert first["event_id"] != again["event_id"]
+
+
+def test_a_recovery_with_no_readable_streak_never_collides_with_another() -> None:
+    """A recovery re-render reads no streak: the pass that began it ended the streak it recovers from.
+
+    Hashing that as a fixed ``[selector, null]`` anchor would give two distinct
+    such recoveries of one selector one id, and a dedupe-by-id consumer would
+    drop the second, real one. Anchoring on the render time instead makes the
+    renders differ: a duplicate alarm, the safe direction.
+    """
+    outcomes = [_outcome("acme:fast", "pass")]
+
+    first = _alert_message(["acme:fast"], outcomes).event
+    again = _alert_message(["acme:fast"], outcomes, checked_at=_AT + timedelta(minutes=5)).event
+
+    assert first is not None and again is not None
+    # The data shape is unchanged: no streak read means failed_since stays null.
+    assert first["data"]["recovered"][0]["failed_since"] is None
     assert first["event_id"] != again["event_id"]
 
 
