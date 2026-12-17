@@ -48,6 +48,7 @@ from northrouter_billing.purchase_limits import purchase_limit
 from northrouter_billing.purchases import PURCHASE_GRANT_PREFIX, SALES_TAX_ALLOWANCE_PERCENT, quote_purchase
 from northrouter_billing.routes import (
     _HIDDEN_LEDGER_TYPES,
+    FUNDING_TYPES,
     SettingsDep,
     _decode_cursor,
     _encode_cursor,
@@ -59,8 +60,6 @@ from northrouter_billing.settings import CREDIT_CURRENCY, FX_FALLBACK_BANK_OF_CA
 credit_router = APIRouter(prefix="/nr/billing", tags=["NorthRouter billing"])
 logger = logging.getLogger(__name__)
 
-# Ledger entries that move credits in or out other than by spending them.
-FUNDING_TYPES = ("grant", "refund", "expire")
 MAX_SPEND_RANGE = timedelta(days=366)
 DEFAULT_SPEND_RANGE = timedelta(days=30)
 _CURRENCY_PATTERN = r"^[A-Z]{3}$"

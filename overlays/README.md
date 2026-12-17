@@ -156,7 +156,7 @@ capability:
 | `DELETE /free-tier/models?provider=&model=` | Service token or master key |
 | `POST /holds/sweep` | Service token or master key |
 | `GET /orgs/{organization_id}/account` | Service token, master key, or the billing app's key of an organization owner/admin |
-| `GET /orgs/{organization_id}/ledger?limit=&cursor=` | Service token, master key, or the billing app's key of an organization owner/admin |
+| `GET /orgs/{organization_id}/ledger?kind=funding\|all&limit=&cursor=` | Service token, master key, or the billing app's key of an organization owner/admin |
 | `GET /context` | The billing app's key (any active organization member) or master key |
 | `GET /me/account` | Dashboard session of an owner/admin of the active organization |
 | `GET /me/ledger?kind=funding\|all&limit=&cursor=` | Dashboard session of an owner/admin |
@@ -227,7 +227,9 @@ what expires then; both are `null` when no lot expires. `balance` and
 `available` never include free credit.
 
 `/ledger` pages newest first, without hold and release rows: pass
-`next_cursor` back as `cursor`. Every row carries its `scope`, `general` for
+`next_cursor` back as `cursor`. `kind=funding` keeps only `grant`, `refund` and
+`expire` rows (credits moved other than by spending); the default `all` keeps
+every row except hold and release. Every row carries its `scope`, `general` for
 the balance or the lot scope for free credit. The service token and master key
 also see each entry's `ref`.
 

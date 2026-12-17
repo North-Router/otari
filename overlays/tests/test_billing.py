@@ -920,6 +920,89 @@ async def test_the_ledger_pages_newest_first_without_gaps(db: AsyncSession) -> N
     assert raised.value.status_code == 422
 
 
+async def _seed_kind_ledger(db: AsyncSession) -> uuid.UUID:
+    """An organization whose ledger mixes a grant, a refund, an expiry, a charge, and hidden hold/release rows."""
+    org_id = await _org_and_credit(db, Decimal("50"))
+    org = await _nr_org(db, org_id)
+    await _grant(db, org_id, "-2.50", "kind-refund", reason="Reversal")
+    adapter = NorthRouterBillingAdapter(db)
+    await adapter.charge(organization_id=org_id, amount=Decimal("3"), billed=None, tools=NO_TOOLS, description="chat")
+    await post_ledger(
+        db,
+        org_id=org.id,
+        entry_type="expire",
+        amount=Decimal("4"),
+        ref=f"expire:{uuid.uuid4()}",
+        description="Clawed back",
+    )
+    await adapter.hold(organization_id=org_id, amount=Decimal("5"), hold_id="kind-hold")
+    await adapter.release_hold(organization_id=org_id, amount=Decimal("5"), hold_id="kind-hold")
+    await db.commit()
+    return org_id
+
+
+@pytest.mark.asyncio
+async def test_org_ledger_kind_funding_returns_grants_refunds_and_expiries_only(db: AsyncSession) -> None:
+    org_id = await _seed_kind_ledger(db)
+    async with _client(db) as client:
+        funding = (
+            await client.get(f"/api/v1/nr/billing/orgs/{org_id}/ledger", params={"kind": "funding"}, headers=SERVICE)
+        ).json()["data"]
+    assert {row["type"] for row in funding} == {"grant", "refund", "expire"}
+    # The filter must not change field visibility: an internal reader still
+    # sees each funding row's internal `ref`.
+    assert all("ref" in row for row in funding)
+
+
+@pytest.mark.asyncio
+async def test_org_ledger_kind_defaults_to_all_and_leaves_the_stream_unchanged(db: AsyncSession) -> None:
+    org_id = await _seed_kind_ledger(db)
+    path = f"/api/v1/nr/billing/orgs/{org_id}/ledger"
+    async with _client(db) as client:
+        default = (await client.get(path, headers=SERVICE)).json()["data"]
+        everything = (await client.get(path, params={"kind": "all"}, headers=SERVICE)).json()["data"]
+    assert {row["type"] for row in everything} == {"grant", "refund", "expire", "consume"}
+    assert default == everything
+
+
+@pytest.mark.asyncio
+async def test_org_ledger_kind_funding_pages_without_gaps_or_consume_rows(db: AsyncSession) -> None:
+    org_id = await _seed_kind_ledger(db)
+    org = await _nr_org(db, org_id)
+    seen: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    async with _client(db) as client:
+        while True:
+            params = {"kind": "funding", "limit": 1}
+            if cursor is not None:
+                params["cursor"] = cursor
+            page = (await client.get(f"/api/v1/nr/billing/orgs/{org_id}/ledger", params=params, headers=SERVICE)).json()
+            seen.extend(row["id"] for row in page["data"])
+            assert {row["type"] for row in page["data"]} <= {"grant", "refund", "expire"}
+            pages += 1
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+    assert pages == 3
+    newest_first = await db.scalars(
+        select(NrLedgerEntry.id)
+        .where(NrLedgerEntry.org_id == org.id, NrLedgerEntry.type.in_(("grant", "refund", "expire")))
+        .order_by(NrLedgerEntry.created_at.desc(), NrLedgerEntry.id.desc())
+    )
+    assert seen == [str(entry_id) for entry_id in newest_first]
+
+
+@pytest.mark.asyncio
+async def test_org_ledger_refuses_an_unknown_kind(db: AsyncSession) -> None:
+    org_id = await _seed_kind_ledger(db)
+    async with _client(db) as client:
+        response = await client.get(
+            f"/api/v1/nr/billing/orgs/{org_id}/ledger", params={"kind": "spending"}, headers=SERVICE
+        )
+    assert response.status_code == 422
+
+
 @pytest.mark.asyncio
 async def test_the_account_reports_what_the_gates_judge(db: AsyncSession) -> None:
     org_id = await _org_and_credit(db, Decimal("30"))
