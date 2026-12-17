@@ -62,6 +62,8 @@ _INVALID_AMOUNT = "amount must be a finite non-zero decimal amount of credits (C
 _STATUS_CLOCK_SKEW = timedelta(minutes=5)
 SWEEP_BATCH = 500
 _HIDDEN_LEDGER_TYPES = ("hold", "release")
+# Ledger entries that move credits in or out other than by spending them.
+FUNDING_TYPES = ("grant", "refund", "expire")
 
 SettingsDep = Annotated[BillingSettings, Depends(current_settings)]
 
@@ -755,18 +757,28 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 async def get_ledger(
     reader: Annotated[BillingReader, Depends(require_billing_reader)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    kind: Annotated[Literal["funding", "all"], Query()] = "all",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     cursor: Annotated[str | None, Query(max_length=512)] = None,
 ) -> dict[str, Any]:
     """Read an organization's billing ledger, newest first, without hold/release noise.
 
-    Pass ``next_cursor`` back as ``cursor`` for the next page. Internal
-    references are shown only to the billing service and the master key.
+    ``kind`` narrows the rows: ``funding`` is credits moved in or out other than by
+    spending them (grants, refunds, expiries); ``all`` is everything except
+    hold/release. The default is ``all``, not ``/me/ledger``'s ``funding``, because
+    this route's machine callers read the full stream. The filter applies before
+    pagination, so cursors stay exact. Pass ``next_cursor`` back as ``cursor`` for
+    the next page. Internal references are shown only to the billing service and
+    the master key.
     """
     org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == reader.organization_id))
     if org is None:
         return {"data": [], "next_cursor": None}
-    query = select(NrLedgerEntry).where(NrLedgerEntry.org_id == org.id, NrLedgerEntry.type.not_in(_HIDDEN_LEDGER_TYPES))
+    query = select(NrLedgerEntry).where(NrLedgerEntry.org_id == org.id)
+    if kind == "funding":
+        query = query.where(NrLedgerEntry.type.in_(FUNDING_TYPES))
+    else:
+        query = query.where(NrLedgerEntry.type.not_in(_HIDDEN_LEDGER_TYPES))
     if cursor is not None:
         after_created_at, after_id = _decode_cursor(cursor)
         query = query.where(
