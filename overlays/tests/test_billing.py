@@ -949,6 +949,9 @@ async def test_org_ledger_kind_funding_returns_grants_refunds_and_expiries_only(
             await client.get(f"/api/v1/nr/billing/orgs/{org_id}/ledger", params={"kind": "funding"}, headers=SERVICE)
         ).json()["data"]
     assert {row["type"] for row in funding} == {"grant", "refund", "expire"}
+    # The filter must not change field visibility: an internal reader still
+    # sees each funding row's internal `ref`.
+    assert all("ref" in row for row in funding)
 
 
 @pytest.mark.asyncio
