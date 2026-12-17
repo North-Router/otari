@@ -70,6 +70,7 @@ SIGNUP_VERIFICATION_REQUIRED = "signup_verification_required"
 # An address only another organization recorded, so this one cannot add or invite it until its holder proves it.
 MEMBER_ADDRESS_UNPROVEN = "member_address_unproven"
 WEB_ACCESS_DISABLED = "web_access_disabled"
+STORED_STATE_ON_MANAGED_CREDENTIAL = "stored_state_on_managed_credential"
 
 
 class ErrorKind(Enum):

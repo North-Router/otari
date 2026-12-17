@@ -447,6 +447,10 @@ class UsageEntry(BaseModel):
         )
 
 
+class UsageCost(BaseModel):
+    cost: float
+
+
 class UsageCount(BaseModel):
     """Total number of usage logs matching a set of filters."""
 

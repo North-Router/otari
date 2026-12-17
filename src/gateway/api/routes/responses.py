@@ -28,6 +28,7 @@ from gateway.api.deps import (
     get_log_writer,
     get_unit_of_work,
 )
+from gateway.api.error_body import answers_in_openai_errors
 from gateway.api.key_scopes import key_scope, may_read_files
 from gateway.api.routes._guardrail_targets import responses_targets
 from gateway.api.routes._helpers import (
@@ -52,6 +53,7 @@ from gateway.api.routes._pipeline import (
     ToolContext,
     claim_deferred_sponsorship,
     domain_error,
+    names_stored_provider_state,
     prepare_gateway_tools,
     release_reservation,
     resolve_dispatch_provider,
@@ -464,6 +466,7 @@ BACKGROUND_REFUSED_DETAIL = (
 
 
 @router.post("/responses", response_model=None, openapi_extra=key_scope(KeyScope.INFERENCE_RUN))
+@answers_in_openai_errors
 async def create_response(
     raw_request: Request,
     response: FastAPIResponse,
@@ -611,6 +614,13 @@ async def create_response(
         model_provider=model_provider,
         billing=billing,
         defer_sponsorship_claim=True,
+        stored_state=names_stored_provider_state(
+            {
+                "previous_response_id": request_body.previous_response_id,
+                "conversation": request_body.conversation,
+                "input_data": strip_gateway_minted_items(request_body.input),
+            }
+        ),
     )
     provider, model = resolved.provider, resolved.model
     provider_kwargs = resolved.kwargs
