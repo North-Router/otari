@@ -42,6 +42,7 @@ from gateway.models.tenancy import (
     WorkspaceAssignmentRequest,
 )
 from gateway.ports.growth_signal_port import GrowthAction, GrowthSignalPort
+from gateway.schemas.budgets import MyBudgetPublic
 from gateway.schemas.organizations import (
     BulkInvitationsPublic,
     InvitationResendPublic,
@@ -60,7 +61,6 @@ from gateway.services.organizations import (
     IssuedInvitation,
     OfferedWorkspace,
 )
-from gateway.schemas.budgets import MyBudgetPublic
 
 # Auth is declared on the router so a future handler taking no CurrentIdentity is not left
 # unauthenticated.
