@@ -15,6 +15,7 @@ from gateway.exceptions.identity_exceptions import (
 from gateway.log_config import logger
 from gateway.models.identity import AddressAuthority, EmailAssertion, ProviderIdentity, ProviderSignInRefusal
 from gateway.models.tenancy import SignInMeans, User
+from gateway.ports.billing_port import BillingPort
 from gateway.ports.identity_provider_port import IdentityProviderPort, IdentityResolution
 from gateway.repositories.tenancy import UserRepository
 from gateway.services.oauth_service import provider_label, trusts_email_claim
@@ -54,15 +55,18 @@ class DeploymentIdentityProviderAdapter(IdentityProviderPort):
         forget_unproven_access: Callable[[uuid.UUID], Awaitable[bool]],
         *,
         open_signup: bool,
+        billing: BillingPort | None = None,
     ) -> None:
         """``forget_unproven_access`` stages the end of an identity's sessions and passkeys.
 
-        It answers whether the identity had a passkey.
+        It answers whether the identity had a passkey. ``billing`` funds a newly founded
+        organization (see ``BillingPort.on_signup``); ``None`` founds it unfunded.
         """
         self._users = users
         self._organizations = organizations
         self._forget_unproven_access = forget_unproven_access
         self._open_signup = open_signup
+        self._billing = billing
 
     async def resolve(self, external: ProviderIdentity) -> IdentityResolution:
         """Return the account that holds the address of an OAuth identity with no link.
@@ -119,7 +123,7 @@ class DeploymentIdentityProviderAdapter(IdentityProviderPort):
         identity = await self._users.get_by_email(address)
         if identity is None and (self._open_signup or await self._organizations.is_invited_anywhere(address)):
             registration = await self._organizations.provision_signup_tenancy(
-                email=address, full_name=external.full_name
+                email=address, full_name=external.full_name, billing=self._billing
             )
             identity = registration.identity
             created = registration.created

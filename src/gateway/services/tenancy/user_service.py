@@ -34,6 +34,7 @@ from gateway.exceptions.identity_exceptions import (
 from gateway.models.api_keys import APIKey
 from gateway.models.identity import AddressAuthority
 from gateway.models.tenancy import CallerIdentityPublic, SignInMeans, User
+from gateway.ports.billing_port import BillingPort
 from gateway.ports.growth_signal_port import GrowthSignalPort
 from gateway.ports.signup_address_port import SignupAddressPort
 from gateway.ports.signup_invite_port import SignupInvitePort
@@ -381,9 +382,13 @@ async def create_user_for_signup(
     organizations: OrganizationService,
     submission: SignupSubmission,
     uow: UnitOfWork,
+    billing: BillingPort | None = None,
 ) -> User | None:
     """Every refusal writes nothing and returns ``None`` so no account is revealed; mail is
     backgrounded after commit so timing does not leak the branch.
+
+    ``billing`` funds a newly founded organization (see ``BillingPort.on_signup``); ``None`` founds
+    it unfunded.
     """
     mailer = Mailer(config)
     # Asked before anything reads the address, so the refusal cannot differ by address.
@@ -421,7 +426,9 @@ async def create_user_for_signup(
                     raise _SignupRefused
                 # An invited address is not a stranger, so an invitation registers it where this
                 # deployment refuses an open signup.
-                registration = await organizations.provision_signup_tenancy(email=address, full_name=full_name)
+                registration = await organizations.provision_signup_tenancy(
+                    email=address, full_name=full_name, billing=billing
+                )
                 if not registration.created:
                     raise _SignupRefused
                 account = registration.identity

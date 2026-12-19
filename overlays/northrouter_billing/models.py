@@ -496,3 +496,23 @@ class NrNotificationOptOut(BillingBase):
     __table_args__ = (
         CheckConstraint(_in_list("kind", CUSTOMER_NOTIFICATION_KINDS), name="ck_nr_notification_opt_outs_kind"),
     )
+
+
+class NrSignupGrant(BillingBase):
+    """One address that has already received the signup grant, claimed by keyed hash.
+
+    The claim outlives the account it was earned by: deleting an account deletes the core user
+    row, and a re-signup on the same address founds a fresh organization that then finds this
+    row and earns nothing. It is a keyed HMAC, not the address and not a bare hash, because the
+    claim survives the deletion the deployment would otherwise honor while a bare hash of an
+    email stays guessable by anyone who can read the table; ``organization_id`` records which
+    founding claimed it, with no foreign key because that organization may be deleted too.
+    """
+
+    __tablename__ = "nr_signup_grants"
+
+    # HMAC-SHA256 of the normalized (stored_address) signup address, keyed by
+    # NORTHROUTER_SIGNUP_CLAIM_KEY.
+    address_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

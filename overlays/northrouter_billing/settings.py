@@ -14,6 +14,9 @@ DEFAULT_CONCURRENCY_LIMIT = 8
 DEFAULT_MIN_AVAILABLE = Decimal("1.00")
 DEFAULT_MAX_GRANT = Decimal("10000")
 DEFAULT_FREE_CREDIT_EXPIRY_DAYS = 365
+# What a signup that founds its own organization is granted in free credit, in credits (CAD);
+# zero grants nothing, so a deployment that wants no signup credit never pays for one.
+DEFAULT_SIGNUP_GRANT_CREDITS = Decimal("0")
 # What the balance and every ledger amount are counted in: 1 credit is one Canadian dollar.
 CREDIT_CURRENCY = "CAD"
 DEFAULT_PRICE_CURRENCY = "USD"
@@ -100,6 +103,12 @@ class BillingSettings:
     max_grant: Decimal
     """The largest single grant or reversal, in credits (CAD)."""
     free_credit_default_expiry_days: int
+    signup_grant_credits: Decimal = Decimal("0")
+    """Free credits (CAD) granted to the organization a new signup founds; zero grants nothing."""
+    signup_claim_key: str | None = None
+    """Secret keying the HMAC that claims a signup address in ``nr_signup_grants``. Required once
+    the grant is positive, and must never rotate: each rotation makes every stored claim
+    unmatchable, which silently re-arms the grant for every past address."""
     stripe_secret_key: str | None = None
     """Stripe API key, or ``None`` when Stripe is not configured (no FX refresh, no purchases)."""
     fx_stripe_api_version: str = DEFAULT_FX_STRIPE_API_VERSION
@@ -168,6 +177,8 @@ class BillingSettings:
             f"oauth_client_id={self.oauth_client_id!r}, concurrency_limit={self.concurrency_limit}, "
             f"min_available={self.min_available}, max_grant={self.max_grant}, "
             f"free_credit_default_expiry_days={self.free_credit_default_expiry_days}, "
+            f"signup_grant_credits={self.signup_grant_credits}, "
+            f"signup_claim_key={'<hidden>' if self.signup_claim_key else None}, "
             f"stripe_secret_key={'<hidden>' if self.stripe_secret_key else None}, "
             f"fx_stripe_api_version={self.fx_stripe_api_version!r}, fx_margin_percent={self.fx_margin_percent}, "
             f"fx_max_age_minutes={self.fx_max_age_minutes}, fx_refuse_after_hours={self.fx_refuse_after_hours}, "
@@ -374,6 +385,18 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
     if not 1 <= expiry_days <= MAX_FREE_CREDIT_EXPIRY_DAYS:
         raise ValueError(expiry_error)
 
+    signup_grant = _decimal(env, "NORTHROUTER_SIGNUP_GRANT_CREDITS", DEFAULT_SIGNUP_GRANT_CREDITS)
+    if signup_grant < 0 or signup_grant > max_grant:
+        raise ValueError(f"NORTHROUTER_SIGNUP_GRANT_CREDITS must be between 0 and {max_grant_name}")
+    signup_claim_key = env.get("NORTHROUTER_SIGNUP_CLAIM_KEY", "").strip() or None
+    if signup_grant > 0 and signup_claim_key is None:
+        raise ValueError(
+            "NORTHROUTER_SIGNUP_CLAIM_KEY is required when NORTHROUTER_SIGNUP_GRANT_CREDITS is positive: "
+            "it keys the HMAC that claims each signup address, and it must never rotate"
+        )
+    if signup_claim_key is not None and len(signup_claim_key) < 32:
+        raise ValueError("NORTHROUTER_SIGNUP_CLAIM_KEY must be at least 32 characters")
+
     stripe_key = env.get("NORTHROUTER_STRIPE_SECRET_KEY", "").strip() or None
     if stripe_key is not None and not stripe_key.startswith(("sk_test_", "sk_live_", "rk_test_", "rk_live_")):
         raise ValueError("NORTHROUTER_STRIPE_SECRET_KEY must be a Stripe secret or restricted key")
@@ -485,6 +508,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> BillingSettings:
         min_available=minimum,
         max_grant=max_grant,
         free_credit_default_expiry_days=expiry_days,
+        signup_grant_credits=signup_grant,
+        signup_claim_key=signup_claim_key,
         stripe_secret_key=stripe_key,
         fx_stripe_api_version=api_version,
         fx_margin_percent=margin,

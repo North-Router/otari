@@ -9,9 +9,10 @@ delivered, so an emailed link is read from the message the deployment sent.
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import create_engine, text
@@ -22,6 +23,7 @@ from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.exceptions.identity_exceptions import ResetTokenInvalidError
 from gateway.main import create_app
 from gateway.models.tenancy import OrganizationMemberRole, User
+from gateway.ports.billing_port import BillingPort
 from gateway.repositories.tenancy.user_repository import UserRepository
 from gateway.services.password_service import hash_password_async, verify_absent_password_async
 from gateway.services.tenancy import user_service
@@ -59,6 +61,15 @@ def _identity_count(tmp_path: Path) -> int:
     engine = create_engine(f"sqlite:///{tmp_path / 'signup-test.db'}")
     with engine.begin() as connection:
         count = connection.execute(text('SELECT COUNT(*) FROM "user"')).scalar_one()
+    engine.dispose()
+    return int(count)
+
+
+def _organization_count(tmp_path: Path) -> int:
+    """How many organizations the deployment holds."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'signup-test.db'}")
+    with engine.begin() as connection:
+        count = connection.execute(text("SELECT COUNT(*) FROM organization")).scalar_one()
     engine.dispose()
     return int(count)
 
@@ -500,6 +511,81 @@ def test_open_signup_lands_the_new_account_in_an_organization_it_owns(
 
         workspaces = client.get(f"{API_ROOT}/workspaces").json()["data"]
         assert [workspace["name"] for workspace in workspaces] == [DEFAULT_WORKSPACE_NAME]
+
+
+class _RecordingBilling:
+    """A billing port that records the organizations a signup asked it to fund."""
+
+    def __init__(self) -> None:
+        self.funded: list[uuid.UUID] = []
+        self.funded_emails: list[str] = []
+
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
+        self.funded.append(organization_id)
+        self.funded_emails.append(email)
+
+
+def _bind_billing(client: TestClient, billing: _RecordingBilling) -> None:
+    cast(FastAPI, client.app).state.container.bind(BillingPort, lambda session: billing)
+
+
+def test_open_signup_funds_the_organization_it_founds(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """Exactly one funding call, naming the new account's own organization."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _bind_billing(client, billing)
+        token = _captured_verification_link(recorded_mail, client, email="ada@example.com", full_name="Ada Lovelace")
+        assert (
+            client.post(f"{API_ROOT}/auth/verify-email", json={"token": token, "password": PASSWORD}).status_code == 200
+        )
+        assert (
+            client.post(f"{API_ROOT}/auth/session", json={"email": "ada@example.com", "password": PASSWORD}).status_code
+            == 200
+        )
+
+        assert len(billing.funded) == 1
+        assert billing.funded_emails == ["ada@example.com"]
+        context = client.get(f"{API_ROOT}/organizations/me").json()
+        assert context["organization"]["id"] == str(billing.funded[0])
+
+
+def test_signup_claiming_a_roster_identity_funds_no_organization(
+    tmp_path: Path, recorded_mail: RecordingTransport
+) -> None:
+    """The grant follows a founding, not a signup: a claimed identity joins organizations
+    that already exist, and existing organizations are never funded."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _bind_billing(client, billing)
+        _seed_member(client, tmp_path, email="ada@example.com")
+        assert _signup(client, email="ada@example.com").status_code == 200
+        assert billing.funded == []
+
+
+def test_a_claim_that_founds_an_organization_funds_nothing(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """A removed roster identity that re-signs up founds a fresh organization through the claim
+    path. The grant follows brand-new registrations, so even that founding is not funded."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _sign_in_with_master_key(client)
+        seeded = _seed_member(client, tmp_path, email="ada@example.com")
+        _remove(client, str(seeded.organization_member_id))
+        _bind_billing(client, billing)
+        assert _signup(client, email="ada@example.com").status_code == 200
+        # The claim path really did found an organization here, rather than the test passing
+        # because no organization appeared at all.
+        assert _organization_count(tmp_path) == 2  # the operator's default plus the founded one
+        assert billing.funded == []
+
+
+def test_creating_an_organization_funds_nothing(tmp_path: Path) -> None:
+    """An organization an existing user creates is not a signup's default organization."""
+    billing = _RecordingBilling()
+    with _client(tmp_path) as client:
+        _sign_in_with_master_key(client)
+        _bind_billing(client, billing)
+        assert client.post(f"{API_ROOT}/organizations", json={"name": "A second tenant"}).status_code == 201
+        assert billing.funded == []
 
 
 def test_open_signup_names_the_organization_from_the_address_when_no_name_is_given(

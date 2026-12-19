@@ -1,5 +1,7 @@
 """Session-scoped implementation of Otari's deployment-paid billing port."""
 
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -15,6 +17,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from gateway.core.addresses import stored_address
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
 from gateway.ports.billing_port import BilledModel, BillingPort, InsufficientFundsError, ToolUse
 from gateway.services.tenancy import OrganizationService
@@ -34,6 +37,7 @@ from northrouter_billing.models import (
     NrLedgerEntry,
     NrModelRule,
     NrOrg,
+    NrSignupGrant,
     _money,
 )
 from northrouter_billing.settings import BillingSettings, current_settings
@@ -397,6 +401,51 @@ class NorthRouterBillingAdapter(BillingPort):
     async def apply_due_credit(self, *, organization_id: uuid.UUID) -> None:
         """Grant nothing: free credit arrives only as grants the billing service makes."""
         del organization_id
+
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
+        """Grant the signup's free credit to the organization the signup just founded.
+
+        Runs inside the signup's unit of work, so the credit commits with the account or not at
+        all. Two claims keep the money honest: the grant's idempotency key is the organization,
+        so the same organization can never be credited twice, and the keyed-address claim
+        (``NrSignupGrant``) means one address earns the credit once, even by deleting its
+        account and signing up again. A zero amount (the default) grants and claims nothing, so
+        turning the knob on later still funds whoever signs up after it.
+        """
+        amount = self.settings.signup_grant_credits
+        if amount <= 0 or self.settings.signup_claim_key is None:
+            # The settings refuse a positive grant without a claim key; the None check keeps
+            # this fail-closed even against a hand-built settings object.
+            return
+        address = stored_address(email)
+        if address is None:
+            # Fail closed: an address core would not store earns nothing.
+            return
+        # Keyed, not a bare hash: an unkeyed hash of an email is a lookup oracle for anyone who
+        # reads the table, and the claim deliberately outlives the account it was earned by.
+        digest = hmac.new(
+            self.settings.signup_claim_key.encode("utf-8"), address.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        session = self._session()
+        if await session.get(NrSignupGrant, digest) is not None:
+            return
+        session.add(NrSignupGrant(address_hash=digest, organization_id=organization_id))
+        # The primary key is the backstop arbiter (the user table already serializes one address's
+        # signups): a collision fails this signup loudly rather than funding one address twice.
+        await session.flush()
+        # Deferred import: grants.py imports this module for its write primitives.
+        from northrouter_billing.grants import apply_grant
+
+        await apply_grant(
+            session,
+            organization_id=organization_id,
+            amount=amount,
+            idempotency_key=f"signup:{organization_id}",
+            reason="Signup free credit",
+            principal="signup",
+            settings=self.settings,
+            scope="free_tier",
+        )
 
     async def free_tier_offerings(self, offerings: frozenset[tuple[str, str]]) -> frozenset[tuple[str, str]]:
         """The offerings a model rule gives a free-credit scope, judged as a charge on them would be."""

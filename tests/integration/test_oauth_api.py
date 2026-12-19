@@ -41,6 +41,7 @@ from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.exceptions.identity_exceptions import OAuthIdentityLinkConflictError, OAuthProviderUnavailableError
 from gateway.models.identity import EmailAssertion, OAuthIdentityLink, ProviderIdentity
 from gateway.models.tenancy import OAuthPendingState, Organization, User, WebAuthnCredential
+from gateway.ports.billing_port import BillingPort
 from gateway.repositories.identity import DashboardSessionRepository
 from gateway.repositories.tenancy import UserRepository
 from gateway.services import oauth_service
@@ -574,6 +575,36 @@ def test_open_signup_registers_an_address_nobody_holds_and_signs_it_in(
     assert str(identity.id) == response.json()["user_id"]
 
 
+def test_open_signup_funds_the_organization_it_founds(
+    client: TestClient,
+    oauth_configured: None,
+    signup_open: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider signup funds the organization it founds, once; a later sign-in founds nothing."""
+    funded: list[uuid.UUID] = []
+    funded_emails: list[str] = []
+
+    async def on_signup(*, organization_id: uuid.UUID, email: str) -> None:
+        funded.append(organization_id)
+        funded_emails.append(email)
+
+    cast(FastAPI, client.app).state.container.bind(
+        BillingPort, lambda session: cast(BillingPort, SimpleNamespace(on_signup=on_signup))
+    )
+    stub_exchange(monkeypatch, email="stranger@example.com")
+    callback = f"{API_ROOT}/auth/oauth/google/callback"
+
+    response = client.post(callback, json={"code": "c", "state": "s"})
+    assert response.status_code == 200, response.text
+    assert funded == [uuid.UUID(response.json()["active_organization_id"])]
+    assert funded_emails == ["stranger@example.com"]
+
+    again = client.post(callback, json={"code": "c2", "state": "s"})
+    assert again.status_code == 200, again.text
+    assert len(funded) == 1
+
+
 def test_only_a_sign_in_with_ip_consent_records_the_country_it_came_from(
     client: TestClient,
     oauth_configured: None,
@@ -840,10 +871,16 @@ def test_a_lost_registration_race_signs_in_to_the_winner_rather_than_failing(
     assert organization is not None
     original = OrganizationService.provision_signup_tenancy
 
-    async def _lose_the_race(self: OrganizationService, *, email: str, full_name: str | None) -> SignupRegistration:
+    async def _lose_the_race(
+        self: OrganizationService,
+        *,
+        email: str,
+        full_name: str | None,
+        billing: BillingPort | None = None,
+    ) -> SignupRegistration:
         db_session.add(User(email=email, is_active=True, active_organization_id=organization.id))
         db_session.commit()
-        return await original(self, email=email, full_name=full_name)
+        return await original(self, email=email, full_name=full_name, billing=billing)
 
     monkeypatch.setattr(OrganizationService, "provision_signup_tenancy", _lose_the_race)
     stub_exchange(monkeypatch, email="stranger@example.com")

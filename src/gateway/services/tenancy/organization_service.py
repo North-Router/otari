@@ -110,6 +110,7 @@ from gateway.models.tenancy import (
     WorkspacesPublic,
 )
 from gateway.models.vector_stores import VECTOR_STORE_WORKSPACE_FK
+from gateway.ports.billing_port import BillingPort
 from gateway.ports.growth_signal_port import GrowthAction, GrowthSignalPort
 from gateway.repositories.api_keys import ApiKeyRepository
 from gateway.repositories.organizations import BootstrapMarkerRepository
@@ -875,9 +876,15 @@ class OrganizationService:
 
         return OrganizationPublic.model_validate(organization)
 
-    async def provision_signup_tenancy(self, *, email: str, full_name: str | None) -> SignupRegistration:
+    async def provision_signup_tenancy(
+        self, *, email: str, full_name: str | None, billing: BillingPort | None = None
+    ) -> SignupRegistration:
         """If another registration holds the address first nothing is created and the result holds
         that identity.
+
+        ``billing`` is asked to fund the organization it founds (see ``BillingPort.on_signup``);
+        where it is ``None`` the new organization is founded unfunded, which is every deployment
+        that bills nobody.
         """
         async with self._require_unit_of_work():
             address = _validated_email(email)
@@ -899,6 +906,8 @@ class OrganizationService:
                     raise SignupRegistrationUnresolvedError
                 return SignupRegistration(identity=winner, created=False)
             await self._found_own_tenancy(identity, organization, address=address)
+            if billing is not None:
+                await billing.on_signup(organization_id=organization.id, email=address)
             return SignupRegistration(identity=identity, created=True)
 
     async def provision_sso_tenancy(

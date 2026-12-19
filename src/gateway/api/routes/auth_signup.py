@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.api.deps import (
+    BillingPortDep,
     GrowthSignalPortDep,
     IdentityServiceDep,
     MembershipOrganizationServiceDep,
@@ -146,6 +147,7 @@ async def signup(
     uow: UnitOfWorkDep,
     organizations: MembershipOrganizationServiceDep,
     identities: IdentityServiceDep,
+    billing: BillingPortDep,
 ) -> SignupResponse:
     """Claim a roster identity, register a new one, or do nothing: the response never says which.
 
@@ -189,6 +191,7 @@ async def signup(
                 origin=client_origin(request, config),
             ),
             uow=uow,
+            billing=billing,
         )
     except MailNotConfiguredError as exc:
         raise mail_unavailable(exc) from None
