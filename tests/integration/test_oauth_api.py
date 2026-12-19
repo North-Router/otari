@@ -41,6 +41,7 @@ from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.exceptions.identity_exceptions import OAuthIdentityLinkConflictError, OAuthProviderUnavailableError
 from gateway.models.identity import EmailAssertion, OAuthIdentityLink, ProviderIdentity
 from gateway.models.tenancy import OAuthPendingState, Organization, User, WebAuthnCredential
+from gateway.ports.billing_port import BillingPort
 from gateway.repositories.identity import DashboardSessionRepository
 from gateway.repositories.tenancy import UserRepository
 from gateway.services import oauth_service
@@ -572,6 +573,33 @@ def test_open_signup_registers_an_address_nobody_holds_and_signs_it_in(
     assert SESSION_COOKIE_NAME in response.cookies
     identity = _identity(db_session, "stranger@example.com")
     assert str(identity.id) == response.json()["user_id"]
+
+
+def test_open_signup_funds_the_organization_it_founds(
+    client: TestClient,
+    oauth_configured: None,
+    signup_open: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider signup funds the organization it founds, once; a later sign-in founds nothing."""
+    funded: list[uuid.UUID] = []
+
+    async def on_signup(*, organization_id: uuid.UUID) -> None:
+        funded.append(organization_id)
+
+    cast(FastAPI, client.app).state.container.bind(
+        BillingPort, lambda session: cast(BillingPort, SimpleNamespace(on_signup=on_signup))
+    )
+    stub_exchange(monkeypatch, email="stranger@example.com")
+    callback = f"{API_ROOT}/auth/oauth/google/callback"
+
+    response = client.post(callback, json={"code": "c", "state": "s"})
+    assert response.status_code == 200, response.text
+    assert funded == [uuid.UUID(response.json()["active_organization_id"])]
+
+    again = client.post(callback, json={"code": "c2", "state": "s"})
+    assert again.status_code == 200, again.text
+    assert len(funded) == 1
 
 
 def test_only_a_sign_in_with_ip_consent_records_the_country_it_came_from(

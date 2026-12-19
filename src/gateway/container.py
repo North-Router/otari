@@ -277,9 +277,13 @@ def _usage_signal_adapter(session: AsyncSession | None) -> UsageSignalPort:
 def _identity_provider_adapter_factory(
     config: GatewayConfig | None,
     membership_listener: MembershipListenerBuilder | None,
+    billing_builder: Callable[[AsyncSession], BillingPort] | None,
 ) -> UnitOfWorkPortFactory[IdentityProviderPort]:
     """An open signup creates a workspace membership, so the adapter needs the request's Unit of
     Work.
+
+    ``billing_builder`` builds the port that funds a founded signup organization; it is resolved
+    through the container so a bootstrap's rebinding of ``BillingPort`` is what the adapter gets.
     """
 
     def build(session: AsyncSession | None, uow: UnitOfWork | None) -> IdentityProviderPort:
@@ -298,6 +302,7 @@ def _identity_provider_adapter_factory(
             ),
             functools.partial(forget_unproven_access, session),
             open_signup=bool(config and config.open_signup),
+            billing=None if billing_builder is None else billing_builder(session),
         )
 
     return build
@@ -450,7 +455,12 @@ def build_container(
     container.bind(UsageSignalPort, _usage_signal_adapter)
     container.bind(TelemetryStoragePort, _telemetry_storage_adapter)
     container.bind_with_unit_of_work(
-        IdentityProviderPort, _identity_provider_adapter_factory(config, membership_listener)
+        IdentityProviderPort,
+        # Resolved per build through the container, so a bootstrap that rebinds BillingPort after
+        # this bind is still the port a signup funds its new organization through.
+        _identity_provider_adapter_factory(
+            config, membership_listener, lambda session: container.resolve(BillingPort, session)
+        ),
     )
     container.bind(ApiKeyFormatPort, _api_key_format_adapter)
     container.bind(CodeExecutionPort, _code_execution_adapter_factory(config))

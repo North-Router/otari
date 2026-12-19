@@ -398,6 +398,30 @@ class NorthRouterBillingAdapter(BillingPort):
         """Grant nothing: free credit arrives only as grants the billing service makes."""
         del organization_id
 
+    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
+        """Grant the signup's free credit to the organization the signup just founded.
+
+        Runs inside the signup's unit of work, so the credit commits with the account or not at
+        all. The idempotency key is the organization itself, so a redelivered signal can never
+        stack a second grant on one organization, and a zero amount (the default) grants nothing.
+        """
+        amount = self.settings.signup_grant_credits
+        if amount <= 0:
+            return
+        # Deferred import: grants.py imports this module for its write primitives.
+        from northrouter_billing.grants import apply_grant
+
+        await apply_grant(
+            self._session(),
+            organization_id=organization_id,
+            amount=amount,
+            idempotency_key=f"signup:{organization_id}",
+            reason="Signup free credit",
+            principal="signup",
+            settings=self.settings,
+            scope="free_tier",
+        )
+
     async def free_tier_offerings(self, offerings: frozenset[tuple[str, str]]) -> frozenset[tuple[str, str]]:
         """The offerings a model rule gives a free-credit scope, judged as a charge on them would be."""
         if not offerings:

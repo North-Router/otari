@@ -9,9 +9,10 @@ delivered, so an emailed link is read from the message the deployment sent.
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import create_engine, text
@@ -22,6 +23,7 @@ from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.exceptions.identity_exceptions import ResetTokenInvalidError
 from gateway.main import create_app
 from gateway.models.tenancy import OrganizationMemberRole, User
+from gateway.ports.billing_port import BillingPort
 from gateway.repositories.tenancy.user_repository import UserRepository
 from gateway.services.password_service import hash_password_async, verify_absent_password_async
 from gateway.services.tenancy import user_service
@@ -500,6 +502,62 @@ def test_open_signup_lands_the_new_account_in_an_organization_it_owns(
 
         workspaces = client.get(f"{API_ROOT}/workspaces").json()["data"]
         assert [workspace["name"] for workspace in workspaces] == [DEFAULT_WORKSPACE_NAME]
+
+
+class _RecordingBilling:
+    """A billing port that records the organizations a signup asked it to fund."""
+
+    def __init__(self) -> None:
+        self.funded: list[uuid.UUID] = []
+
+    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
+        self.funded.append(organization_id)
+
+
+def _bind_billing(client: TestClient, billing: _RecordingBilling) -> None:
+    cast(FastAPI, client.app).state.container.bind(BillingPort, lambda session: billing)
+
+
+def test_open_signup_funds_the_organization_it_founds(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """Exactly one funding call, naming the new account's own organization."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _bind_billing(client, billing)
+        token = _captured_verification_link(recorded_mail, client, email="ada@example.com", full_name="Ada Lovelace")
+        assert (
+            client.post(f"{API_ROOT}/auth/verify-email", json={"token": token, "password": PASSWORD}).status_code == 200
+        )
+        assert (
+            client.post(f"{API_ROOT}/auth/session", json={"email": "ada@example.com", "password": PASSWORD}).status_code
+            == 200
+        )
+
+        assert len(billing.funded) == 1
+        context = client.get(f"{API_ROOT}/organizations/me").json()
+        assert context["organization"]["id"] == str(billing.funded[0])
+
+
+def test_signup_claiming_a_roster_identity_funds_no_organization(
+    tmp_path: Path, recorded_mail: RecordingTransport
+) -> None:
+    """The grant follows a founding, not a signup: a claimed identity joins organizations
+    that already exist, and existing organizations are never funded."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _bind_billing(client, billing)
+        _seed_member(client, tmp_path, email="ada@example.com")
+        assert _signup(client, email="ada@example.com").status_code == 200
+        assert billing.funded == []
+
+
+def test_creating_an_organization_funds_nothing(tmp_path: Path) -> None:
+    """An organization an existing user creates is not a signup's default organization."""
+    billing = _RecordingBilling()
+    with _client(tmp_path) as client:
+        _sign_in_with_master_key(client)
+        _bind_billing(client, billing)
+        assert client.post(f"{API_ROOT}/organizations", json={"name": "A second tenant"}).status_code == 201
+        assert billing.funded == []
 
 
 def test_open_signup_names_the_organization_from_the_address_when_no_name_is_given(

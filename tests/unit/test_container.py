@@ -240,6 +240,19 @@ def test_the_identity_provider_builds_its_membership_listener_on_the_requests_un
     assert built_on == [uow]
 
 
+def test_the_identity_provider_funds_through_the_containers_billing_port() -> None:
+    """A signup through an identity provider funds its new organization through whatever
+    ``BillingPort`` the container binds, including a bootstrap's rebinding made after this bind."""
+    container = build_container(config=GatewayConfig(), membership_listener=_no_membership_listener)
+    marker = cast(BillingPort, object())
+    container.bind(BillingPort, lambda session: marker)
+
+    adapter = container.resolve(IdentityProviderPort, A_SESSION, uow=UnitOfWork(A_SESSION))
+
+    assert isinstance(adapter, DeploymentIdentityProviderAdapter)
+    assert adapter._billing is marker
+
+
 def test_a_plain_bind_replaces_a_unit_of_work_binding() -> None:
     """An overlay that rebinds the port with ``bind`` gets a session-only call, as every other port does."""
     container = build_container(config=GatewayConfig())
