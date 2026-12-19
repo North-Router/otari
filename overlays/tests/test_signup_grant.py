@@ -128,7 +128,9 @@ async def _signup(session_factory: async_sessionmaker[AsyncSession], email: str)
         return str(registration.identity.active_organization_id)
 
 
-async def test_grant_commits_with_the_signup(session_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_grant_commits_with_the_signup(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The lot commits in the signup's transaction; a losing race for the address adds nothing."""
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
     configure_from_environment()
@@ -153,7 +155,9 @@ async def test_grant_commits_with_the_signup(session_factory, monkeypatch: pytes
         assert await db.scalar(select(func.count()).select_from(Organization)) == 1
 
 
-async def test_grant_failure_rolls_back_the_signup(session_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_grant_failure_rolls_back_the_signup(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """No account without its credit: a failing grant takes the whole signup down."""
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
     configure_from_environment()
@@ -175,7 +179,9 @@ async def test_grant_failure_rolls_back_the_signup(session_factory, monkeypatch:
         assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
 
 
-async def test_failure_after_the_grant_rolls_the_grant_back(session_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_failure_after_the_grant_rolls_the_grant_back(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """No credit without its account: a later failure in the same unit of work undoes the grant."""
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
     configure_from_environment()

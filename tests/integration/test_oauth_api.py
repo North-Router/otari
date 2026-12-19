@@ -868,10 +868,16 @@ def test_a_lost_registration_race_signs_in_to_the_winner_rather_than_failing(
     assert organization is not None
     original = OrganizationService.provision_signup_tenancy
 
-    async def _lose_the_race(self: OrganizationService, *, email: str, full_name: str | None) -> SignupRegistration:
+    async def _lose_the_race(
+        self: OrganizationService,
+        *,
+        email: str,
+        full_name: str | None,
+        billing: BillingPort | None = None,
+    ) -> SignupRegistration:
         db_session.add(User(email=email, is_active=True, active_organization_id=organization.id))
         db_session.commit()
-        return await original(self, email=email, full_name=full_name)
+        return await original(self, email=email, full_name=full_name, billing=billing)
 
     monkeypatch.setattr(OrganizationService, "provision_signup_tenancy", _lose_the_race)
     stub_exchange(monkeypatch, email="stranger@example.com")
