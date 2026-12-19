@@ -1,6 +1,7 @@
 """Session-scoped implementation of Otari's deployment-paid billing port."""
 
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -406,25 +407,31 @@ class NorthRouterBillingAdapter(BillingPort):
 
         Runs inside the signup's unit of work, so the credit commits with the account or not at
         all. Two claims keep the money honest: the grant's idempotency key is the organization,
-        so a redelivered signal can never stack a second grant on one organization, and the
-        hashed-address claim (``NrSignupGrant``) means one address earns the credit once, even
-        by deleting its account and signing up again. A zero amount (the default) grants and
-        claims nothing, so turning the knob on later still funds whoever signs up after it.
+        so the same organization can never be credited twice, and the keyed-address claim
+        (``NrSignupGrant``) means one address earns the credit once, even by deleting its
+        account and signing up again. A zero amount (the default) grants and claims nothing, so
+        turning the knob on later still funds whoever signs up after it.
         """
         amount = self.settings.signup_grant_credits
-        if amount <= 0:
+        if amount <= 0 or self.settings.signup_claim_key is None:
+            # The settings refuse a positive grant without a claim key; the None check keeps
+            # this fail-closed even against a hand-built settings object.
             return
         address = stored_address(email)
         if address is None:
             # Fail closed: an address core would not store earns nothing.
             return
-        digest = hashlib.sha256(address.encode("utf-8")).hexdigest()
+        # Keyed, not a bare hash: an unkeyed hash of an email is a lookup oracle for anyone who
+        # reads the table, and the claim deliberately outlives the account it was earned by.
+        digest = hmac.new(
+            self.settings.signup_claim_key.encode("utf-8"), address.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
         session = self._session()
         if await session.get(NrSignupGrant, digest) is not None:
             return
         session.add(NrSignupGrant(address_hash=digest, organization_id=organization_id))
-        # The primary key is the arbiter: a concurrent claim for one address collides loudly
-        # (and takes the signup down with it) rather than funding a person twice.
+        # The primary key is the backstop arbiter (the user table already serializes one address's
+        # signups): a collision fails this signup loudly rather than funding one address twice.
         await session.flush()
         # Deferred import: grants.py imports this module for its write primitives.
         from northrouter_billing.grants import apply_grant

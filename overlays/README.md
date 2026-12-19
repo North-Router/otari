@@ -31,6 +31,7 @@ NORTHROUTER_MIN_AVAILABLE=1.00
 NORTHROUTER_MAX_GRANT=10000
 NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS=365
 NORTHROUTER_SIGNUP_GRANT_CREDITS=0
+NORTHROUTER_SIGNUP_CLAIM_KEY=...                 # required once the grant is positive; never rotate
 NORTHROUTER_STRIPE_SECRET_KEY=rk_live_...       # needed to refresh exchange rates
 NORTHROUTER_PRICE_CURRENCY_DEFAULT=USD
 NORTHROUTER_TOOL_PRICE_CURRENCY=USD
@@ -81,6 +82,7 @@ NORTHROUTER_OPERATOR_ALERT_EMAILS=ops@northrouter.ca
 | `NORTHROUTER_STRIPE_API_VERSION` | The `Stripe-Version` every Stripe call but FX Quotes pins. Defaults to `2026-06-24.dahlia`. |
 | `NORTHROUTER_FREE_CREDIT_DEFAULT_EXPIRY_DAYS` | How long a free-credit grant lasts when it names no `expires_at`. Between 1 and 365; defaults to 365. See [Free credit](#free-credit). |
 | `NORTHROUTER_SIGNUP_GRANT_CREDITS` | Free credit (CAD) granted to the organization a new signup founds, expiring like any free-credit grant. Zero, the default, grants nothing. See [Free credit](#free-credit). |
+| `NORTHROUTER_SIGNUP_CLAIM_KEY` | Secret (32+ chars) keying the HMAC that claims each signup address in `nr_signup_grants`. Required whenever the signup grant is positive, and must never rotate: a rotation makes every stored claim unmatchable and silently re-arms the grant for every past address. |
 
 `OTARI_DEPLOYMENT_PAID_JOBS=false` is a core setting, not the overlay's. Leave
 it out and the overlay logs a warning at startup: a batch or video job on a
@@ -276,17 +278,18 @@ The signup grant: where `NORTHROUTER_SIGNUP_GRANT_CREDITS` is positive, a
 signup that registers a new identity and founds its default organization
 grants that much free credit to the new organization, in the signup's own
 transaction. Two claims keep it honest. The idempotency key is
-`signup:{organization_id}`, so one organization can hold it exactly once: a
-redelivered signal replays and credits nothing. And the address is claimed in
-`nr_signup_grants` (hashed, so the claim can outlive the account without the
-billing tables holding a deletable address), so one person earns the credit
-once even by deleting the account and signing up again on the same address. A
-signup that claims an existing identity, and an organization created later by
-an existing user, trigger nothing. The lot is scoped `free_tier`, so a model
-rule must use `free_tier_scope: "free_tier"` for the credit to pay for it.
-While the variable is positive the overlay makes the signup grant itself: an
-external service must not also push a signup grant, or the organization holds
-two welcome lots.
+`signup:{organization_id}`, so one organization can hold the grant exactly
+once and a repeated call credits nothing. And the address is claimed in
+`nr_signup_grants` as an HMAC keyed by `NORTHROUTER_SIGNUP_CLAIM_KEY` (keyed,
+not a bare hash, because the claim outlives the account and a bare hash of an
+email stays guessable), so one address earns the credit once even by deleting
+the account and signing up again. Aliased addresses (`+tag`, Gmail dots) count
+as different addresses. A signup that claims an existing identity, and an
+organization created later by an existing user, trigger nothing. The lot is
+scoped `free_tier`, so a model rule must use `free_tier_scope: "free_tier"`
+for the credit to pay for it. While the variable is positive the overlay makes
+the signup grant itself: an external service must not also push a signup
+grant, or the organization holds two welcome lots.
 
 To try it, mark a model free-tier, grant an organization some credit, and read
 it back (with `NR` as `https://<otari>/api/v1/nr/billing` and `TOKEN` as the

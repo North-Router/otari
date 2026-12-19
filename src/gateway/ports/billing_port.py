@@ -127,7 +127,7 @@ class BillingPort(Protocol):
         Only a signup that registers a new identity and founds its default organization calls
         this; claiming an existing identity and creating a later organization never do. An
         adapter that funds a new organization must be idempotent per organization, and may
-        further deduplicate people by ``email``; the default funds nothing.
+        further deduplicate addresses by ``email``; the default funds nothing.
         """
         del organization_id, email
 

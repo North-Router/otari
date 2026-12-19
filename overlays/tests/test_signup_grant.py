@@ -1,6 +1,7 @@
 """The signup grant: the one grant the overlay makes on its own, claimed per organization and per address."""
 
 import hashlib
+import hmac
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -18,10 +19,17 @@ from northrouter_billing.adapter import NorthRouterBillingAdapter
 from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrSignupGrant, _money
 from northrouter_billing.settings import load_settings
 
+_CLAIM_KEY = "signup-claim-test-key-0123456789abcdef"
+
 
 def _grant_env(monkeypatch: pytest.MonkeyPatch, amount: str) -> None:
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", amount)
+    monkeypatch.setenv("NORTHROUTER_SIGNUP_CLAIM_KEY", _CLAIM_KEY)
     configure_from_environment()
+
+
+def _claim_digest(address: str) -> str:
+    return hmac.new(_CLAIM_KEY.encode(), address.encode(), hashlib.sha256).hexdigest()
 
 
 async def _founded_org(db: AsyncSession, name: str) -> uuid.UUID:
@@ -70,12 +78,14 @@ async def test_signup_grant_lands_one_free_tier_lot(db: AsyncSession, monkeypatc
 
 
 async def test_signup_grant_credits_one_lot_per_organization(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A redelivered signal replays: an organization can hold the signup grant exactly once."""
+    """The grant's own replay guard: with the address claim cleared out from under it (a wiped
+    claims table), a second funding call for one organization still credits exactly one lot."""
     _grant_env(monkeypatch, "2.00")
     org_id = await _founded_org(db, "Ada")
     adapter = NorthRouterBillingAdapter(db)
 
     await adapter.on_signup(organization_id=org_id, email="ada@example.com")
+    await db.delete(await db.get(NrSignupGrant, _claim_digest("ada@example.com")))
     await adapter.on_signup(organization_id=org_id, email="ada@example.com")
     await db.flush()
 
@@ -114,9 +124,11 @@ async def test_one_address_claims_the_grant_once(db: AsyncSession, monkeypatch: 
 
     assert await _lot(db, first) is not None
     assert await _lot(db, second) is None
-    claim = await db.get(NrSignupGrant, hashlib.sha256(b"ada@example.com").hexdigest())
+    claim = await db.get(NrSignupGrant, _claim_digest("ada@example.com"))
     assert claim is not None
     assert claim.organization_id == first
+    # The stored claim is keyed: a bare sha256 of the address must not be what the table holds.
+    assert claim.address_hash != hashlib.sha256(b"ada@example.com").hexdigest()
 
 
 async def test_a_different_address_claims_its_own_grant(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,8 +154,21 @@ def test_signup_grant_environment_is_validated(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "20000")
     with pytest.raises(ValueError, match="NORTHROUTER_SIGNUP_GRANT_CREDITS"):
         load_settings()
+    # A positive grant without a claim key is refused at startup: the claim is what stops one
+    # address earning the credit twice, and there is no honest fallback for a missing key.
     monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
+    monkeypatch.delenv("NORTHROUTER_SIGNUP_CLAIM_KEY", raising=False)
+    with pytest.raises(ValueError, match="NORTHROUTER_SIGNUP_CLAIM_KEY"):
+        load_settings()
+    monkeypatch.setenv("NORTHROUTER_SIGNUP_CLAIM_KEY", "too-short")
+    with pytest.raises(ValueError, match="NORTHROUTER_SIGNUP_CLAIM_KEY"):
+        load_settings()
+    monkeypatch.setenv("NORTHROUTER_SIGNUP_CLAIM_KEY", _CLAIM_KEY)
     assert load_settings().signup_grant_credits == Decimal("2.00")
+    # A zero grant needs no key: an OSS deployment changes nothing.
+    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "0")
+    monkeypatch.delenv("NORTHROUTER_SIGNUP_CLAIM_KEY", raising=False)
+    assert load_settings().signup_grant_credits == Decimal("0")
 
 
 # End to end through the real tenancy service: the grant rides the signup's unit of work.
@@ -169,8 +194,7 @@ async def test_grant_commits_with_the_signup(
     session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The lot commits in the signup's transaction; a losing race for the address adds nothing."""
-    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
-    configure_from_environment()
+    _grant_env(monkeypatch, "2.00")
     org_id = await _signup(session_factory, "ada@example.com")
 
     async with session_factory() as db:
@@ -196,8 +220,7 @@ async def test_grant_failure_rolls_back_the_signup(
     session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No account without its credit: a failing grant takes the whole signup down."""
-    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
-    configure_from_environment()
+    _grant_env(monkeypatch, "2.00")
     import northrouter_billing.grants as grants
 
     async def boom(*_args: object, **_kwargs: object) -> None:
@@ -214,14 +237,14 @@ async def test_grant_failure_rolls_back_the_signup(
     async with session_factory() as db:
         assert await db.scalar(select(func.count()).select_from(User)) == 0
         assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+        assert await db.scalar(select(func.count()).select_from(NrSignupGrant)) == 0
 
 
 async def test_failure_after_the_grant_rolls_the_grant_back(
     session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No credit without its account: a later failure in the same unit of work undoes the grant."""
-    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
-    configure_from_environment()
+    _grant_env(monkeypatch, "2.00")
     async with session_factory() as db:
         uow = UnitOfWork(db)
         with pytest.raises(ValueError):
@@ -234,6 +257,7 @@ async def test_failure_after_the_grant_rolls_the_grant_back(
         assert await db.scalar(select(func.count()).select_from(User)) == 0
         assert await db.scalar(select(func.count()).select_from(NrCreditLot)) == 0
         assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+        assert await db.scalar(select(func.count()).select_from(NrSignupGrant)) == 0
 
 
 async def test_re_signup_after_account_deletion_funds_nothing(
@@ -241,8 +265,7 @@ async def test_re_signup_after_account_deletion_funds_nothing(
 ) -> None:
     """The loophole the address claim exists for: delete the account, sign up again on the same
     address, and the freshly founded organization is founded broke."""
-    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
-    configure_from_environment()
+    _grant_env(monkeypatch, "2.00")
     first = await _signup(session_factory, "ada@example.com")
     async with session_factory() as db:
         # Account deletion takes the core rows with it; the hashed claim stays behind.

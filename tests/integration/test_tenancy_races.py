@@ -84,6 +84,7 @@ from gateway.models.tenancy import (
 )
 from gateway.models.usage import UsageLog
 from gateway.models.users import User as BillingUser
+from gateway.ports.billing_port import BillingPort
 from gateway.ports.telemetry_storage_port import TelemetryStoragePort
 from gateway.repositories.api_keys import ApiKeyRepositories
 from gateway.repositories.budgets import BudgetRepositories, EndUserRepository
@@ -237,11 +238,15 @@ def _register_together(monkeypatch: pytest.MonkeyPatch) -> None:
     all_looked_up = asyncio.Barrier(_RACERS)
 
     async def register_after_all_look_up(
-        self: OrganizationService, *, email: str, full_name: str | None
+        self: OrganizationService,
+        *,
+        email: str,
+        full_name: str | None,
+        billing: BillingPort | None = None,
     ) -> SignupRegistration:
         async with asyncio.timeout(_CHECKPOINT_TIMEOUT):
             await all_looked_up.wait()
-        return await real(self, email=email, full_name=full_name)
+        return await real(self, email=email, full_name=full_name, billing=billing)
 
     monkeypatch.setattr(OrganizationService, "provision_signup_tenancy", register_after_all_look_up)
 
