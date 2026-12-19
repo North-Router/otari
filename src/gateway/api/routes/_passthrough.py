@@ -1114,7 +1114,7 @@ async def run_passthrough(
             model=resolved.model,
             provider=resolved.instance,
             user_id=user_id,
-            api_key_id=api_key_id
+            api_key_id=api_key_id,
         )
 
     served = False
