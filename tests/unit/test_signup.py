@@ -65,6 +65,15 @@ def _identity_count(tmp_path: Path) -> int:
     return int(count)
 
 
+def _organization_count(tmp_path: Path) -> int:
+    """How many organizations the deployment holds."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'signup-test.db'}")
+    with engine.begin() as connection:
+        count = connection.execute(text("SELECT COUNT(*) FROM organization")).scalar_one()
+    engine.dispose()
+    return int(count)
+
+
 def _sign_in_with_master_key(client: TestClient) -> None:
     """Provision the operator identity, so an identity count has a stable baseline."""
     assert client.post(f"{API_ROOT}/auth/session", json={"master_key": MASTER_KEY}).status_code == 200
@@ -547,6 +556,22 @@ def test_signup_claiming_a_roster_identity_funds_no_organization(
         _bind_billing(client, billing)
         _seed_member(client, tmp_path, email="ada@example.com")
         assert _signup(client, email="ada@example.com").status_code == 200
+        assert billing.funded == []
+
+
+def test_a_claim_that_founds_an_organization_funds_nothing(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """A removed roster identity that re-signs up founds a fresh organization through the claim
+    path. The grant follows brand-new registrations, so even that founding is not funded."""
+    billing = _RecordingBilling()
+    with _client(tmp_path, open_signup=True) as client:
+        _sign_in_with_master_key(client)
+        seeded = _seed_member(client, tmp_path, email="ada@example.com")
+        _remove(client, str(seeded.organization_member_id))
+        _bind_billing(client, billing)
+        assert _signup(client, email="ada@example.com").status_code == 200
+        # The claim path really did found an organization here, rather than the test passing
+        # because no organization appeared at all.
+        assert _organization_count(tmp_path) == 2  # the operator's default plus the founded one
         assert billing.funded == []
 
 

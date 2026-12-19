@@ -278,7 +278,11 @@ grants that much free credit to the new organization, in the signup's own
 transaction. Its idempotency key is `signup:{organization_id}`, so one
 organization can hold it exactly once: a signup that claims an existing
 identity, and an organization created later by an existing user, trigger
-nothing.
+nothing. The lot is scoped `free_tier`, so a model rule must use
+`free_tier_scope: "free_tier"` for the credit to pay for it. While the
+variable is positive the overlay makes the signup grant itself: an external
+service must not also push a signup grant, or the organization holds two
+welcome lots.
 
 To try it, mark a model free-tier, grant an organization some credit, and read
 it back (with `NR` as `https://<otari>/api/v1/nr/billing` and `TOKEN` as the
@@ -291,7 +295,7 @@ curl -X PUT "$NR/free-tier/models" -H "Authorization: Bearer $TOKEN" \
 
 curl -X POST "$NR/orgs/$ORG_ID/grants" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"amount": "5", "idempotency_key": "signup-'"$ORG_ID"'", "reason": "Welcome credit", "scope": "free_tier"}'
+  -d '{"amount": "5", "idempotency_key": "welcome-'"$ORG_ID"'", "reason": "Welcome credit", "scope": "free_tier"}'
 
 curl "$NR/orgs/$ORG_ID/account" -H "Authorization: Bearer $TOKEN"
 ```
