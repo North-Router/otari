@@ -907,7 +907,7 @@ class OrganizationService:
                 return SignupRegistration(identity=winner, created=False)
             await self._found_own_tenancy(identity, organization, address=address)
             if billing is not None:
-                await billing.on_signup(organization_id=organization.id)
+                await billing.on_signup(organization_id=organization.id, email=address)
             return SignupRegistration(identity=identity, created=True)
 
     async def provision_sso_tenancy(

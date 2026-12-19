@@ -1,5 +1,6 @@
 """Session-scoped implementation of Otari's deployment-paid billing port."""
 
+import hashlib
 import json
 import logging
 import re
@@ -15,6 +16,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from gateway.core.addresses import stored_address
 from gateway.exceptions.organizations_exceptions import OrganizationNotFoundError
 from gateway.ports.billing_port import BilledModel, BillingPort, InsufficientFundsError, ToolUse
 from gateway.services.tenancy import OrganizationService
@@ -34,6 +36,7 @@ from northrouter_billing.models import (
     NrLedgerEntry,
     NrModelRule,
     NrOrg,
+    NrSignupGrant,
     _money,
 )
 from northrouter_billing.settings import BillingSettings, current_settings
@@ -398,21 +401,36 @@ class NorthRouterBillingAdapter(BillingPort):
         """Grant nothing: free credit arrives only as grants the billing service makes."""
         del organization_id
 
-    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
         """Grant the signup's free credit to the organization the signup just founded.
 
         Runs inside the signup's unit of work, so the credit commits with the account or not at
-        all. The idempotency key is the organization itself, so a redelivered signal can never
-        stack a second grant on one organization, and a zero amount (the default) grants nothing.
+        all. Two claims keep the money honest: the grant's idempotency key is the organization,
+        so a redelivered signal can never stack a second grant on one organization, and the
+        hashed-address claim (``NrSignupGrant``) means one address earns the credit once, even
+        by deleting its account and signing up again. A zero amount (the default) grants and
+        claims nothing, so turning the knob on later still funds whoever signs up after it.
         """
         amount = self.settings.signup_grant_credits
         if amount <= 0:
             return
+        address = stored_address(email)
+        if address is None:
+            # Fail closed: an address core would not store earns nothing.
+            return
+        digest = hashlib.sha256(address.encode("utf-8")).hexdigest()
+        session = self._session()
+        if await session.get(NrSignupGrant, digest) is not None:
+            return
+        session.add(NrSignupGrant(address_hash=digest, organization_id=organization_id))
+        # The primary key is the arbiter: a concurrent claim for one address collides loudly
+        # (and takes the signup down with it) rather than funding a person twice.
+        await session.flush()
         # Deferred import: grants.py imports this module for its write primitives.
         from northrouter_billing.grants import apply_grant
 
         await apply_grant(
-            self._session(),
+            session,
             organization_id=organization_id,
             amount=amount,
             idempotency_key=f"signup:{organization_id}",

@@ -518,9 +518,11 @@ class _RecordingBilling:
 
     def __init__(self) -> None:
         self.funded: list[uuid.UUID] = []
+        self.funded_emails: list[str] = []
 
-    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
         self.funded.append(organization_id)
+        self.funded_emails.append(email)
 
 
 def _bind_billing(client: TestClient, billing: _RecordingBilling) -> None:
@@ -542,6 +544,7 @@ def test_open_signup_funds_the_organization_it_founds(tmp_path: Path, recorded_m
         )
 
         assert len(billing.funded) == 1
+        assert billing.funded_emails == ["ada@example.com"]
         context = client.get(f"{API_ROOT}/organizations/me").json()
         assert context["organization"]["id"] == str(billing.funded[0])
 

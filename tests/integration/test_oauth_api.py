@@ -583,9 +583,11 @@ def test_open_signup_funds_the_organization_it_founds(
 ) -> None:
     """The provider signup funds the organization it founds, once; a later sign-in founds nothing."""
     funded: list[uuid.UUID] = []
+    funded_emails: list[str] = []
 
-    async def on_signup(*, organization_id: uuid.UUID) -> None:
+    async def on_signup(*, organization_id: uuid.UUID, email: str) -> None:
         funded.append(organization_id)
+        funded_emails.append(email)
 
     cast(FastAPI, client.app).state.container.bind(
         BillingPort, lambda session: cast(BillingPort, SimpleNamespace(on_signup=on_signup))
@@ -596,6 +598,7 @@ def test_open_signup_funds_the_organization_it_founds(
     response = client.post(callback, json={"code": "c", "state": "s"})
     assert response.status_code == 200, response.text
     assert funded == [uuid.UUID(response.json()["active_organization_id"])]
+    assert funded_emails == ["stranger@example.com"]
 
     again = client.post(callback, json={"code": "c2", "state": "s"})
     assert again.status_code == 200, again.text

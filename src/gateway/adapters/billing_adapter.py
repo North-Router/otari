@@ -27,7 +27,7 @@ class NullBillingAdapter(BillingPort):
     async def apply_due_credit(self, *, organization_id: uuid.UUID) -> None:
         return None
 
-    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
         return None
 
     async def require_funds_on_deposit(

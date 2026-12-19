@@ -1,11 +1,12 @@
-"""The signup grant: the one grant the overlay makes on its own, keyed on the organization."""
+"""The signup grant: the one grant the overlay makes on its own, claimed per organization and per address."""
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from conftest import configure_from_environment
@@ -14,7 +15,7 @@ from gateway.core.unit_of_work import UnitOfWork
 from gateway.models.tenancy import Organization, User
 from gateway.services.tenancy import OrganizationService
 from northrouter_billing.adapter import NorthRouterBillingAdapter
-from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, _money
+from northrouter_billing.models import NrCreditLot, NrGrantEvent, NrLedgerEntry, NrOrg, NrSignupGrant, _money
 from northrouter_billing.settings import load_settings
 
 
@@ -41,7 +42,7 @@ async def test_signup_grant_lands_one_free_tier_lot(db: AsyncSession, monkeypatc
     _grant_env(monkeypatch, "2.00")
     org_id = await _founded_org(db, "Ada")
 
-    await NorthRouterBillingAdapter(db).on_signup(organization_id=org_id)
+    await NorthRouterBillingAdapter(db).on_signup(organization_id=org_id, email="ada@example.com")
     await db.flush()
 
     nr_org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id))
@@ -74,8 +75,8 @@ async def test_signup_grant_credits_one_lot_per_organization(db: AsyncSession, m
     org_id = await _founded_org(db, "Ada")
     adapter = NorthRouterBillingAdapter(db)
 
-    await adapter.on_signup(organization_id=org_id)
-    await adapter.on_signup(organization_id=org_id)
+    await adapter.on_signup(organization_id=org_id, email="ada@example.com")
+    await adapter.on_signup(organization_id=org_id, email="ada@example.com")
     await db.flush()
 
     nr_org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id))
@@ -86,15 +87,51 @@ async def test_signup_grant_credits_one_lot_per_organization(db: AsyncSession, m
 
 
 async def test_zero_signup_grant_writes_nothing(db: AsyncSession) -> None:
-    """The default is zero: a deployment that wants no signup credit pays no rows for one."""
+    """The default is zero: a deployment that wants no signup credit pays no rows for one, and
+    claims no address, so turning the knob on later still funds whoever signs up after it."""
     assert load_settings().signup_grant_credits == Decimal("0")
     org_id = await _founded_org(db, "Ada")
 
-    await NorthRouterBillingAdapter(db).on_signup(organization_id=org_id)
+    await NorthRouterBillingAdapter(db).on_signup(organization_id=org_id, email="ada@example.com")
     await db.flush()
 
     assert await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id)) is None
     assert await _lot(db, org_id) is None
+    assert await db.scalar(select(func.count()).select_from(NrSignupGrant)) == 0
+
+
+async def test_one_address_claims_the_grant_once(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One address earns the credit exactly once, even by founding a second organization (the
+    delete-account-then-re-signup loop): the hashed claim survives and the second founding is broke."""
+    _grant_env(monkeypatch, "2.00")
+    adapter = NorthRouterBillingAdapter(db)
+    first = await _founded_org(db, "First")
+    second = await _founded_org(db, "Second")
+
+    await adapter.on_signup(organization_id=first, email="Ada@Example.com")
+    await adapter.on_signup(organization_id=second, email="ada@example.com")
+    await db.flush()
+
+    assert await _lot(db, first) is not None
+    assert await _lot(db, second) is None
+    claim = await db.get(NrSignupGrant, hashlib.sha256(b"ada@example.com").hexdigest())
+    assert claim is not None
+    assert claim.organization_id == first
+
+
+async def test_a_different_address_claims_its_own_grant(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deduplication is per address: two people founding two organizations are funded twice."""
+    _grant_env(monkeypatch, "2.00")
+    adapter = NorthRouterBillingAdapter(db)
+    ada = await _founded_org(db, "Ada")
+    bob = await _founded_org(db, "Bob")
+
+    await adapter.on_signup(organization_id=ada, email="ada@example.com")
+    await adapter.on_signup(organization_id=bob, email="bob@example.com")
+    await db.flush()
+
+    assert await _lot(db, ada) is not None
+    assert await _lot(db, bob) is not None
 
 
 def test_signup_grant_environment_is_validated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,3 +234,24 @@ async def test_failure_after_the_grant_rolls_the_grant_back(
         assert await db.scalar(select(func.count()).select_from(User)) == 0
         assert await db.scalar(select(func.count()).select_from(NrCreditLot)) == 0
         assert await db.scalar(select(func.count()).select_from(NrGrantEvent)) == 0
+
+
+async def test_re_signup_after_account_deletion_funds_nothing(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loophole the address claim exists for: delete the account, sign up again on the same
+    address, and the freshly founded organization is founded broke."""
+    monkeypatch.setenv("NORTHROUTER_SIGNUP_GRANT_CREDITS", "2.00")
+    configure_from_environment()
+    first = await _signup(session_factory, "ada@example.com")
+    async with session_factory() as db:
+        # Account deletion takes the core rows with it; the hashed claim stays behind.
+        await db.execute(delete(User))
+        await db.execute(delete(Organization))
+        await db.commit()
+
+    second = await _signup(session_factory, "ada@example.com")
+    assert second != first
+
+    async with session_factory() as db:
+        assert await db.scalar(select(func.count()).select_from(NrCreditLot)) == 1

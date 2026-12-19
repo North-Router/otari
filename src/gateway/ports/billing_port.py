@@ -119,15 +119,17 @@ class BillingPort(Protocol):
         """Idempotent: credit already granted for the current period is not granted twice."""
         ...
 
-    async def on_signup(self, *, organization_id: uuid.UUID) -> None:
-        """Called with the organization a signup just founded, inside the signup's unit of work, so
-        anything granted here commits with the account or not at all.
+    async def on_signup(self, *, organization_id: uuid.UUID, email: str) -> None:
+        """Called with the address a signup registered and the organization that signup just
+        founded, inside the signup's unit of work, so anything granted here commits with the
+        account or not at all.
 
-        Only a signup that registers a new identity and founds its default organization calls this;
-        claiming an existing identity and creating a later organization never do. An adapter that
-        funds a new organization must be idempotent per organization, and the default funds nothing.
+        Only a signup that registers a new identity and founds its default organization calls
+        this; claiming an existing identity and creating a later organization never do. An
+        adapter that funds a new organization must be idempotent per organization, and may
+        further deduplicate people by ``email``; the default funds nothing.
         """
-        del organization_id
+        del organization_id, email
 
     async def require_funds_on_deposit(
         self,

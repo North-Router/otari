@@ -275,14 +275,18 @@ makes on its own is the signup grant below; every other lot arrives as a grant.
 The signup grant: where `NORTHROUTER_SIGNUP_GRANT_CREDITS` is positive, a
 signup that registers a new identity and founds its default organization
 grants that much free credit to the new organization, in the signup's own
-transaction. Its idempotency key is `signup:{organization_id}`, so one
-organization can hold it exactly once: a signup that claims an existing
-identity, and an organization created later by an existing user, trigger
-nothing. The lot is scoped `free_tier`, so a model rule must use
-`free_tier_scope: "free_tier"` for the credit to pay for it. While the
-variable is positive the overlay makes the signup grant itself: an external
-service must not also push a signup grant, or the organization holds two
-welcome lots.
+transaction. Two claims keep it honest. The idempotency key is
+`signup:{organization_id}`, so one organization can hold it exactly once: a
+redelivered signal replays and credits nothing. And the address is claimed in
+`nr_signup_grants` (hashed, so the claim can outlive the account without the
+billing tables holding a deletable address), so one person earns the credit
+once even by deleting the account and signing up again on the same address. A
+signup that claims an existing identity, and an organization created later by
+an existing user, trigger nothing. The lot is scoped `free_tier`, so a model
+rule must use `free_tier_scope: "free_tier"` for the credit to pay for it.
+While the variable is positive the overlay makes the signup grant itself: an
+external service must not also push a signup grant, or the organization holds
+two welcome lots.
 
 To try it, mark a model free-tier, grant an organization some credit, and read
 it back (with `NR` as `https://<otari>/api/v1/nr/billing` and `TOKEN` as the
