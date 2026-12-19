@@ -238,10 +238,13 @@ from gateway.api.deps.usage_and_telemetry import (
     get_usage_service,
 )
 from gateway.api.deps.vector_stores import (
+    VectorStoreSearchDep,
     VectorStoreServiceDep,
+    build_file_search,
     build_vector_store_ingestion,
     created_vector_stores,
     get_vector_database_opener,
+    get_vector_store_search,
     get_vector_store_service,
     vector_database_secrets,
 )
@@ -1030,6 +1033,7 @@ def get_feedback_service() -> FeedbackService:
 
 
 __all__ = [
+    "VectorStoreSearchDep",
     "VectorStoreServiceDep",
     "VideoJobServiceDep",
     "AUTH_FAILURES",
@@ -1227,6 +1231,8 @@ __all__ = [
     "get_usage_row_builder",
     "get_vector_database_opener",
     "build_vector_store_ingestion",
+    "build_file_search",
+    "get_vector_store_search",
     "get_vector_store_service",
     "get_video_job_service",
     "get_user_access",
