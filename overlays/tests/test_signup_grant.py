@@ -96,16 +96,18 @@ async def test_signup_grant_credits_one_lot_per_organization(db: AsyncSession, m
     assert lots[0].remaining == _money(Decimal("2.00"))
 
 
-async def test_zero_signup_grant_writes_nothing(db: AsyncSession) -> None:
-    """The default is zero: a deployment that wants no signup credit pays no rows for one, and
-    claims no address, so turning the knob on later still funds whoever signs up after it."""
+async def test_zero_signup_grant_funds_nothing(db: AsyncSession) -> None:
+    """The default is zero: a deployment that wants no signup credit pays no money rows for
+    one and claims no address, so turning the knob on later still funds whoever signs up
+    after it. The billing row is still created: it provisions the signup to self-fund."""
     assert load_settings().signup_grant_credits == Decimal("0")
     org_id = await _founded_org(db, "Ada")
 
     await NorthRouterBillingAdapter(db).on_signup(organization_id=org_id, email="ada@example.com")
     await db.flush()
 
-    assert await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id)) is None
+    org = await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id))
+    assert org is not None and org.purchases_allowed is True
     assert await _lot(db, org_id) is None
     assert await db.scalar(select(func.count()).select_from(NrSignupGrant)) == 0
 

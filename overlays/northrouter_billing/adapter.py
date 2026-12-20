@@ -410,8 +410,12 @@ class NorthRouterBillingAdapter(BillingPort):
         so the same organization can never be credited twice, and the keyed-address claim
         (``NrSignupGrant``) means one address earns the credit once, even by deleting its
         account and signing up again. A zero amount (the default) grants and claims nothing, so
-        turning the knob on later still funds whoever signs up after it.
+        turning the knob on later still funds whoever signs up after it. The billing row is
+        created either way: purchases are open across the board (nr_0016) and checkout refuses
+        an organization with no row, so the row is what provisions a self-serve signup to
+        self-fund.
         """
+        await self.ensure_org(organization_id)
         amount = self.settings.signup_grant_credits
         if amount <= 0 or self.settings.signup_claim_key is None:
             # The settings refuse a positive grant without a claim key; the None check keeps

@@ -4,6 +4,10 @@ Flips the ``purchases_allowed`` default from off to on and opens every existing
 organization. The per-organization switch stays: an operator can still stop one
 organization's purchases with ``PUT /nr/billing/orgs/{org}/purchases``.
 
+The upgrade reopens every stopped organization along with the never-allowed ones: the
+flag cannot tell a deliberate stop from the old default. Re-stop any organization stopped
+on purpose right after the migration; the same holds for a re-upgrade after a downgrade.
+
 Revision ID: nr_0016_open_purchases
 Revises: nr_0015_signup_grants
 """
@@ -24,7 +28,9 @@ def upgrade() -> None:
         batch_op.alter_column(
             "purchases_allowed", existing_type=sa.Boolean(), server_default=sa.true(), existing_nullable=False
         )
-    result = op.get_bind().execute(sa.text("UPDATE nr_orgs SET purchases_allowed = true WHERE purchases_allowed = false"))
+    result = op.get_bind().execute(
+        sa.text("UPDATE nr_orgs SET purchases_allowed = true WHERE purchases_allowed = false")
+    )
     print(f"opened credit purchases on {result.rowcount} organizations")
 
 

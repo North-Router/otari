@@ -171,9 +171,10 @@ async def get_purchase_limits(
     if org is None:
         if not await OrganizationService(db, membership_listener=None).has_organization(organization_id):
             raise OrganizationNotFoundError(organization_id)
-        # Not added to the session, so nothing is written.
+        # Not added to the session, so nothing is written. An organization with no billing row
+        # is refused at checkout (fail-closed), so the placeholder reports purchases off.
         org = NrOrg(
-            id=uuid.uuid4(), otari_org_id=organization_id, status="active", balance=_money(0), purchases_allowed=True
+            id=uuid.uuid4(), otari_org_id=organization_id, status="active", balance=_money(0), purchases_allowed=False
         )
     return await _view(db, settings, org, organization_id)
 

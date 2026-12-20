@@ -624,7 +624,27 @@ async def test_a_new_organization_defaults_to_allowing_purchases(
 
 
 @pytest.mark.asyncio
-async def test_purchases_are_off_for_an_organization_until_an_operator_allows_them(
+async def test_an_organization_with_no_billing_row_is_refused(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    """Fail-closed stays: an organization never provisioned (no `nr_orgs` row) cannot buy."""
+    org_id, owner, _workspace, _key = await seed_tenancy_org(db, role="owner")
+    owner.email_verified_at = datetime.now(UTC)
+    await db.commit()
+    async with await _signed_in(db, owner, fake) as client:
+        config = (await client.get(f"{BASE}/me/config")).json()
+        refused = await client.post(
+            f"{BASE}/me/checkout-sessions", json={"amount_cad": "10", "idempotency_key": uuid.uuid4().hex}
+        )
+    assert config["purchases_enabled"] is True and config["can_purchase"] is False
+    assert config["purchase_blocked_reason"] == "not_allowed"
+    assert refused.status_code == 404
+    assert not fake.requests, "a refused organization's checkout never reaches Stripe"
+    assert await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id)) is None
+
+
+@pytest.mark.asyncio
+async def test_stopping_and_starting_an_organizations_purchases(
     stripe_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
     org_id, owner = await _owner(db, purchases_allowed=False)
@@ -672,12 +692,12 @@ async def test_purchases_are_off_for_an_organization_until_an_operator_allows_th
 
 
 @pytest.mark.asyncio
-async def test_allowing_purchases_for_one_organization_leaves_the_others_off(
+async def test_stopping_one_organization_leaves_the_others_open(
     stripe_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
     allowed_org, _allowed_owner = await _owner(db)
     other_org, other_owner = await _owner(db, purchases_allowed=False)
-    # It has a billing row already, as every organization that has used the gateway does.
+    # It has a billing row already, stopped by an operator: a row that says no, not a missing row.
     assert not (await NorthRouterBillingAdapter(db).ensure_org(other_org)).purchases_allowed
     await db.commit()
     assert allowed_org != other_org

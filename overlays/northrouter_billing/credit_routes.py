@@ -108,7 +108,8 @@ async def get_my_billing_config(
     """What the dashboard needs to show billing without hardcoding anything: currency, purchase options, the floor."""
     _org_id, org, role = await _caller_org(identity, db, manager=False)
     # ``purchases_enabled`` is the deployment's switch, which also says purchase history can be read.
-    # An organization an operator has not allowed keeps its history and cannot start a purchase.
+    # An organization an operator has stopped, or one with no billing row yet, keeps its history
+    # and cannot start a purchase.
     purchases_enabled = settings.purchases_enabled
     blocked: str | None = None
     if not purchases_enabled:

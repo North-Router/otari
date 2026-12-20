@@ -598,6 +598,13 @@ setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
 first added it. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
 
+Two fail-closed edges stay. An organization with no billing row at all - one
+created outside signup that no operator has provisioned - is refused until its
+row exists; a self-serve signup gets its row at signup, with or without a
+signup grant. And the `nr_0016` upgrade reopens every organization that had
+been stopped along with the never-allowed ones - the flag cannot tell the two
+apart - so re-stop anything stopped on purpose right after the migration.
+
 ### Purchase limits
 
 Once purchases are allowed, each organization can buy only so much, until it
