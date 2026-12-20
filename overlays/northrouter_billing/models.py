@@ -18,7 +18,6 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
-    false,
     text,
     true,
 )
@@ -122,8 +121,9 @@ class NrOrg(BillingBase):
     # Each mail goes out once per crossing: sending disarms it, and the balance rising back above re-arms it.
     low_balance_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     exhausted_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
-    purchases_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    """Whether the organization's owners and admins may buy credits. Off until an operator allows it."""
+    purchases_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    """Whether the organization's owners and admins may buy credits. On for every organization
+    since purchases opened (nr_0016); an operator can still stop one organization's purchases."""
     # An operator's purchase-limit override, in place of the automatic tier: either a tier of the
     # configured ladder, or explicit amounts. All ``None`` when there is none.
     purchase_limit_tier: Mapped[int | None] = mapped_column(Integer)

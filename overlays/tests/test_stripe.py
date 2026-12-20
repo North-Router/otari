@@ -443,8 +443,8 @@ async def _owner(
     org_id, user, _workspace, _key = await seed_tenancy_org(db, role=role)
     if verified:
         user.email_verified_at = datetime.now(UTC)
-    if purchases_allowed:
-        (await NorthRouterBillingAdapter(db).ensure_org(org_id)).purchases_allowed = True
+    # Set explicitly either way: the column default is on, and a false case must not rely on it.
+    (await NorthRouterBillingAdapter(db).ensure_org(org_id)).purchases_allowed = purchases_allowed
     await db.commit()
     return org_id, user
 
@@ -610,6 +610,17 @@ async def test_without_stripe_configured_every_stripe_route_is_dark(db: AsyncSes
 
 
 # Purchases per organization
+
+
+@pytest.mark.asyncio
+async def test_a_new_organization_defaults_to_allowing_purchases(
+    stripe_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    """Purchases opened across the board (nr_0016): a fresh billing row starts allowed."""
+    org_id, _user, _workspace, _key = await seed_tenancy_org(db, role="owner")
+    org = await NorthRouterBillingAdapter(db).ensure_org(org_id)
+    await db.commit()
+    assert org.purchases_allowed is True
 
 
 @pytest.mark.asyncio

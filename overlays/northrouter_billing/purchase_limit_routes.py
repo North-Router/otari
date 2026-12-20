@@ -173,7 +173,7 @@ async def get_purchase_limits(
             raise OrganizationNotFoundError(organization_id)
         # Not added to the session, so nothing is written.
         org = NrOrg(
-            id=uuid.uuid4(), otari_org_id=organization_id, status="active", balance=_money(0), purchases_allowed=False
+            id=uuid.uuid4(), otari_org_id=organization_id, status="active", balance=_money(0), purchases_allowed=True
         )
     return await _view(db, settings, org, organization_id)
 

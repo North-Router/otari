@@ -166,8 +166,8 @@ async def create_checkout_session(
     """Start a credit purchase on Stripe Checkout; the dashboard sends the browser to the returned ``url``."""
     stripe = _require_purchases(settings, client)
     otari_org_id, org, _role = await _caller_org(identity, db, manager=True)
-    # Purchases are off for an organization until an operator allows them, and an organization
-    # with no billing row has never been allowed.
+    # An operator can stop one organization's purchases; an organization with no
+    # billing row is refused until its row exists, created on first use.
     if org is None or not org.purchases_allowed:
         raise HTTPException(status_code=404, detail=_NO_PURCHASES)
     # It could not spend the credits, and a dispute's suspension must not be bought around.

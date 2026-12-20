@@ -577,23 +577,25 @@ North Router absorbs the fee of a refunded purchase.
 
 ### Allowing purchases
 
-Purchases are off for every organization until an operator allows them, so
-real payments can be tested in production with chosen organizations before
-anyone else can pay:
+Purchases are open for every organization: `nr_0016_open_purchases` flipped the
+`purchases_allowed` default on and opened every existing organization, so any
+organization's owners and admins can self-fund on Stripe. The per-organization
+switch stays for stopping one organization - fraud triage, a live dispute, or a
+manual hold:
 
 ```bash
 curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchases" \
   -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"allowed": true}'
+  -d '{"allowed": false}'
 ```
 
-`{"allowed": false}` stops them again. Stopping refuses new checkouts only: a
+`{"allowed": true}` starts them again. Stopping refuses new checkouts only: a
 checkout already started is still credited when it is paid, by the return
 page, the webhook or reconcile, and the organization's purchase history,
 receipts and invoices stay readable. Each change is logged with who made it. The
 setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
-adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
+first added it. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
 
 ### Purchase limits
