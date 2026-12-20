@@ -8,6 +8,11 @@ alerts](../README.md#fraud-alerts). File paths are in
 
 Where the build differs from the plan:
 
+- **Purchases opened across the board.** The opt-in `purchases_allowed`
+  default (the plan's Q&A kept purchases off until an operator allowed
+  them) was flipped on by `nr_0016_open_purchases`: every organization
+  starts on tier 0 and can self-fund; the per-organization switch remains
+  for stopping one.
 - **Whole credits.** Credits are sold in whole units, so the Stripe receipt
   shows how many were bought. Presets, the purchase bounds, the tier amounts
   and override amounts are whole dollars.

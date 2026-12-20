@@ -598,12 +598,15 @@ setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
 first added it. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
 
-Two fail-closed edges stay. An organization with no billing row at all - one
-created outside signup that no operator has provisioned - is refused until its
-row exists; a self-serve signup gets its row at signup, with or without a
-signup grant. And the `nr_0016` upgrade reopens every organization that had
-been stopped along with the never-allowed ones - the flag cannot tell the two
-apart - so re-stop anything stopped on purpose right after the migration.
+Two edges to know about. An organization with no billing row at all (one
+created outside the signup flow, such as a user's additional organization
+or a claim-founded one) is refused until an operator provisions it, with
+`PUT /orgs/{org}/purchases` or any other route that creates the row; a
+signup through the signup flow gets its row at signup, with or without a
+signup grant. And the `nr_0016` upgrade reopens every organization that
+had been stopped along with the never-allowed ones (the flag cannot tell
+the two apart), so re-stop anything stopped on purpose right after the
+migration.
 
 ### Purchase limits
 
@@ -702,7 +705,8 @@ curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
 The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`,
 `held_by_fraud_warning`, the `override` if any, `source` (`automatic` or `override`), the limits in force,
 the window, and the last 50 override changes in `history`. Reading creates no
-billing row: an organization never billed is shown as a new one would be. Setting
+billing row: an organization with no billing row is shown with purchases off,
+because checkout refuses it, and otherwise as a new one would be. Setting
 or removing an override takes the organization's row lock, so two changes at
 once are applied one after the other.
 
