@@ -504,8 +504,9 @@ async def set_purchase_access(
 ) -> dict[str, Any]:
     """Allow or stop credit purchases for one organization.
 
-    Purchases are off for every organization until allowed here. Stopping them refuses
-    new checkouts only: a checkout already started is still credited when it is paid.
+    Purchases are open for every organization since nr_0016; this route stops one and
+    starts it again. Stopping them refuses new checkouts only: a checkout already
+    started is still credited when it is paid.
     """
     org = await NorthRouterBillingAdapter(db, settings).ensure_org(organization_id)
     was_allowed = org.purchases_allowed

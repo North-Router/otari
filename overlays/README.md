@@ -577,24 +577,36 @@ North Router absorbs the fee of a refunded purchase.
 
 ### Allowing purchases
 
-Purchases are off for every organization until an operator allows them, so
-real payments can be tested in production with chosen organizations before
-anyone else can pay:
+Purchases are open for every organization: `nr_0016_open_purchases` flipped the
+`purchases_allowed` default on and opened every existing organization, so any
+organization's owners and admins can self-fund on Stripe. The per-organization
+switch stays for stopping one organization - fraud triage, a live dispute, or a
+manual hold:
 
 ```bash
 curl -X PUT "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchases" \
   -H "Authorization: Bearer $NORTHROUTER_BILLING_SERVICE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"allowed": true}'
+  -d '{"allowed": false}'
 ```
 
-`{"allowed": false}` stops them again. Stopping refuses new checkouts only: a
+`{"allowed": true}` starts them again. Stopping refuses new checkouts only: a
 checkout already started is still credited when it is paid, by the return
 page, the webhook or reconcile, and the organization's purchase history,
 receipts and invoices stay readable. Each change is logged with who made it. The
 setting is `nr_orgs.purchases_allowed`; migration `nr_0007_purchase_access`
-adds it as `false` for every existing organization. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
+first added it. `NORTHROUTER_STRIPE_PURCHASES_ENABLED`
 stays the switch for the whole deployment: with it off, no organization can buy.
+
+Two edges to know about. An organization with no billing row at all (one
+created outside the signup flow, such as a user's additional organization
+or a claim-founded one) is refused until an operator provisions it, with
+`PUT /orgs/{org}/purchases` or any other route that creates the row; a
+signup through the signup flow gets its row at signup, with or without a
+signup grant. And the `nr_0016` upgrade reopens every organization that
+had been stopped along with the never-allowed ones (the flag cannot tell
+the two apart), so re-stop anything stopped on purpose right after the
+migration.
 
 ### Purchase limits
 
@@ -693,7 +705,8 @@ curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
 The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`,
 `held_by_fraud_warning`, the `override` if any, `source` (`automatic` or `override`), the limits in force,
 the window, and the last 50 override changes in `history`. Reading creates no
-billing row: an organization never billed is shown as a new one would be. Setting
+billing row: an organization with no billing row is shown with purchases off,
+because checkout refuses it, and otherwise as a new one would be. Setting
 or removing an override takes the organization's row lock, so two changes at
 once are applied one after the other.
 

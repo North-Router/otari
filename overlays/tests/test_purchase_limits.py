@@ -833,6 +833,7 @@ async def test_reading_the_limits_of_an_organization_never_billed_creates_nothin
         unknown = await client.get(f"{BASE}/orgs/{uuid.uuid4()}/purchase-limits", headers=SERVICE)
     assert read.status_code == 200, read.text
     body = read.json()
+    # No billing row: refused at checkout (fail-closed), so the read says purchases are off.
     assert (body["purchases_allowed"], body["automatic_tier"], body["per_purchase_max"]) == (False, 0, "20.00")
     assert body["history"] == []
     assert await db.scalar(select(NrOrg).where(NrOrg.otari_org_id == org_id)) is None

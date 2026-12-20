@@ -1129,7 +1129,8 @@ def _assert_chain_matches_models(monkeypatch: pytest.MonkeyPatch, url: str, sync
     try:
         with engine.connect() as connection:
             context = MigrationContext.configure(
-                connection, opts={"include_object": include_object, "compare_type": True}
+                connection,
+                opts={"include_object": include_object, "compare_type": True, "compare_server_default": True},
             )
             assert compare_metadata(context, BillingBase.metadata) == []
         command.downgrade(config, "base")
