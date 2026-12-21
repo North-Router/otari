@@ -704,7 +704,9 @@ curl "$OTARI/api/v1/nr/billing/orgs/$ORG_ID/purchase-limits" \
 
 The answer has `automatic_tier`, `settled_credits`, `held_by_dispute`,
 `held_by_fraud_warning`, the `override` if any, `source` (`automatic` or `override`), the limits in force,
-the window, and the last 50 override changes in `history`. Reading creates no
+the window, the configured ladder as `tiers` (`tier`, `settled`, `per_purchase`, `window` per step —
+display only, so operator surfaces can offer valid tiers; a `PUT` re-validates the tier against the
+live settings either way), and the last 50 override changes in `history`. Reading creates no
 billing row: an organization with no billing row is shown with purchases off,
 because checkout refuses it, and otherwise as a new one would be. Setting
 or removing an override takes the organization's row lock, so two changes at
