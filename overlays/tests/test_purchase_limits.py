@@ -512,6 +512,33 @@ async def test_refunds_count_against_settled_purchases(limits_on: None, db: Asyn
 
 
 @pytest.mark.asyncio
+async def test_the_status_lists_the_configured_ladder_for_operator_surfaces(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    """The read view carries the tier ladder so an operator UI can offer valid tiers.
+
+    ``limits_on`` clears ``NORTHROUTER_PURCHASE_TIERS``, so the ladder is exactly
+    ``DEFAULT_PURCHASE_TIERS`` — compare the whole field, not a contract sketch.
+    The customer view must stay ladder-free (README: tiers are never returned
+    to customers).
+    """
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+        customer = (await _config(client))["purchase_limit"]
+    assert status["tiers"] == [
+        {
+            "tier": index,
+            "settled": f"{tier.settled:.2f}",
+            "per_purchase": f"{tier.per_purchase:.2f}",
+            "window": f"{tier.window:.2f}",
+        }
+        for index, tier in enumerate(DEFAULT_PURCHASE_TIERS)
+    ]
+    assert "tiers" not in customer and "settled" not in customer
+
+
+@pytest.mark.asyncio
 async def test_a_disputed_purchase_never_counts_and_an_open_dispute_holds_the_first_tier(
     limits_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:

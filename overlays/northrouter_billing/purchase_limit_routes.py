@@ -139,6 +139,18 @@ async def _view(db: AsyncSession, settings: BillingSettings, org: NrOrg, organiz
         "purchases_allowed": org.purchases_allowed,
         **limit.operator_view(now, settings.purchase_min),
         "settle_days": settings.purchase_settle_days,
+        # The configured ladder, so an operator surface can offer the valid
+        # tiers instead of guessing a range. Read-only display data: the write
+        # path re-validates the tier against the same settings either way.
+        "tiers": [
+            {
+                "tier": index,
+                "settled": f"{tier.settled:.2f}",
+                "per_purchase": f"{tier.per_purchase:.2f}",
+                "window": f"{tier.window:.2f}",
+            }
+            for index, tier in enumerate(settings.purchase_tiers)
+        ],
         "history": [_event_view(event) for event in history],
     }
 
