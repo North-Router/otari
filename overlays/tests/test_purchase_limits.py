@@ -512,6 +512,27 @@ async def test_refunds_count_against_settled_purchases(limits_on: None, db: Asyn
 
 
 @pytest.mark.asyncio
+async def test_the_status_lists_the_configured_ladder_for_operator_surfaces(
+    limits_on: None, db: AsyncSession, fake: FakeStripe
+) -> None:
+    """The read view carries the tier ladder so an operator UI can offer valid tiers.
+
+    Contract only (not the exact configured amounts): indices are 0..n-1, the
+    first tier starts at zero settled, and per-purchase never exceeds its window.
+    """
+    org_id, owner = await _owner(db)
+    async with await _signed_in(db, owner, fake) as client:
+        status = (await client.get(f"{BASE}/orgs/{org_id}/purchase-limits", headers=SERVICE)).json()
+    tiers = status["tiers"]
+    assert [t["tier"] for t in tiers] == list(range(len(tiers)))
+    assert len(tiers) >= 1
+    assert tiers[0]["settled"] == "0.00"
+    amounts = [(Decimal(t["per_purchase"]), Decimal(t["window"])) for t in tiers]
+    assert all(per <= window for per, window in amounts)
+    assert amounts == sorted(amounts), "a later tier may not be cheaper than an earlier one"
+
+
+@pytest.mark.asyncio
 async def test_a_disputed_purchase_never_counts_and_an_open_dispute_holds_the_first_tier(
     limits_on: None, db: AsyncSession, fake: FakeStripe
 ) -> None:
