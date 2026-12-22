@@ -22,6 +22,7 @@ from gateway.repositories.organizations.organization_invitation_repository impor
 )
 from gateway.repositories.tenancy import OrganizationMemberRepository, UserRepository
 from gateway.services.mail import MailNotConfiguredError
+from gateway.services.organizations import UsableSignIns
 from gateway.services.tenancy import OrganizationService
 from gateway.services.tenancy.user_service import (
     SignupSubmission,
@@ -198,6 +199,17 @@ async def test_an_entitled_signup_claims_an_identity_nobody_still_wants(async_db
     assert claimed.email_verified_at is not None
 
 
+class _NoOtherSignIns:
+    """Answers that the account holds no provider link and no passkey.
+
+    The enumeration test seeds a password-less identity, so the reset route reads this
+    reader for the passwordless hint; the answer never decides whether the mail is staged.
+    """
+
+    async def usable_sign_ins(self, *, user: User) -> UsableSignIns:
+        return UsableSignIns(providers=frozenset(), passkey=False)
+
+
 async def test_a_refusal_answers_the_same_for_a_known_address_and_an_unknown_one(
     async_db: AsyncSession,
 ) -> None:
@@ -229,6 +241,7 @@ async def test_a_refusal_answers_the_same_for_a_known_address_and_an_unknown_one
             organizations=OrganizationService(async_db, membership_listener=membership_listener_on(uow), uow=uow),
             blocked_addresses=NO_BLOCKED_ADDRESSES,
             sso_enforcement=NO_SSO_ENFORCEMENT,
+            usable_sign_ins=_NoOtherSignIns(),
             background_tasks=BackgroundTasks(),
             email=address,
         )

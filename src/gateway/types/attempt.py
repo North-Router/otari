@@ -63,6 +63,11 @@ class Attempt:
     """Whether the deployment pays for this attempt, via hosted credentials or an explicit config opt-in."""
 
     @property
+    def selector(self) -> str:
+        """``<instance>:<model>``, the key pricing and the router's health tables use."""
+        return f"{self.instance}:{self.model}"
+
+    @property
     def dispatch_model(self) -> str:
         """The selector to hand to any-llm: ``<implementation>:<model>``."""
         return f"{self.provider.value}:{self.model}"

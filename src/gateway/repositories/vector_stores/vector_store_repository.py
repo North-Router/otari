@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Never
 
-from sqlalchemy import ColumnElement, and_, delete, false, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, delete, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from gateway.core.database import database_refusal
@@ -47,6 +47,11 @@ def ordering(created: Any, key: Any, *, ascending: bool) -> tuple[Any, Any]:
     if ascending:
         return created.asc(), key.asc()
     return created.desc(), key.desc()
+
+
+def stores_on(connection_id: uuid.UUID | None) -> Select[str]:
+    """The ids of the stores on that connection, or on the deployment's database for None."""
+    return select(VectorStore.id).where(VectorStore.connection_id.is_not_distinct_from(connection_id))
 
 
 def past(created: Any, key: Any, cursor: tuple[datetime, str | uuid.UUID], *, ascending: bool) -> ColumnElement[bool]:
@@ -113,6 +118,24 @@ class VectorStoreRepository(BaseRepository[VectorStore, Never, Never]):
             select(VectorStore.id).where(VectorStore.workspace_id.in_(list(workspace_ids))).limit(1)
         )
         return result.first() is not None
+
+    async def lock_in_workspaces(self, workspace_ids: Collection[uuid.UUID]) -> list[tuple[str, uuid.UUID]]:
+        """Lock the stores of these workspaces in one id order and return each id with its workspace; one being
+        deleted now is waited for.
+
+        SQLite has no row locks, so there a write that matches no row takes the engine's one write lock first.
+        """
+        if dialect_name(self.db) != "postgresql":
+            await self.db.execute(delete(VectorStore).where(false()))
+        if not workspace_ids:
+            return []
+        result = await self.db.execute(
+            select(VectorStore.id, VectorStore.workspace_id)
+            .where(VectorStore.workspace_id.in_(list(workspace_ids)))
+            .order_by(VectorStore.id)
+            .with_for_update()
+        )
+        return [(store_id, owner) for store_id, owner in result.all()]
 
     async def hold_for_creators(self, user_ids: Collection[str], store_ids: Collection[str]) -> list[str]:
         """Lock the stores these users created, and ``store_ids``, in id order, and return the ids of all of them.

@@ -48,7 +48,6 @@ from gateway.api.routes._pipeline import (
 from gateway.core.config import GatewayConfig
 from gateway.core.database import DATABASE_ERRORS, release_session
 from gateway.core.error_codes import (
-    INSUFFICIENT_FUNDS,
     MODEL_NOT_ALLOWED,
     PRICING_REQUIRED,
     USER_MISMATCH,
@@ -120,6 +119,7 @@ from gateway.services.providers import (
     CountryNotServedError,
     HostedRegionIndex,
     ensure_provider_country,
+    load_request_provider_filter,
     serve_on_hosted_provider,
 )
 from gateway.services.upstream_redaction import stored_error_message
@@ -374,6 +374,8 @@ async def create_batch(
     rate_limit_info = await check_rate_limit(raw_request, user_id)
 
     workspace_id = await resolve_workspace_id(db, api_key)
+    organization_id = await organization_for_workspace_id(db, workspace_id)
+    await load_request_provider_filter(db, organization_id, workspace_id)
     try:
         resolved = resolve_provider_selector(config, request.model, user_id, workspace_id=workspace_id)
     except (ValueError, AnyLLMError) as exc:
@@ -404,7 +406,6 @@ async def create_batch(
             detail=refusal.detail,
             headers=error_headers(refusal.code),
         )
-    organization_id = await organization_for_workspace_id(db, workspace_id)
     country_gate = await country_gate_for(config, raw_request, db, organization_id, api_key=api_key)
     try:
         ensure_provider_country(config, country_gate, resolved.instance, resolved.provider.value)
@@ -517,7 +518,7 @@ async def create_batch(
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
                 detail=exc.public_message,
-                headers=error_headers(INSUFFICIENT_FUNDS, billing_url=exc.action_url),
+                headers=exc.refusal_headers(),
             ) from exc
         except Exception as exc:
             logger.error(
@@ -554,7 +555,7 @@ async def create_batch(
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
                 detail=exc.public_message,
-                headers=error_headers(INSUFFICIENT_FUNDS, billing_url=exc.action_url),
+                headers=exc.refusal_headers(),
             ) from exc
         except Exception as exc:
             logger.error(
