@@ -37,7 +37,6 @@ _KNOWN_TEMPLATES = frozenset(
     {
         "_layout",
         "account_exists",
-        "invitation",
         "mcp_server_request",
         "mcp_server_request_decided",
         "organization_invitation",
@@ -53,7 +52,6 @@ _KNOWN_MODULES = frozenset(
         "services/mail/mailer.py",
         "services/mail/templates.py",
         "services/organizations/_invitation_email.py",
-        "services/tenancy/invitation_email.py",
         "services/tenancy/password_reset_email.py",
         "services/tenancy/verification_email.py",
         "services/tools/_mcp_server_requests.py",

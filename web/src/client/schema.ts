@@ -30,6 +30,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/audit-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Deployment Audit Events
+         * @description Audit events in every organization, and deployment-wide ones, newest first. The deployment
+         *     operator only.
+         */
+        get: operations["audit-list_deployment_audit_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/audit-events/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Deployment Audit Events
+         * @description Every matching audit event on the deployment as CSV, newest first. The deployment operator only.
+         */
+        get: operations["audit-export_deployment_audit_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/blocked-emails": {
         parameters: {
             query?: never;
@@ -1769,6 +1810,31 @@ export interface paths {
         get: operations["catalog-get_catalog_model"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/provider-filters/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Provider Filters
+         * @description How many models an organization or workspace keeps under filters not saved yet, for the settings dialog.
+         *
+         *     Only a signed-in caller who may change those filters may ask: an organization owner or admin, or for a
+         *     workspace also its owner or admin. The catalog is the caller's active organization's. The organization's
+         *     saved filters are counted around a workspace's draft and lifted around its own, and a workspace's saved
+         *     filters are lifted either way.
+         */
+        post: operations["catalog-preview_provider_filters"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3814,6 +3880,9 @@ export interface paths {
          *     encrypted for the enclave, and a plain request never reaches it. A model only
          *     such offerings serve is marked `private_only`. They are listed where the
          *     caller's organization allows private inference.
+         *
+         *     A model a request tries first on the organization's own provider key is marked
+         *     `own_key`, for a caller acting in one workspace.
          */
         get: operations["models-list_models"];
         put?: never;
@@ -4246,6 +4315,48 @@ export interface paths {
          * @description Delete a stored alias from one of the organization's workspaces. Owners and admins only.
          */
         delete: operations["aliases-delete_organization_alias"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/me/audit-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Organization Audit Events
+         * @description Who changed which key, budget, guardrail, member, policy or other audited setting in your
+         *     organization, newest first. Organization owners and admins only.
+         */
+        get: operations["audit-list_organization_audit_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/me/audit-events/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Organization Audit Events
+         * @description Every matching audit event in your organization as CSV, newest first. Organization owners
+         *     and admins only.
+         */
+        get: operations["audit-export_organization_audit_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -5281,9 +5392,8 @@ export interface paths {
          * Restore Active Organization Member
          * @description Restore a member an owner or admin removed. Organization owners and admins only.
          *
-         *     Refused with 409 for an invited membership, whose holder accepts the invitation themselves,
-         *     and for a membership that anything other than a removal by an owner or admin ended. A
-         *     membership that has not ended is returned unchanged.
+         *     Refused with 409 for a membership that anything other than a removal by an owner or admin
+         *     ended. A membership that has not ended, and that the caller may manage, is returned unchanged.
          */
         post: operations["organizations-restore_active_organization_member"];
         delete?: never;
@@ -5475,6 +5585,36 @@ export interface paths {
          *     overrides that either way. ``null`` returns to the default.
          */
         put: operations["organizations-set_private_inference"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/me/provider-filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Organization Provider Filters
+         * @description The provider and model maker filters the caller's organization applies to every workspace.
+         *
+         *     Organization owners and admins only.
+         */
+        get: operations["organization-provider-filters-get_organization_provider_filters"];
+        /**
+         * Set Organization Provider Filters
+         * @description Allow or block providers and model makers across every workspace in the caller's organization.
+         *
+         *     Organization owners and admins only. Lists are trimmed, lowercased and deduplicated, and a hosted
+         *     region-pinned name is stored as its provider. Omitted fields keep their stored list; an empty list
+         *     or null clears one. A provider or model maker may not be both allowed and blocked.
+         */
+        put: operations["organization-provider-filters-set_organization_provider_filters"];
         post?: never;
         delete?: never;
         options?: never;
@@ -7862,12 +8002,15 @@ export interface paths {
         };
         /**
          * List All Search Tools
-         * @description List every search instance ``POST /api/v1/search`` can name, or with ``?kind=fetch`` every fetch instance.
+         * @description List search tool instances, or fetch tool instances with ``?kind=fetch``.
          *
-         *     ``stored`` are the editable rows written through this API; ``config`` are the
-         *     config-file entries, which are still honored and are reported so the operator
-         *     can see the whole set, ``builtin_fetch`` first among the fetch instances. Keys
-         *     are never returned, only ``last4``.
+         *     ``stored`` contains editable rows for the requested kind in ascending name order.
+         *     When ``has_more`` is true, add the number of returned stored rows to ``skip`` to
+         *     request the next page. ``stored_total`` counts stored rows across all pages.
+         *     ``config`` contains all config-file entries for the requested kind, with
+         *     ``builtin_fetch`` first for fetch. An entry is marked ``shadowed`` when a stored
+         *     tool of the same kind and name takes precedence, even if it is on another page.
+         *     For API keys, the response exposes only ``last4``.
          */
         get: operations["search-tools-list_all_search_tools"];
         put?: never;
@@ -8531,11 +8674,11 @@ export interface paths {
          *
          *     Called with an API key, a tool its workspace does not allow is listed as
          *     unavailable, and so is a tool that runs on the deployment's account while
-         *     the key's organization has no funds. Every other `tools[]` entry, including
+         *     the key's organization has no funds. File search runs on the Responses API
+         *     only, for an API key, and claims OpenAI's `file_search` only when it names
+         *     vector stores the key reaches. Every other `tools[]` entry, including
          *     provider-native keywords not listed here, is forwarded to the upstream
-         *     provider untouched, except file search (`otari_file_search`, and OpenAI's
-         *     `file_search` naming the caller's vector stores), which the Responses API
-         *     runs here without listing it. Web search and web fetch also say whether their direct
+         *     provider untouched. Web search and web fetch also say whether their direct
          *     endpoints would run a call from this caller.
          */
         get: operations["tools-list_tools"];
@@ -9178,15 +9321,11 @@ export interface paths {
         post: operations["vector-stores-modify_vector_store"];
         /**
          * Delete Vector Store
-         * @description Delete a vector store: its collection in the vector database first, then Otari's records of it.
+         * @description Delete a vector store. Answers without reaching the vector database.
          *
-         *     The store is marked as being deleted first, which stops its ingestion, and its collection is dropped at once.
-         *     A write sent before may still create it again; Otari records that it may, but cleans nothing up yet. If the
-         *     database cannot be reached or does not confirm the drop, the answer is 502 and Otari keeps its records of the
-         *     store, still marked: make the same delete request again to finish it. Until then attaching a file answers 409.
-         *     A store with no recorded collection holds no chunks, so it is deleted whether or not its database answers; a
-         *     collection that may be there all the same is dropped if it can be, and logged if not. The files themselves
-         *     stay in the Files API.
+         *     Otari's records of the store go at once, which stops its ingestion. A worker then drops its collections in the
+         *     vector database, once more after any write already sent could have landed, and retries a failed drop for a
+         *     day before listing it under the workspace's forgotten stores. The files themselves stay in the Files API.
          */
         delete: operations["vector-stores-delete_vector_store"];
         options?: never;
@@ -9217,8 +9356,7 @@ export interface paths {
          *     failed on something that may pass (a timeout, an outage, a spent budget) resumes it after the chunks
          *     already embedded, while they are kept (``vector_store_ingestion_kept_chunks_days``). Omit both
          *     ``chunking_strategy`` and ``attributes`` to resume: a request with either one answers 409. A resume starts
-         *     from the first chunk, so every chunk is embedded, and billed, again, when a write anywhere in the last
-         *     attempt went unconfirmed, when the worker died on the file's last try, or when the file's text, attributes or
+         *     from the first chunk, so every chunk is embedded, and billed, again, when the file's text, attributes or
          *     chunking changed since the last chunks were kept.
          *
          *     Attaching again answers 409 after every other failure: the file itself was refused; the key is gone, revoked,
@@ -9262,13 +9400,12 @@ export interface paths {
         post: operations["vector-stores-update_vector_store_file"];
         /**
          * Delete Vector Store File
-         * @description Remove a file from a vector store: its chunks in the vector database first, then Otari's records of them.
+         * @description Remove a file from a vector store. Answers without reaching the vector database.
          *
-         *     The file is marked as being removed first, which stops its ingestion, and its chunks are deleted at once. A
-         *     write sent before may still land and stay there; Otari records that it may, but cleans nothing up yet.
-         *     If the database cannot be reached or does not confirm the removal, the answer is 502 and Otari keeps the file
-         *     attached, still marked: make the same request again to finish it. Until then attaching it again answers 409.
-         *     The file itself stays in the Files API.
+         *     The attachment goes at once, which stops its ingestion, and the file can be attached again straight away. A
+         *     worker then deletes the chunks it wrote, once more after any write already sent could have landed, and retries
+         *     a failed delete for a day before listing it under the workspace's forgotten stores. A file attached again is
+         *     written under a new generation, which that delete never touches. The file itself stays in the Files API.
          */
         delete: operations["vector-stores-delete_vector_store_file"];
         options?: never;
@@ -10478,6 +10615,38 @@ export interface paths {
         patch: operations["workspaces-update_workspace_member_role"];
         trace?: never;
     };
+    "/api/v1/workspaces/{workspace_id}/provider-filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace Provider Filters
+         * @description The workspace's provider and model maker filters, with its organization's read-only.
+         *
+         *     Any member of the workspace may read it.
+         */
+        get: operations["workspace-hosted-providers-get_workspace_provider_filters"];
+        /**
+         * Set Workspace Provider Filters
+         * @description Allow or block providers and model makers for this workspace.
+         *
+         *     An organization owner/admin, or an owner/admin of this workspace, may write it. The lists only
+         *     narrow what the organization allows: its own filters always apply. Lists are trimmed, lowercased
+         *     and deduplicated, and a hosted region-pinned name is stored as its provider. Omitted fields keep
+         *     their stored list; an empty list or null clears one. A provider or model maker may not be both
+         *     allowed and blocked.
+         */
+        put: operations["workspace-hosted-providers-set_workspace_provider_filters"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspace_id}/provider-keys": {
         parameters: {
             query?: never;
@@ -10738,8 +10907,8 @@ export interface paths {
          * Delete Managed Vector Store
          * @description Delete any vector store of the workspace, private ones included. Workspace owners and admins only.
          *
-         *     The same delete as ``DELETE /vector_stores/{id}``: the collection in the vector database first, then Otari's
-         *     records, and a 502 that keeps the records when the database does not confirm the drop.
+         *     The same delete as ``DELETE /vector_stores/{id}``: Otari's records go at once, and a worker drops the
+         *     collections afterwards.
          */
         delete: operations["vector-stores-delete_managed_vector_store"];
         options?: never;
@@ -10760,8 +10929,8 @@ export interface paths {
          * Forget Vector Store
          * @description Remove Otari's records of a store without reaching its vector database. Workspace owners and admins only.
          *
-         *     For a store whose database is gone for good, which ``DELETE /vector_stores/{id}`` refuses (502) to delete. The
-         *     store, its files, chunk ids and jobs are removed, so its connection and workspace can be deleted afterward.
+         *     For a store whose database is gone for good, without the day a delete spends retrying it. The store, its
+         *     files, chunk ids and jobs are removed.
          *     Nothing in the database is deleted: the answer, kept and listed under ``/forgotten``, names the collections
          *     where chunks may remain and the connection with its address, or, for a store on a former deployment database,
          *     only the provider. A store on the deployment's database while that is still configured is refused (409).
@@ -11164,10 +11333,6 @@ export interface components {
          *     rewritten around a new contract, except that ``email`` is nullable here (a
          *     local operator identity has no sign-in address).
          *
-         *     ``invitation_id`` and ``invitation_expires_at`` name an ``invited`` row's
-         *     current invitation, which may have expired, so a caller can offer to
-         *     revoke or reissue it.
-         *
          *     ``is_sso_account`` records how the account came about, not whether the
          *     connection still admits it: an organization that repoints or drops its
          *     connection leaves the account provisioned by one and unable to sign in.
@@ -11211,13 +11376,6 @@ export interface components {
             /** Full Name */
             full_name?: string | null;
             /**
-             * Invitation Expires At
-             * @description When the invitation in invitation_id expires, or expired. Null when there is none.
-             */
-            invitation_expires_at?: string | null;
-            /** Invitation Id */
-            invitation_id?: string | null;
-            /**
              * Is Sso Account
              * @description Whether an organization's own OIDC connection provisioned this member's account. Such an account is created with no sign-in address, so email is null until one is set.
              * @default false
@@ -11225,11 +11383,6 @@ export interface components {
             is_sso_account: boolean;
             /** Organization Member Id */
             organization_member_id?: string | null;
-            /**
-             * Pending Workspaces
-             * @description The workspaces the invitation in invitation_id grants on acceptance, with the role in each. Empty when there is no invitation.
-             */
-            pending_workspaces?: components["schemas"]["MemberPendingWorkspacePublic"][];
             /** Role */
             role: string;
             /** Status */
@@ -12157,6 +12310,100 @@ export interface components {
             /** Voice */
             voice: string;
         };
+        /** AuditActorPublic */
+        AuditActorPublic: {
+            /**
+             * Email
+             * @description That person's current email address; null once the account is gone.
+             */
+            email: string | null;
+            /**
+             * Key Id
+             * @description The API key that made the change, when one did.
+             */
+            key_id: string | null;
+            /**
+             * Kind
+             * @description How the change was authenticated: 'session' (dashboard sign-in), 'master_key', 'api_key', or 'system' (a worker or the config.yml sync at startup).
+             */
+            kind: string;
+            /**
+             * User Id
+             * @description The person who made the change; null for an API key or 'system'.
+             */
+            user_id: string | null;
+        };
+        /** AuditChangePublic */
+        AuditChangePublic: {
+            /**
+             * New
+             * @description The value after the change; null when deleted.
+             */
+            new: unknown;
+            /**
+             * Old
+             * @description The value before the change; null when created, or '<unloaded>' when it was not loaded.
+             */
+            old: unknown;
+        };
+        /** AuditEventListPublic */
+        AuditEventListPublic: {
+            /** Data */
+            data: components["schemas"]["AuditEventPublic"][];
+            /**
+             * Next Cursor
+             * @description Pass as ``cursor`` for the next, older page; null on the last.
+             */
+            next_cursor: number | null;
+        };
+        /**
+         * AuditEventPublic
+         * @description One change to an audited setting. A secret's value is never shown: it reads ``"<set>"`` or null.
+         */
+        AuditEventPublic: {
+            /**
+             * Action
+             * @description 'create', 'update' or 'delete'.
+             */
+            action: string;
+            actor: components["schemas"]["AuditActorPublic"];
+            /**
+             * Changes
+             * @description Each audited column the change touched.
+             */
+            changes: {
+                [key: string]: components["schemas"]["AuditChangePublic"];
+            };
+            /** Id */
+            id: number;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /**
+             * Organization Id
+             * @description Null for a deployment-wide row.
+             */
+            organization_id: string | null;
+            /**
+             * Resource Id
+             * @description The changed row's primary key; a composite key is joined with commas.
+             */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @description The table the changed row is in, such as 'api_keys' or 'budgets'.
+             */
+            resource_type: string;
+            /**
+             * Trace Id
+             * @description The trace of the request that made the change, when traced.
+             */
+            trace_id: string | null;
+            /** Workspace Id */
+            workspace_id: string | null;
+        };
         /**
          * AuthenticatePasskeyRequest
          * @description A completed sign-in ceremony.
@@ -12782,9 +13029,9 @@ export interface components {
          *
          *     ``email`` and ``full_name`` are nullable for opposite reasons. A local
          *     operator identity has no address, because first boot provisions it with a
-         *     name and nothing to sign in with but the master key; an invited member has
-         *     no name until they claim the identity and supply one. So a shell has to be
-         *     ready to draw either one alone.
+         *     name and nothing to sign in with but the master key; an account created
+         *     without a name has none until its holder or their sign-in provider supplies
+         *     one. So a shell has to be ready to draw either one alone.
          */
         CallerIdentityPublic: {
             /**
@@ -13038,6 +13285,12 @@ export interface components {
             /** Family */
             family?: string | null;
             /**
+             * Hidden By Provider Filters
+             * @description Whether the organization's or workspace's filters exclude every offering, so the model cannot be called. The prices are then every offering's.
+             * @default false
+             */
+            hidden_by_provider_filters: boolean;
+            /**
              * Id
              * @description The catalog id, vendor-qualified where the vendor is known: `z-ai/glm-5.3`, else the bare slug.
              */
@@ -13265,6 +13518,11 @@ export interface components {
              * @description The Otari routes its models.dev protocols map to, below the API base, in models.dev's order. `/decisions` and `/systemone` take only a `decision_providers` selector, not this one. Empty when not known: models.dev has no entry for the offering, or names no protocol Otari serves.
              */
             endpoints?: ("/chat/completions" | "/responses" | "/messages" | "/images/generations" | "/images/edits" | "/embeddings" | "/audio/speech" | "/audio/transcriptions" | "/systemone" | "/rerank" | "/decisions" | "/moderations" | "/videos")[];
+            /**
+             * Filtered By
+             * @description Whose filters exclude a `provider_filtered` offering: the organization's wherever both do.
+             */
+            filtered_by?: ("organization" | "workspace") | null;
             /** Max Output Tokens */
             max_output_tokens?: number | null;
             /**
@@ -13294,6 +13552,12 @@ export interface components {
              * @description The provider instance the selector names.
              */
             provider: string;
+            /**
+             * Provider Filtered
+             * @description Whether the organization's or the workspace's provider or model maker filters exclude this offering. A filtered offering is listed so the page can say why it is not used, and never serves.
+             * @default false
+             */
+            provider_filtered: boolean;
             /**
              * Provider Type
              * @description The any-llm implementation behind the instance.
@@ -13471,6 +13735,12 @@ export interface components {
             defaults_as_of: string | null;
             /** @description Present when include_facets is requested. */
             facets?: components["schemas"]["CatalogFacets"] | null;
+            /**
+             * Hidden By Provider Filters
+             * @description How many models the organization's and workspace's provider and model maker filters hide, before the request's own filters. Zero where neither sets any.
+             * @default 0
+             */
+            hidden_by_provider_filters: number;
             /**
              * Metadata Available
              * @description False when models.dev could not be read; descriptions are then absent.
@@ -16075,7 +16345,15 @@ export interface components {
         };
         /**
          * ForgottenVectorStorePublic
-         * @description What forgetting a store left behind: where its chunks may still be, and who forgot it when.
+         * @description What Otari left in a vector database and no longer tries to delete: where the chunks may still be, and who
+         *     forgot them when.
+         *
+         *     A workspace manager forgetting a store leaves a record with ``reason`` null and ``forgotten_by`` the manager.
+         *     A removal Otari gave up on leaves one with ``forgotten_by`` ``otari`` and ``reason`` saying why:
+         *     ``connection_removed`` (the workspace's connection was gone with nothing kept of it), ``database_changed`` (the
+         *     deployment's database is no longer the store's) or ``unreachable`` (the database could not be reached for a
+         *     day). With ``file_id`` set, the record is of that file's chunks in the
+         *     listed collections, those whose ``ingestion_id`` is one of ``generations``; without, of the collections whole.
          *
          *     ``api_base`` is the connection's, without any query, fragment or user info it carried. For a store on a former
          *     deployment database there is no connection: ``connection_id`` and ``api_base`` are null, and ``provider``
@@ -16092,6 +16370,8 @@ export interface components {
             connection_id: string | null;
             /** Created By */
             created_by: string | null;
+            /** File Id */
+            file_id?: string | null;
             /**
              * Forgotten At
              * Format: date-time
@@ -16099,6 +16379,8 @@ export interface components {
             forgotten_at: string;
             /** Forgotten By */
             forgotten_by: string;
+            /** Generations */
+            generations?: string[] | null;
             /**
              * Id
              * Format: uuid
@@ -16106,6 +16388,7 @@ export interface components {
             id: string;
             /** Provider */
             provider: string;
+            reason?: components["schemas"]["RemovalGivenUp"] | null;
             /** Vector Store Id */
             vector_store_id: string;
             /** Vector Store Name */
@@ -18281,12 +18564,12 @@ export interface components {
         ManagedTool: {
             /**
              * Accepted Types
-             * @description Every `tools[].type` this deployment currently routes to the tool. Always includes the canonical `otari_*` type; for web search it also includes the provider-named keywords when interception is enabled and the deployment has a search of its own, and for code execution the provider-named keywords unless the deployment's executor is `provider`.
+             * @description Every `tools[].type` this deployment currently routes to the tool. Always includes the canonical `otari_*` type; for web search it also includes the provider-named keywords when interception is enabled and the deployment has a search of its own, for code execution the provider-named keywords unless the deployment's executor is `provider`, and for file search OpenAI's `file_search` when the Files API is on, claimed only when it names vector stores the API key reaches.
              */
             accepted_types: string[];
             /**
              * Available
-             * @description Whether a request from this caller may declare the tool: the deployment has enabled and configured it and, for an API key, the key's workspace allows it and its organization can pay for what the tool runs on the deployment's account. A master key or a dashboard session gets the deployment's answer alone. A request declaring an unavailable tool is refused.
+             * @description Whether a request from this caller may declare the tool: the deployment has enabled and configured it and, for an API key, the key's workspace allows it and its organization can pay for what the tool runs on the deployment's account. A master key or a dashboard session gets the deployment's answer alone. A request declaring an unavailable tool is refused. File search further needs an API key holding the `vector-stores:read`, `files:read` and `inference:run` scopes, on the Responses API, which this field does not check: `otari_file_search` from a key without them is refused, and OpenAI's `file_search` from a key without `vector-stores:read` goes to the provider untouched, as it names none of this workspace's stores for that key.
              */
             available: boolean;
             /**
@@ -19325,22 +19608,6 @@ export interface components {
             max_budget: number | null;
         };
         /**
-         * MemberPendingWorkspacePublic
-         * @description A workspace an invited member joins on accepting, and the role they get there.
-         *
-         *     Not a placement: the grant is parked on the invitation until it is accepted, so
-         *     there is no workspace membership yet to name.
-         */
-        MemberPendingWorkspacePublic: {
-            /** Role */
-            role: string;
-            /**
-             * Workspace Id
-             * Format: uuid
-             */
-            workspace_id: string;
-        };
-        /**
          * MemberWorkspacePlacementPublic
          * @description One workspace a member is in, with their role and ceiling there.
          *
@@ -19685,6 +19952,11 @@ export interface components {
             deployment_managed: boolean;
             /** Description */
             description?: string | null;
+            /**
+             * Endpoints
+             * @description The routes, below the API base, that models.dev says the offering tried first takes. Listed under a catalog id only.
+             */
+            endpoints?: ("/chat/completions" | "/responses" | "/messages" | "/images/generations" | "/images/edits" | "/embeddings" | "/audio/speech" | "/audio/transcriptions" | "/systemone" | "/rerank" | "/decisions" | "/moderations" | "/videos")[] | null;
             /** Id */
             id: string;
             /** Knowledge Cutoff */
@@ -19698,6 +19970,11 @@ export interface components {
              * @default model
              */
             object: string;
+            /**
+             * Own Key
+             * @description Whether a request for this model is tried first on the organization's own provider key. It can still fall back to an offering that needs funds here, as when the key is failing. Sent only where it is true, to a caller acting in one workspace.
+             */
+            own_key?: boolean | null;
             /** Owned By */
             owned_by: string;
             pricing?: components["schemas"]["ModelPricingInfo"] | null;
@@ -20076,6 +20353,20 @@ export interface components {
              * @description The identity provider's issuer URL, as the organization's own claim.
              */
             issuer: string;
+        };
+        /**
+         * OfferingRatesRecord
+         * @description An offering's list rates in USD per million tokens when the request was routed.
+         */
+        OfferingRatesRecord: {
+            /** Cache Read Per Million */
+            cache_read_per_million?: number | null;
+            /** Cache Write Per Million */
+            cache_write_per_million?: number | null;
+            /** Input Per Million */
+            input_per_million: number;
+            /** Output Per Million */
+            output_per_million: number;
         };
         /**
          * OfferingSovereignty
@@ -21659,6 +21950,59 @@ export interface components {
             /** Data */
             data: components["schemas"]["OrganizationModelPricingPublic"][];
         };
+        /** OrganizationProviderFiltersPublic */
+        OrganizationProviderFiltersPublic: {
+            /**
+             * Allowed Providers
+             * @description Null allows every provider.
+             */
+            allowed_providers?: string[] | null;
+            /**
+             * Allowed Vendors
+             * @description Null allows every model maker.
+             */
+            allowed_vendors?: string[] | null;
+            /** Blocked Providers */
+            blocked_providers?: string[];
+            /** Blocked Vendors */
+            blocked_vendors?: string[];
+            /**
+             * Version
+             * @description Identifies the organization and the saved list values.
+             */
+            version?: string | null;
+        };
+        /**
+         * OrganizationProviderFiltersRequest
+         * @description What one organization allows and blocks for every workspace in it.
+         */
+        OrganizationProviderFiltersRequest: {
+            /**
+             * Allowed Providers
+             * @description Only these providers serve requests here, whichever source pays: a hosted provider by its name, with a region folded to its provider, and an organization key by its provider type. A provider added later stays off until it is listed. Null or empty allows every provider; omitting the field keeps the stored list.
+             */
+            allowed_providers?: string[] | null;
+            /**
+             * Allowed Vendors
+             * @description Only models these makers built are served here, on any provider: the catalog's `vendor`. Null or empty allows every maker; omitting the field keeps the stored list.
+             */
+            allowed_vendors?: string[] | null;
+            /**
+             * Blocked Providers
+             * @description These providers never serve requests here, including through the organization's own keys. Null or empty blocks none; omitting the field keeps the stored list. A name may not be on both lists.
+             */
+            blocked_providers?: string[] | null;
+            /**
+             * Blocked Vendors
+             * @description Models these makers built are never served here, on any provider. Null or empty blocks none; omitting the field keeps the stored list.
+             */
+            blocked_vendors?: string[] | null;
+            /**
+             * Expected Version
+             * @description Version of the owner and lists being edited. A stale version returns 409.
+             */
+            expected_version?: string | null;
+        };
         /** OrganizationPublic */
         OrganizationPublic: {
             /**
@@ -22097,6 +22441,24 @@ export interface components {
             provider: string;
             /** Requests */
             requests: number;
+        };
+        /**
+         * PlanAttemptRecord
+         * @description One attempt of the plan, in the order the plan walked them.
+         */
+        PlanAttemptRecord: {
+            /** @description Null where no price is on file. */
+            rates?: components["schemas"]["OfferingRatesRecord"] | null;
+            /**
+             * Reason
+             * @description Why it sits where it does: `first_choice`, `pinned`, `behind_pin`, `behind_own_key`, `cooling`, `refused`, `unpriced`, `own_key`, `region` or `ranked`. An open set; null on a policy plan.
+             */
+            reason?: string | null;
+            /**
+             * Selector
+             * @description The offering, as `instance:model`.
+             */
+            selector: string;
         };
         /**
          * PlatformBreakGlassCreate
@@ -22931,6 +23293,92 @@ export interface components {
             /** Data */
             data: components["schemas"]["ProviderEndpointPublic"][];
         };
+        /** ProviderFilterLists */
+        ProviderFilterLists: {
+            /**
+             * Allowed Providers
+             * @description Null allows every provider.
+             */
+            allowed_providers?: string[] | null;
+            /**
+             * Allowed Vendors
+             * @description Null allows every model maker.
+             */
+            allowed_vendors?: string[] | null;
+            /** Blocked Providers */
+            blocked_providers?: string[];
+            /** Blocked Vendors */
+            blocked_vendors?: string[];
+        };
+        /** ProviderFilterOption */
+        ProviderFilterOption: {
+            /** Display Name */
+            display_name: string;
+            /**
+             * Model Count
+             * @description Catalog models it offers this organization, before any filter.
+             */
+            model_count: number;
+            /**
+             * Name
+             * @description What a filter list stores: a hosted provider's name, or a key's slug. A key's provider type also matches it, so a list may hold one key or every key of a type.
+             */
+            name: string;
+            /**
+             * Provider Type
+             * @description Provider type that also matches an organization key by slug.
+             */
+            provider_type?: string | null;
+            /**
+             * Sources
+             * @description Who pays for it here, sorted.
+             */
+            sources: components["schemas"]["ProviderFilterSource"][];
+        };
+        /**
+         * ProviderFilterPreview
+         * @description What the organization could call with the filters sent, and every provider and maker they can name.
+         */
+        ProviderFilterPreview: {
+            /**
+             * Kept Models
+             * @description Of those, the ones at least one offering the filters admit serves.
+             */
+            kept_models: number;
+            /** Providers */
+            providers: components["schemas"]["ProviderFilterOption"][];
+            /**
+             * Total Models
+             * @description Catalog models the organization reaches before any provider filter.
+             */
+            total_models: number;
+            /** Vendors */
+            vendors: components["schemas"]["VendorFilterOption"][];
+        };
+        /**
+         * ProviderFilterPreviewRequest
+         * @description Filters to try on an organization's catalog without saving them.
+         */
+        ProviderFilterPreviewRequest: {
+            /** Allowed Providers */
+            allowed_providers?: string[] | null;
+            /** Allowed Vendors */
+            allowed_vendors?: string[] | null;
+            /** Blocked Providers */
+            blocked_providers?: string[] | null;
+            /** Blocked Vendors */
+            blocked_vendors?: string[] | null;
+            /**
+             * Workspace Id
+             * @description Try the lists on this workspace, counting from what the organization's saved filters leave it. Omitted, they are tried on the organization.
+             */
+            workspace_id?: string | null;
+        };
+        /**
+         * ProviderFilterSource
+         * @enum {string}
+         */
+        ProviderFilterSource: "hosted" | "own_key" | "configured";
         /**
          * ProviderHealthResponse
          * @description Provider connectivity across the whole gateway, for the health monitor.
@@ -23589,6 +24037,12 @@ export interface components {
              */
             name?: string | null;
         };
+        /**
+         * RemovalGivenUp
+         * @description Why a removal from a vector database was given up and listed with the forgotten stores.
+         * @enum {string}
+         */
+        RemovalGivenUp: "connection_removed" | "database_changed" | "unreachable";
         /** RequestPasswordResetRequest */
         RequestPasswordResetRequest: {
             /**
@@ -24026,10 +24480,12 @@ export interface components {
          * RoutingPlanRecord
          * @description Why a request's plan looked the way it did, as its row recorded it.
          *
-         *     Written only when there is something to say, so a routed request whose plan
-         *     dropped nothing and whose router did not decline carries null instead.
+         *     Written only when there is something to say: candidates dropped, a router's decline, or a ranked
+         *     plan's first choice. A plain policy plan that dropped nothing carries null instead.
          */
         RoutingPlanRecord: {
+            /** Attempts */
+            attempts?: components["schemas"]["PlanAttemptRecord"][];
             /**
              * Declined
              * @description The router's own reason for not choosing, when it was asked and declined.
@@ -24040,6 +24496,24 @@ export interface components {
              * @description The candidates that never became attempts, each with the reason it was left out.
              */
             dropped?: components["schemas"]["DroppedCandidateRecord"][];
+            /**
+             * First Choice
+             * @description The offering the request would have gone to before health or a session pin reordered the plan, as `instance:model`: the catalog's own first offering, or a policy's first target.
+             */
+            first_choice?: string | null;
+            first_choice_rates?: components["schemas"]["OfferingRatesRecord"] | null;
+            /**
+             * Pinned
+             * @description The session's pin put the head ahead of the first choice.
+             * @default false
+             */
+            pinned: boolean;
+            /**
+             * Same Model
+             * @description Every offering serves the same model, so served tokens can be priced at the first choice's rates.
+             * @default false
+             */
+            same_model: boolean;
         };
         /**
          * SandboxCredentialPublic
@@ -24777,13 +25251,23 @@ export interface components {
         };
         /**
          * SearchToolsResponse
-         * @description Every search instance ``POST /api/v1/search`` can name, or every fetch instance, by where it came from.
+         * @description A page of stored instances and all config instances for the requested kind.
          */
         SearchToolsResponse: {
             /** Config */
             config: components["schemas"]["ConfigSearchToolSchema"][];
+            /**
+             * Has More
+             * @description Whether more stored instances follow this page.
+             */
+            has_more: boolean;
             /** Stored */
             stored: components["schemas"]["ListedSearchToolSchema"][];
+            /**
+             * Stored Total
+             * @description Total number of stored instances of the requested kind.
+             */
+            stored_total: number;
         };
         /**
          * SelectorIndexResponse
@@ -24834,6 +25318,39 @@ export interface components {
             reason?: string | null;
             /** Transport */
             transport: string;
+        };
+        /**
+         * SessionErrorsPublic
+         * @description The failures of one kind a session holds, those another attempt recovered in groups of their own.
+         */
+        SessionErrorsPublic: {
+            /**
+             * Count
+             * @description How many failures of this kind, each request counted once.
+             */
+            count: number;
+            /** Error Class */
+            error_class: string | null;
+            /**
+             * Error Code
+             * @description The `Otari-Error-Code` the failures carried, where recorded.
+             */
+            error_code: string | null;
+            /**
+             * Error Reason
+             * @description The `Otari-Error-Reason` narrowing `error_code`, where recorded.
+             */
+            error_reason: string | null;
+            /**
+             * Kind
+             * @description The kind of span that failed, such as `llm`, `guardrail` or `tool`.
+             */
+            kind: string;
+            /**
+             * Recovered
+             * @description Whether a fallback answered and the gateway recorded successful request completion.
+             */
+            recovered: boolean;
         };
         /**
          * SessionModelPublic
@@ -25082,6 +25599,16 @@ export interface components {
             /** Error Class */
             error_class: string | null;
             /**
+             * Error Code
+             * @description The ``Otari-Error-Code`` a gateway LLM call failed with, where one was recorded.
+             */
+            error_code?: string | null;
+            /**
+             * Error Reason
+             * @description The ``Otari-Error-Reason`` that narrows ``error_code``, such as why funds were insufficient.
+             */
+            error_reason?: string | null;
+            /**
              * Input Tokens
              * @description The whole prompt, cached tokens included.
              */
@@ -25113,9 +25640,10 @@ export interface components {
             otel_trace_id: string | null;
             /**
              * Outcome
+             * @description ``cancelled`` is a request the client stopped waiting for; it is not counted as an error.
              * @enum {string}
              */
-            outcome: "ok" | "error" | "unknown" | "blocked";
+            outcome: "ok" | "error" | "unknown" | "blocked" | "cancelled";
             /** Output Tokens */
             output_tokens: number | null;
             /** Parent Span Id */
@@ -26106,6 +26634,17 @@ export interface components {
              */
             error_count: number;
             /**
+             * Errors
+             * @description The session's failures by kind, at most twelve: those that fail the session first, then those another attempt recovered, each the most frequent first. A failed request counts once, by the span inside it that failed.
+             */
+            errors?: components["schemas"]["SessionErrorsPublic"][];
+            /**
+             * Fallback Count
+             * @description Requests a later choice served, after the first choice failed, at a higher or uncomparable price.
+             * @default 0
+             */
+            fallback_count: number;
+            /**
              * Harness
              * @description The agent or client that sent the requests, from its User-Agent.
              */
@@ -26127,11 +26666,29 @@ export interface components {
             /** Output Tokens */
             output_tokens: number;
             /**
+             * Pinned Count
+             * @description Requests the session's earlier provider served instead of the first choice, at a higher or uncomparable price.
+             * @default 0
+             */
+            pinned_count: number;
+            /**
              * Private
              * @description Whether any of its model requests was served inside an attested enclave, encrypted by the client.
              * @default false
              */
             private: boolean;
+            /**
+             * Routed Count
+             * @description Requests the ranker sent past the first choice with no failure, at a higher or uncomparable price.
+             * @default 0
+             */
+            routed_count: number;
+            /**
+             * Routing Extra Cost
+             * @description USD those requests cost over the first choice's rates for the same model, where both are priced.
+             * @default 0
+             */
+            routing_extra_cost: number;
             /**
              * Session Source
              * @description What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).
@@ -26152,6 +26709,12 @@ export interface components {
             step_count: number;
             /** Trace Id */
             trace_id: string;
+            /**
+             * Unpriced Count
+             * @description Served gateway model requests omitted from cost for lack of a price.
+             * @default 0
+             */
+            unpriced_count: number;
             /** User Id */
             user_id: string | null;
             /**
@@ -26205,6 +26768,12 @@ export interface components {
              */
             error_count: number;
             /**
+             * Fallback Count
+             * @description Requests a later choice served, after the first choice failed, at a higher or uncomparable price.
+             * @default 0
+             */
+            fallback_count: number;
+            /**
              * Harness
              * @description The agent or client that sent the requests, from its User-Agent.
              */
@@ -26221,11 +26790,29 @@ export interface components {
             /** Output Tokens */
             output_tokens: number;
             /**
+             * Pinned Count
+             * @description Requests the session's earlier provider served instead of the first choice, at a higher or uncomparable price.
+             * @default 0
+             */
+            pinned_count: number;
+            /**
              * Private
              * @description Whether any of its model requests was served inside an attested enclave, encrypted by the client.
              * @default false
              */
             private: boolean;
+            /**
+             * Routed Count
+             * @description Requests the ranker sent past the first choice with no failure, at a higher or uncomparable price.
+             * @default 0
+             */
+            routed_count: number;
+            /**
+             * Routing Extra Cost
+             * @description USD those requests cost over the first choice's rates for the same model, where both are priced.
+             * @default 0
+             */
+            routing_extra_cost: number;
             /**
              * Session Source
              * @description What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).
@@ -26246,6 +26833,12 @@ export interface components {
             step_count: number;
             /** Trace Id */
             trace_id: string;
+            /**
+             * Unpriced Count
+             * @description Served gateway model requests omitted from cost for lack of a price.
+             * @default 0
+             */
+            unpriced_count: number;
             /** User Id */
             user_id: string | null;
             /**
@@ -26901,8 +27494,14 @@ export interface components {
             enclave_attestation?: components["schemas"]["EnclaveAttestationRecord"] | null;
             /** Endpoint */
             endpoint: string;
+            /** Error Code */
+            error_code?: string | null;
             /** Error Message */
             error_message: string | null;
+            /** Error Reason */
+            error_reason?: string | null;
+            /** First Choice Cost */
+            first_choice_cost?: number | null;
             /** Id */
             id: string;
             /** Latency Ms */
@@ -26933,6 +27532,8 @@ export interface components {
             residency_audit?: {
                 [key: string]: unknown;
             } | null;
+            /** Routing Move */
+            routing_move?: ("fallback" | "pinned" | "routed") | null;
             routing_plan?: components["schemas"]["RoutingPlanRecord"] | null;
             /** Selection Reason */
             selection_reason?: string | null;
@@ -27823,6 +28424,16 @@ export interface components {
              * @description Who in the workspace reaches the store: private, only keys of the user who created it; workspace, every key of the workspace that holds the vector store scopes. Only the store's creator may change it.
              */
             visibility?: ("private" | "workspace") | null;
+        };
+        /** VendorFilterOption */
+        VendorFilterOption: {
+            /** Model Count */
+            model_count: number;
+            /**
+             * Name
+             * @description The maker as the catalog names it, which is what a maker list stores.
+             */
+            name: string;
         };
         /** VerifyEmailRequest */
         VerifyEmailRequest: {
@@ -28919,6 +29530,75 @@ export interface components {
             /** Data */
             data: components["schemas"]["WorkspaceMemberPublic"][];
         };
+        /** WorkspaceProviderFiltersPublic */
+        WorkspaceProviderFiltersPublic: {
+            /**
+             * Allowed Providers
+             * @description Null allows every provider.
+             */
+            allowed_providers?: string[] | null;
+            /**
+             * Allowed Vendors
+             * @description Null allows every model maker.
+             */
+            allowed_vendors?: string[] | null;
+            /**
+             * Blocked Hosted Providers
+             * @description Hosted providers the provider lists keep from the workspace, by name, with the level that does: the organization's wherever both do.
+             */
+            blocked_hosted_providers: {
+                [key: string]: "organization" | "workspace";
+            };
+            /**
+             * Blocked Keys
+             * @description Organization provider keys the provider lists keep from the workspace, by key id, as above.
+             */
+            blocked_keys: {
+                [key: string]: "organization" | "workspace";
+            };
+            /** Blocked Providers */
+            blocked_providers?: string[];
+            /** Blocked Vendors */
+            blocked_vendors?: string[];
+            /** @description The organization's lists, which apply to the workspace and cannot be changed here. */
+            organization: components["schemas"]["ProviderFilterLists"];
+            /**
+             * Version
+             * @description Identifies the workspace and its saved list values.
+             */
+            version: string;
+        };
+        /**
+         * WorkspaceProviderFiltersRequest
+         * @description What one workspace allows and blocks, inside what its organization allows.
+         */
+        WorkspaceProviderFiltersRequest: {
+            /**
+             * Allowed Providers
+             * @description Only these providers serve requests here, whichever source pays: a hosted provider by its name, with a region folded to its provider, and an organization key by its provider type. A provider added later stays off until it is listed. Null or empty allows every provider; omitting the field keeps the stored list.
+             */
+            allowed_providers?: string[] | null;
+            /**
+             * Allowed Vendors
+             * @description Only models these makers built are served here, on any provider: the catalog's `vendor`. Null or empty allows every maker; omitting the field keeps the stored list.
+             */
+            allowed_vendors?: string[] | null;
+            /**
+             * Blocked Providers
+             * @description These providers never serve requests here, including through the organization's own keys. Null or empty blocks none; omitting the field keeps the stored list. A name may not be on both lists.
+             */
+            blocked_providers?: string[] | null;
+            /**
+             * Blocked Vendors
+             * @description Models these makers built are never served here, on any provider. Null or empty blocks none; omitting the field keeps the stored list.
+             */
+            blocked_vendors?: string[] | null;
+            /**
+             * Expected Version
+             * @description Version of the owner and lists being edited. A stale version returns 409.
+             */
+            expected_version?: string | null;
+        };
         /**
          * WorkspaceProviderKeyOverridePublic
          * @description The effective view for one workspace+key: raw override flags plus the resolution.
@@ -29311,6 +29991,98 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeploymentAdminAccessPublic"];
+                };
+            };
+        };
+    };
+    "audit-list_deployment_audit_events": {
+        parameters: {
+            query?: {
+                /** @description Only changes in this organization. */
+                organization_id?: string | null;
+                /** @description Events per page. */
+                limit?: number;
+                /** @description Only changes in this workspace. */
+                workspace_id?: string | null;
+                /** @description Only changes to this kind of row, such as 'api_keys'. */
+                resource_type?: string | null;
+                /** @description Only changes to this row. */
+                resource_id?: string | null;
+                /** @description Only changes this person made. */
+                actor_user_id?: string | null;
+                /** @description Only changes at or after this time. */
+                since?: string | null;
+                /** @description Only changes before this time. */
+                until?: string | null;
+                /** @description The previous page's next_cursor. */
+                cursor?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventListPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "audit-export_deployment_audit_events": {
+        parameters: {
+            query?: {
+                /** @description Only changes in this organization. */
+                organization_id?: string | null;
+                /** @description Only changes in this workspace. */
+                workspace_id?: string | null;
+                /** @description Only changes to this kind of row, such as 'api_keys'. */
+                resource_type?: string | null;
+                /** @description Only changes to this row. */
+                resource_id?: string | null;
+                /** @description Only changes this person made. */
+                actor_user_id?: string | null;
+                /** @description Only changes at or after this time. */
+                since?: string | null;
+                /** @description Only changes before this time. */
+                until?: string | null;
+                /** @description The previous page's next_cursor. */
+                cursor?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -31765,6 +32537,8 @@ export interface operations {
                 search?: string | null;
                 /** @description For a signed-in caller, list only what a request billed to this workspace may call, with its own disabled keys and model lists applied. A workspace the caller cannot see answers 404. Ignored for an API key, which already names its workspace. */
                 workspace_id?: string | null;
+                /** @description With `workspace_id`, `hidden` lists instead only the models the workspace's provider and model maker filters hide: those no provider it allows serves. Their prices are every provider's. */
+                provider_filters?: "apply" | "hidden";
                 /** @description Number of matching models to skip. */
                 skip?: number;
                 /** @description Maximum number of models to return. */
@@ -31829,6 +32603,8 @@ export interface operations {
             query?: {
                 /** @description For a signed-in caller, only the offerings a request billed to this workspace may call. */
                 workspace_id?: string | null;
+                /** @description Include blocked offerings to explain organization policy. They cannot serve requests. */
+                include_filtered?: boolean;
                 /** @description Fill each offering's `speed_7d`, for a caller that reads usage. */
                 include_speed?: boolean;
             };
@@ -31847,6 +32623,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogModelDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "catalog-preview_provider_filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderFilterPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderFilterPreview"];
                 };
             };
             /** @description Validation Error */
@@ -36188,6 +36997,94 @@ export interface operations {
             };
         };
     };
+    "audit-list_organization_audit_events": {
+        parameters: {
+            query?: {
+                /** @description Events per page. */
+                limit?: number;
+                /** @description Only changes in this workspace. */
+                workspace_id?: string | null;
+                /** @description Only changes to this kind of row, such as 'api_keys'. */
+                resource_type?: string | null;
+                /** @description Only changes to this row. */
+                resource_id?: string | null;
+                /** @description Only changes this person made. */
+                actor_user_id?: string | null;
+                /** @description Only changes at or after this time. */
+                since?: string | null;
+                /** @description Only changes before this time. */
+                until?: string | null;
+                /** @description The previous page's next_cursor. */
+                cursor?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventListPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "audit-export_organization_audit_events": {
+        parameters: {
+            query?: {
+                /** @description Only changes in this workspace. */
+                workspace_id?: string | null;
+                /** @description Only changes to this kind of row, such as 'api_keys'. */
+                resource_type?: string | null;
+                /** @description Only changes to this row. */
+                resource_id?: string | null;
+                /** @description Only changes this person made. */
+                actor_user_id?: string | null;
+                /** @description Only changes at or after this time. */
+                since?: string | null;
+                /** @description Only changes before this time. */
+                until?: string | null;
+                /** @description The previous page's next_cursor. */
+                cursor?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "routing-list_automatic_fallbacks": {
         parameters: {
             query?: {
@@ -38354,6 +39251,59 @@ export interface operations {
             };
         };
     };
+    "organization-provider-filters-get_organization_provider_filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationProviderFiltersPublic"];
+                };
+            };
+        };
+    };
+    "organization-provider-filters-set_organization_provider_filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationProviderFiltersRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationProviderFiltersPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "provider-keys-list_org_provider_keys": {
         parameters: {
             query?: {
@@ -39562,7 +40512,7 @@ export interface operations {
                 skip?: number;
                 limit?: number;
                 /** @description What to order by. Latency runs from a session's start to its last activity. */
-                sort?: "last_activity" | "latency" | "tokens" | "cost" | "errors";
+                sort?: "last_activity" | "latency" | "tokens" | "cost" | "errors" | "spans";
                 /** @description The direction of `sort`. */
                 order?: "asc" | "desc";
                 /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
@@ -42557,6 +43507,10 @@ export interface operations {
             query?: {
                 /** @description Which instances to list: 'search' (the default) or 'fetch'. */
                 kind?: "search" | "fetch";
+                /** @description Number of stored tools to skip */
+                skip?: number;
+                /** @description Maximum number of stored tools per page */
+                limit?: number;
             };
             header?: never;
             path?: never;
@@ -43477,7 +44431,7 @@ export interface operations {
                 skip?: number;
                 limit?: number;
                 /** @description What to order by. Latency runs from a session's start to its last activity. */
-                sort?: "last_activity" | "latency" | "tokens" | "cost" | "errors";
+                sort?: "last_activity" | "latency" | "tokens" | "cost" | "errors" | "spans";
                 /** @description The direction of `sort`. */
                 order?: "asc" | "desc";
                 /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
@@ -44658,13 +45612,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description The vector database could not be reached or did not confirm the delete. Otari kept its records and could not confirm what the database did. */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
         };
     };
     "vector-stores-list_vector_store_files": {
@@ -44841,13 +45788,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
-            };
-            /** @description The vector database could not be reached or did not confirm the removal. Otari kept its records and could not confirm what the database did. */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
         };
     };
@@ -47131,6 +48071,72 @@ export interface operations {
             };
         };
     };
+    "workspace-hosted-providers-get_workspace_provider_filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceProviderFiltersPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "workspace-hosted-providers-set_workspace_provider_filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceProviderFiltersRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceProviderFiltersPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "provider-keys-list_workspace_provider_keys": {
         parameters: {
             query?: never;
@@ -47698,13 +48704,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
-            };
-            /** @description The vector database could not be reached or did not confirm the delete. Otari kept its records and could not confirm what the database did. */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
         };
     };

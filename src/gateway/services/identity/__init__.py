@@ -9,6 +9,7 @@ from gateway.services.identity._deployment_user_service import (
     DeploymentUserService,
 )
 from gateway.services.identity._oauth_apps import OAuthAppService
+from gateway.services.identity._people import IdentityPeople
 from gateway.services.identity._personal_access_tokens import PersonalAccessTokenService
 from gateway.services.identity._service import EmailBlock, IdentityService, PasswordLink, SignIn, SignInListener
 from gateway.services.identity._sign_in_notices import SignInChange, SignInChangeDetails, SignInNotices
@@ -24,6 +25,7 @@ __all__ = [
     "EmailBlocklist",
     "SelfServiceKeyDeactivationListener",
     "OAuthAppService",
+    "IdentityPeople",
     "IdentityService",
     "KeyOwnerBlocklist",
     "OIDCConnectionService",
