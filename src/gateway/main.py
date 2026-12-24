@@ -91,6 +91,7 @@ from gateway.core.error_codes import (
     error_headers,
 )
 from gateway.core.feature import CoreFeature, Worker
+from gateway.core.heap import keep_heap_settled
 from gateway.core.unit_of_work import create_unit_of_work, create_unit_of_work_with_session
 from gateway.dashboard import (
     DASHBOARD_PACKAGE_PATH,
@@ -119,7 +120,6 @@ from gateway.services.bootstrap_service import bootstrap_first_api_key
 from gateway.services.budgets import run_reservation_sweeper
 from gateway.services.catalog import (
     load_served_models_at_startup,
-    reset_selector_index,
     reset_served_models,
     run_served_model_refresher,
 )
@@ -220,7 +220,7 @@ from gateway.services.secret_box import (
     use_local_secret_key,
     validate_secret_key,
 )
-from gateway.services.selector_index_service import run_selector_index_refresher
+from gateway.services.selector_index_service import forget_selector_index, run_selector_index_refresher
 from gateway.services.tenancy.org_provider_key_service import (
     load_org_provider_keys_at_startup,
     reset_org_provider_cache,
@@ -666,7 +666,7 @@ _LIFESPAN_WORKERS: tuple[_LifespanWorker, ...] = (
         lambda config, container: run_selector_index_refresher(
             config, lambda session, uow: container.resolve(ModelProviderPort, session, uow=uow)
         ),
-        reset_selector_index,
+        forget_selector_index,
     ),
     # Not a cache reload: this returns leaked budget holds, so a user whose single request leaked
     # does not hold against their budget forever.
@@ -1102,6 +1102,25 @@ async def _use_local_secret_key(config: GatewayConfig) -> None:
     use_local_secret_key(key_file, may_generate=key_file.exists() or not await holds_encrypted_secrets())
 
 
+class _GatewayApp(FastAPI):
+    def setup(self) -> None:
+        self._openapi_body: tuple[dict[str, Any], str, bytes] | None = None
+        if self.openapi_url:
+            # Before FastAPI's own route for it, which encodes the whole schema again on every read.
+            self.add_route(self.openapi_url, self._serve_openapi, include_in_schema=False)
+        super().setup()
+
+    async def _serve_openapi(self, request: Request) -> Response:
+        root_path = request.scope.get("root_path", "").rstrip("/") if self.root_path_in_servers else ""
+        schema = self.openapi()
+        if (last := self._openapi_body) is None or last[0] is not schema or last[1] != root_path:
+            served = schema
+            if root_path and root_path not in {server.get("url") for server in schema.get("servers", [])}:
+                served = {**schema, "servers": [{"url": root_path}, *schema.get("servers", [])]}
+            last = self._openapi_body = (schema, root_path, bytes(JSONResponse(served).body))
+        return Response(last[2], media_type="application/json")
+
+
 def _create_lifespan(*, worker_only: bool = False) -> Callable[[FastAPI], Any]:
 
     @asynccontextmanager
@@ -1264,6 +1283,7 @@ def _create_lifespan(*, worker_only: bool = False) -> Callable[[FastAPI], Any]:
         trace_writer: TraceWriter | None = None
         trace_writer_started = False
         content_check: asyncio.Task[None] | None = None
+        heap: asyncio.Task[None] | None = None
         app_workers: list[tuple[asyncio.Task[None], _LifespanWorker]] = []
         mcp_serving = AsyncExitStack()
         try:
@@ -1287,6 +1307,7 @@ def _create_lifespan(*, worker_only: bool = False) -> Callable[[FastAPI], Any]:
                 await trace_writer.start()
                 trace_writer_started = True
                 app.state.trace_writer = trace_writer
+            app.state.serves_api = not worker_only
             # After the writers, which a worker acting as a request to the app records its calls through.
             app_workers = _start_lifespan_workers(config, container, app, in_app=True)
             app.state.app_worker_tasks = [task for task, _worker in app_workers]
@@ -1305,8 +1326,11 @@ def _create_lifespan(*, worker_only: bool = False) -> Callable[[FastAPI], Any]:
                     *startup_notice(config, __version__, generated_master_key),
                     level=logging.INFO if generated_master_key is None else logging.CRITICAL,
                 )
+            heap = asyncio.create_task(keep_heap_settled())
             yield
         finally:
+            if heap is not None:
+                await _stop_refreshers([(heap, "heap")])
             for task in app.state.app_worker_tasks:
                 task.remove_done_callback(ingestion_ended)
             # Started last, so stopped first, while the writers they record through still run.
@@ -1439,7 +1463,7 @@ def create_app(config: GatewayConfig, *, worker_only: bool = False) -> FastAPI:
     register_builtin_fetcher()
 
     serves_docs = config.enable_docs and not worker_only
-    app = FastAPI(
+    app = _GatewayApp(
         title="otari",
         description="Otari, an OpenAI-compatible AI gateway with API key management",
         version=__version__,
