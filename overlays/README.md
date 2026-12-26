@@ -223,7 +223,7 @@ the response's `applied` says which happened. Every decision is kept in
 `/account` returns the status, balance, held, available and floor; the service
 token and master key also see the suspension reason and when the status took
 effect, whether purchases are allowed (`purchases_allowed`), plus `free_credit` (the unexpired lots with their `id`, `scope`,
-`remaining`, `expires_at` and `source_ref`, and their total `balance`),
+`amount` (the original grant), `remaining`, `expires_at` and `source_ref`, and their total `balance`),
 `ever_used_paid_model` and `categories_used`. `/me/account` adds a
 `free_credit` total when the organization has any. Both summaries carry
 `nearest_expiry`, the soonest date any lot expires, and `nearest_expiry_amount`,

@@ -1034,6 +1034,19 @@ async def test_a_lot_is_found_through_the_account_and_expired(db: AsyncSession) 
     assert result["written_off"] == "5.000000"
 
 
+@pytest.mark.asyncio
+async def test_account_lot_lists_the_original_grant_beside_remaining(db: AsyncSession) -> None:
+    """A partly drawn lot reports what was granted and what is left, as separate fields."""
+    org_id, org = await _org(db)
+    lot = await _lot(db, org, "5", expires_at=datetime.now(UTC) + timedelta(days=30))
+    lot.remaining = _money(Decimal("1"))
+    await db.flush()
+    account = await get_account(BillingReader(org_id, True), db, _settings())
+    [listed] = account["free_credit"]["lots"]
+    assert listed["amount"] == "5.000000"
+    assert listed["remaining"] == "1.000000"
+
+
 # PostgreSQL concurrency: the lot spend-down rests on row locks SQLite cannot run,
 # so these pin on real locks what every other lot test can only assume.
 

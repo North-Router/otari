@@ -681,6 +681,7 @@ async def _free_credit(db: AsyncSession, org_id: uuid.UUID, now: datetime) -> di
             {
                 "id": str(lot.id),
                 "scope": lot.scope,
+                "amount": str(_money(lot.amount)),
                 "remaining": str(_money(lot.remaining)),
                 "expires_at": _utc(lot.expires_at).isoformat() if lot.expires_at is not None else None,
                 "source_ref": lot.source_ref,
