@@ -201,7 +201,12 @@ def _patch_scaffold(monkeypatch: pytest.MonkeyPatch, refund: Callable[..., Await
     async def organization(*_args: object, **_kwargs: object) -> uuid.UUID:
         return uuid.uuid4()
 
+    async def floor(*_args: object, **_kwargs: object) -> None:
+        return None
+
     patches: dict[str, Any] = {
+        # The stub session cannot answer the residency-floor read the scaffold now makes.
+        "OrganizationRepository": lambda _db: SimpleNamespace(get_residency_floor=floor),
         "refund_reservation": refund,
         "reserve_budget": reserve,
         "resolve_workspace_id": workspace,

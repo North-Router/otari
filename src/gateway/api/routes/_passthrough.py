@@ -52,11 +52,13 @@ from gateway.api.routes._pipeline import (
     request_started,
     throttle_early_rejection,
 )
+from gateway.api.routes._pipeline_types import _residency_audit
 from gateway.core.config import END_USER_BUDGET_HEADER, REQUEST_ID_HEADER, GatewayConfig
 from gateway.core.database import DATABASE_ERRORS, describe_database_error, release_session
 from gateway.core.error_codes import (
     INSUFFICIENT_FUNDS,
     INVALID_MODEL,
+    INVALID_REQUEST,
     MODEL_NOT_ALLOWED,
     PRICING_REQUIRED,
     PROVIDER_CREDENTIAL_REJECTED,
@@ -74,6 +76,7 @@ from gateway.core.error_details import ProviderDetail
 from gateway.core.metered_pricing import BillableUsage, billable_usage, price_billable_usage
 from gateway.core.provider_params import SENSITIVE_PARAM_FIELDS
 from gateway.core.run_to_completion import run_to_completion
+from gateway.core.unit_of_work import create_unit_of_work_with_session
 from gateway.exceptions import TenancyError
 from gateway.exceptions.budget_exceptions import EndUserBudgetWithoutEndUserError
 from gateway.inflight import track_request
@@ -85,6 +88,7 @@ from gateway.models.usage import DECISIONS_ENDPOINT, UsageLog
 from gateway.ports.billing_port import FUNDS_CHECK_UNAVAILABLE_DETAIL, NO_TOOLS, BillingPort, InsufficientFundsError
 from gateway.ports.model_provider_port import HostedAccessDeniedError, ModelProviderPort
 from gateway.rate_limit import RateLimitInfo, check_rate_limit, open_rate_limit_grant, rate_limit_headers
+from gateway.repositories.tenancy import OrganizationRepository
 from gateway.schemas.inference import DecisionRequest, DecisionResponse
 from gateway.services.api_keys import (
     API_KEY_NO_USER_DETAIL,
@@ -168,6 +172,7 @@ from gateway.services.providers import (
     serve_on_hosted_provider,
     unpriced_model_refusal,
 )
+from gateway.services.sovereignty import SovereigntyMap, SovereigntyService
 from gateway.services.upstream_redaction import PASSTHROUGH_PROVIDER_ERROR_DETAIL, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
@@ -404,6 +409,7 @@ async def run_passthrough(
     rate_limit_checked: bool = False,
     within_request: str | None = None,
     capability: EndpointCapability | None = None,
+    residency: str | None = None,
 ) -> PassthroughOutcome[ResultT]:
     """Run the shared pass-through scaffold around a single provider call.
 
@@ -493,6 +499,11 @@ async def run_passthrough(
         capability: The endpoint capability a serving provider must support. A
             catalog id lands on an offering that has it, and a provider without
             it is refused with 400 before pricing or funds are checked.
+        residency: The request's residency bar (``domestic``, ``sovereign``,
+            ``sovereign_model``). Folded with the organization's residency
+            floor: the resolved offering must carry an attestation at the
+            binding level or the call is refused 403, refunded. An unknown bar
+            is refused 400 ``invalid_request``.
 
     Returns:
         The provider result plus the resolved selector and rate-limit headers.
@@ -579,6 +590,29 @@ async def run_passthrough(
             error_code=error_code,
             error_reason=error_reason,
         )
+
+    # The floor and its attestations are read before anything is reserved, so a refusal here leaves
+    # no hold behind.
+    required_level = 1
+    residency_source = "none"
+    sovereignty = SovereigntyMap()
+    try:
+        org_floor = await OrganizationRepository(db).get_residency_floor(organization_id)
+        required_level, residency_source = SovereigntyService.combine_bars(residency, org_floor)
+    except ValueError as exc:
+        detail = str(exc)
+        await _log_rejection(detail, row_model=model, row_provider=None, status_code=400, error_code=INVALID_REQUEST)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=detail, headers=error_headers(INVALID_REQUEST)
+        ) from exc
+    if required_level > 1:
+        # A route may not construct a unit of work over the request's session, so the attestation
+        # read gets its own; releasing this one first keeps the two checkouts from overlapping.
+        # Nothing is held yet, so a failed release has nothing to lose.
+        await release_session(db)
+        async with create_unit_of_work_with_session() as (_attestation_session, uow):
+            attestation_rows = await SovereigntyService.attestations(uow, organization_id=organization_id)
+        sovereignty = SovereigntyService.map_for(config, attestation_rows)
 
     async def _reserve(estimated_cost: Decimal, *, row_model: str, row_provider: str | None) -> ReservationHandle:
         """``usage_logs.user_id`` is a foreign key to ``users``, so an unknown user's 404 is left
@@ -1084,6 +1118,11 @@ async def run_passthrough(
                 refused.fields = body_fields_of(exc)
                 raise refused from exc
 
+    allowed, _ = SovereigntyService.is_enough(sovereignty, resolved.instance, resolved.model, required_level)
+    if not allowed:
+        detail = SovereigntyService.refusal_detail(residency, required_level, residency_source)
+        raise await _refuse(reservation, resolved, status.HTTP_403_FORBIDDEN, detail)
+
     refused_model = refuse_model(resolved) if refuse_model is not None else None
     if refused_model is not None:
         raise await _refuse(
@@ -1185,6 +1224,10 @@ async def run_passthrough(
             counts_toward_budget=not budget_exempt,
             deployment_paid=deployment_charge is not None,
             request_group_id=request_id,
+            # The helper stamps nothing unless a bar or floor was in force.
+            residency_audit=_residency_audit(
+                residency, residency_source, sovereignty, resolved.instance, resolved.model
+            ),
             **outcome,
         )
 
