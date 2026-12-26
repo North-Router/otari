@@ -8718,7 +8718,7 @@
         "type": "object"
       },
       "DeploymentOrganizationsPublic": {
-        "description": "One page of the deployment's organizations, oldest first; count is the deployment total.",
+        "description": "One page of the deployment's organizations, oldest first.\n\n``count`` is every organization matching the request's ``search``, or the\ndeployment total without one, never the page size.",
         "properties": {
           "count": {
             "title": "Count",
@@ -41373,7 +41373,7 @@
     },
     "/api/v1/admin/organizations": {
       "get": {
-        "description": "List this deployment's organizations, oldest first, with their member, workspace and key counts.\n\nDeployment-wide, so it is not the caller's own memberships that\n``GET /api/v1/organizations/me/memberships`` lists: every organization\nappears, including one the caller does not belong to and one with no usage.\n``member_count`` counts active memberships, ``workspace_count`` every\nworkspace, and ``key_count`` every key in its workspaces in any state.\n``count`` is every organization on the deployment, not the page size.\nRefused with 404 to anyone who is not a deployment operator.",
+        "description": "List this deployment's organizations, oldest first, with their member, workspace and key counts.\n\nDeployment-wide, so it is not the caller's own memberships that\n``GET /api/v1/organizations/me/memberships`` lists: without ``search`` every\norganization appears, including one the caller does not belong to and one\nwith no usage.\n``member_count`` counts active memberships, ``workspace_count`` every\nworkspace, and ``key_count`` every key in its workspaces in any state.\n``search`` narrows the page and the count together, and ``count`` is every\norganization matching it, not the page size.\nRefused with 404 to anyone who is not a deployment operator.",
         "operationId": "admin-list_deployment_organizations",
         "parameters": [
           {
@@ -41401,6 +41401,25 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Narrow to organizations whose name or slug contains this text, case-insensitively.",
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to organizations whose name or slug contains this text, case-insensitively.",
+              "title": "Search"
             }
           }
         ],
