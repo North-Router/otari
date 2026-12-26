@@ -340,9 +340,7 @@ async def test_search_matches_a_name_case_insensitively(session: AsyncSession) -
 
 @pytest.mark.asyncio
 async def test_search_matches_a_slug(session: AsyncSession) -> None:
-    """The slug deliberately shares no letters with any name, so only the slug
-    comparison can answer.
-    """
+    """No name contains the term, so only the slug comparison can answer."""
     session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Gamma", "zeta-9")])
     await session.commit()
 

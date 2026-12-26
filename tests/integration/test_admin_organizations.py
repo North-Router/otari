@@ -199,7 +199,7 @@ def test_an_operator_searches_by_name_or_slug_and_the_count_narrows_with_the_pag
 ) -> None:
     """A dedicated organization whose mixed-case name and unrelated slug each
     answer a different search: ``MIXED`` can only match the NAME case-insensitively
-    (the slug holds no such letters), and ``ZETA`` can only match the SLUG. Each
+    (the slug does not contain it), and ``ZETA`` can only match the SLUG. Each
     narrows the page to the one organization and the count with it.
     """
     session = db_session_factory()

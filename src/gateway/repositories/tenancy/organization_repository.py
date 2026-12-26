@@ -25,9 +25,7 @@ def organization_matches_search(term: str) -> ColumnElement[bool]:
 
 
 def _search_filters(search: str | None) -> list[ColumnElement[bool]]:
-    """The one place the search predicate is built, so ``list_all`` and ``count_all``
-    cannot drift apart and answer the page and the count with different filters.
-    """
+    """No filter for a missing or whitespace-only term."""
     return [organization_matches_search(term)] if (term := (search or "").strip()) else []
 
 
