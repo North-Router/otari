@@ -36,6 +36,13 @@ async def list_deployment_organizations(
     organizations: OrganizationServiceDep,
     skip: Annotated[int, Query(ge=0, description="Number of records to skip")] = 0,
     limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of records to return")] = 100,
+    search: Annotated[
+        str | None,
+        Query(
+            max_length=200,
+            description="Narrow to organizations whose name or slug contains this text, case-insensitively.",
+        ),
+    ] = None,
 ) -> DeploymentOrganizationsPublic:
     """List this deployment's organizations, oldest first, with their member, workspace and key counts.
 
@@ -44,7 +51,8 @@ async def list_deployment_organizations(
     appears, including one the caller does not belong to and one with no usage.
     ``member_count`` counts active memberships, ``workspace_count`` every
     workspace, and ``key_count`` every key in its workspaces in any state.
-    ``count`` is every organization on the deployment, not the page size.
+    ``search`` narrows the page and the count together, and ``count`` is every
+    organization matching it, not the page size.
     Refused with 404 to anyone who is not a deployment operator.
     """
-    return await organizations.list_all_organizations_with_counts(skip=skip, limit=limit)
+    return await organizations.list_all_organizations_with_counts(skip=skip, limit=limit, search=search)

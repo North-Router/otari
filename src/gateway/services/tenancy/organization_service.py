@@ -497,17 +497,18 @@ class OrganizationService:
         return identity.email is not None and await self.is_invited_anywhere(identity.email)
 
     async def list_all_organizations_with_counts(
-        self, *, skip: int = 0, limit: int = 100
+        self, *, skip: int = 0, limit: int = 100, search: str | None = None
     ) -> DeploymentOrganizationsPublic:
         """List one page of organizations on the deployment, oldest first, with member, workspace and key counts.
 
         Deployment-wide and unscoped, so only an operator surface may call it.
-        ``count`` is every organization on the deployment, not the page size.
+        ``search`` narrows the page and the count together. ``count`` is every
+        organization matching it, not the page size.
         Each count is one grouped query scoped to the page, so a request costs
         five queries whatever the number of organizations on the page.
         """
-        organizations = await self.organizations.list_all(skip=skip, limit=limit)
-        total = await self.organizations.count_all()
+        organizations = await self.organizations.list_all(skip=skip, limit=limit, search=search)
+        total = await self.organizations.count_all(search=search)
         page_ids = [organization.id for organization in organizations]
         members = await self.members.count_active_by_organization(page_ids)
         workspaces = await self.workspace_rows.count_by_organization(page_ids)

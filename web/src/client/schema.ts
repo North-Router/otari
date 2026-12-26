@@ -140,7 +140,8 @@ export interface paths {
          *     appears, including one the caller does not belong to and one with no usage.
          *     ``member_count`` counts active memberships, ``workspace_count`` every
          *     workspace, and ``key_count`` every key in its workspaces in any state.
-         *     ``count`` is every organization on the deployment, not the page size.
+         *     ``search`` narrows the page and the count together, and ``count`` is every
+         *     organization matching it, not the page size.
          *     Refused with 404 to anyone who is not a deployment operator.
          */
         get: operations["admin-list_deployment_organizations"];
@@ -30190,6 +30191,8 @@ export interface operations {
                 skip?: number;
                 /** @description Maximum number of records to return */
                 limit?: number;
+                /** @description Narrow to organizations whose name or slug contains this text, case-insensitively. */
+                search?: string | null;
             };
             header?: never;
             path?: never;

@@ -187,3 +187,32 @@ def test_the_tenant_organization_list_still_lists_only_the_callers_own(client: T
     assert code == status.HTTP_200_OK, body
     assert isinstance(body, dict)
     assert [row["organization"]["id"] for row in body["data"]] == [str(world.beta)]
+
+
+# =============================================================================
+# Search: the page and the count narrow together
+# =============================================================================
+
+
+def test_an_operator_searches_by_name_or_slug_and_the_count_narrows_with_the_page(
+    client: TestClient, world: _World
+) -> None:
+    """The world holds Alpha, Beta, Gamma and the provisioned default; a term
+    matching one narrows the page to it and the count with it.
+    """
+    client.cookies.set(SESSION_COOKIE_NAME, world.operator_cookie)
+    try:
+        by_name = client.get(_PATH, params={"search": "ALPHA"})
+        by_slug = client.get(_PATH, params={"search": "gamma"})
+    finally:
+        client.cookies.clear()
+
+    assert by_name.status_code == status.HTTP_200_OK, by_name.text
+    body = by_name.json()
+    assert body["count"] == 1
+    assert [row["id"] for row in body["data"]] == [str(world.alpha)]
+
+    assert by_slug.status_code == status.HTTP_200_OK, by_slug.text
+    slug_body = by_slug.json()
+    assert slug_body["count"] == 1
+    assert [row["id"] for row in slug_body["data"]] == [str(world.gamma)]

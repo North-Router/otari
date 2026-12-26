@@ -3,16 +3,25 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
-from gateway.core.sql import dialect_name
+from gateway.core.sql import LIKE_ESCAPE, contains_pattern, dialect_name
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.models.tenancy import Organization, OrganizationCreate, OrganizationUpdate
 from gateway.repositories.base_repository import BaseRepository
 
 DELETED_ORGANIZATION_NAME = "Deleted organization"
+
+
+def organization_matches_search(term: str) -> ColumnElement[bool]:
+    pattern = contains_pattern(term)
+    return or_(
+        func.lower(col(Organization.name)).like(pattern, escape=LIKE_ESCAPE),
+        func.lower(col(Organization.slug)).like(pattern, escape=LIKE_ESCAPE),
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -42,16 +51,28 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         ).all()
         return {organization_id: name for organization_id, name in rows}
 
-    async def list_all(self, *, skip: int = 0, limit: int = 100) -> list[Organization]:
-        """Return one page of organizations on the deployment, oldest first."""
+    async def list_all(self, *, skip: int = 0, limit: int = 100, search: str | None = None) -> list[Organization]:
+        """Return one page of organizations on the deployment, oldest first.
+
+        ``search`` narrows to organizations whose name or slug contains the term,
+        case-insensitively, and narrows the page and the count together.
+        """
+        filters = [organization_matches_search(term)] if (term := (search or "").strip()) else []
         result = await self.db.execute(
-            select(Organization).order_by(col(Organization.created_at), col(Organization.id)).offset(skip).limit(limit)
+            select(Organization)
+            .where(*filters)
+            .order_by(col(Organization.created_at), col(Organization.id))
+            .offset(skip)
+            .limit(limit)
         )
         return list(result.scalars().all())
 
-    async def count_all(self) -> int:
-        """Count every organization on the deployment."""
-        result = await self.db.execute(select(func.count()).select_from(Organization))
+    async def count_all(self, *, search: str | None = None) -> int:
+        """Count the organizations on the deployment, narrowed by ``search`` the same way
+        ``list_all`` narrows the page, so the two stay together.
+        """
+        filters = [organization_matches_search(term)] if (term := (search or "").strip()) else []
+        result = await self.db.execute(select(func.count()).select_from(Organization).where(*filters))
         return int(result.scalar_one())
 
     async def get_by_slug(self, slug: str) -> Organization | None:

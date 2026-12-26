@@ -311,3 +311,110 @@ def test_the_route_refuses_everyone_who_is_not_an_operator(tmp_path: Path) -> No
             client.cookies.clear()
 
         assert client.get(_PATH, headers=header).status_code == 200
+
+
+# =============================================================================
+# Search
+# =============================================================================
+
+
+def _org(index: int, name: str, slug: str) -> Organization:
+    return Organization(id=uuid.uuid4(), name=name, slug=slug, created_at=_EPOCH + timedelta(minutes=index))
+
+
+@pytest.mark.asyncio
+async def test_search_matches_a_name_case_insensitively(session: AsyncSession) -> None:
+    """The query's case differs from the stored case on purpose: the term is
+    lowercased and so is the column, so ``ACME`` finds ``Acme Corp``.
+    """
+    session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Beta", "beta")])
+    await session.commit()
+
+    listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
+        search="ACME"
+    )
+
+    assert listed.count == 1
+    assert [(row.name, row.slug) for row in listed.data] == [("Acme Corp", "acme-corp")]
+
+
+@pytest.mark.asyncio
+async def test_search_matches_a_slug(session: AsyncSession) -> None:
+    session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Gamma", "gamma")])
+    await session.commit()
+
+    listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
+        search="GAMMA"
+    )
+
+    assert listed.count == 1
+    assert [(row.name, row.slug) for row in listed.data] == [("Gamma", "gamma")]
+
+
+@pytest.mark.asyncio
+async def test_search_narrows_the_page_and_the_count_together(session: AsyncSession) -> None:
+    """limit=2 is a non-final page of the 5 matches, so the count must stay at 5
+    rather than shrink to the page.
+    """
+    session.add_all([_org(i, f"North {i}", f"north-{i}") for i in range(5)])
+    session.add(_org(9, "South", "south"))
+    await session.commit()
+
+    page = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
+        search="north", limit=2
+    )
+
+    assert len(page.data) == 2
+    assert page.count == 5
+
+
+@pytest.mark.asyncio
+async def test_whitespace_only_search_is_no_search(session: AsyncSession) -> None:
+    session.add_all([_org(0, "North", "north"), _org(1, "South", "south")])
+    await session.commit()
+
+    listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
+        search="   "
+    )
+
+    assert listed.count == 2
+    assert [row.name for row in listed.data] == ["North", "South"]
+
+
+@pytest.mark.asyncio
+async def test_like_wildcards_in_the_search_term_are_literal(session: AsyncSession) -> None:
+    """Pins the ``contains_pattern``/``LIKE_ESCAPE`` escaping: an unescaped ``%``
+    would match every row and an unescaped ``_`` would match any single character.
+    """
+    session.add_all(
+        [
+            _org(0, "100% Off", "100-off"),
+            _org(1, "snake_case", "snake-case"),
+            _org(2, "Plain", "plain"),
+        ]
+    )
+    await session.commit()
+    service = OrganizationService(session, membership_listener=None)
+
+    percent = await service.list_all_organizations_with_counts(search="%")
+    assert percent.count == 1
+    assert [row.name for row in percent.data] == ["100% Off"]
+
+    underscore = await service.list_all_organizations_with_counts(search="_")
+    assert underscore.count == 1
+    assert [row.name for row in underscore.data] == ["snake_case"]
+
+
+@pytest.mark.asyncio
+async def test_search_pages_with_skip(session: AsyncSession) -> None:
+    session.add_all([_org(i, f"North {i}", f"north-{i}") for i in range(5)])
+    session.add(_org(9, "South", "south"))
+    await session.commit()
+    service = OrganizationService(session, membership_listener=None)
+
+    first = await service.list_all_organizations_with_counts(search="north", limit=2)
+    second = await service.list_all_organizations_with_counts(search="north", skip=2, limit=2)
+
+    assert [row.name for row in first.data] == ["North 0", "North 1"]
+    assert [row.name for row in second.data] == ["North 2", "North 3"]
+    assert first.count == second.count == 5
