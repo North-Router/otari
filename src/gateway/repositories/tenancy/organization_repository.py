@@ -24,6 +24,13 @@ def organization_matches_search(term: str) -> ColumnElement[bool]:
     )
 
 
+def _search_filters(search: str | None) -> list[ColumnElement[bool]]:
+    """The one place the search predicate is built, so ``list_all`` and ``count_all``
+    cannot drift apart and answer the page and the count with different filters.
+    """
+    return [organization_matches_search(term)] if (term := (search or "").strip()) else []
+
+
 @dataclass(frozen=True, kw_only=True)
 class SsoSettings:
     required: bool
@@ -55,12 +62,12 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         """Return one page of organizations on the deployment, oldest first.
 
         ``search`` narrows to organizations whose name or slug contains the term,
-        case-insensitively, and narrows the page and the count together.
+        case-insensitively; ``count_all`` applies the same filter, so the page and
+        the count always describe the same set.
         """
-        filters = [organization_matches_search(term)] if (term := (search or "").strip()) else []
         result = await self.db.execute(
             select(Organization)
-            .where(*filters)
+            .where(*_search_filters(search))
             .order_by(col(Organization.created_at), col(Organization.id))
             .offset(skip)
             .limit(limit)
@@ -71,8 +78,7 @@ class OrganizationRepository(BaseRepository[Organization, OrganizationCreate, Or
         """Count the organizations on the deployment, narrowed by ``search`` the same way
         ``list_all`` narrows the page, so the two stay together.
         """
-        filters = [organization_matches_search(term)] if (term := (search or "").strip()) else []
-        result = await self.db.execute(select(func.count()).select_from(Organization).where(*filters))
+        result = await self.db.execute(select(func.count()).select_from(Organization).where(*_search_filters(search)))
         return int(result.scalar_one())
 
     async def get_by_slug(self, slug: str) -> Organization | None:

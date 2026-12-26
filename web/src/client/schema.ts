@@ -136,8 +136,9 @@ export interface paths {
          * @description List this deployment's organizations, oldest first, with their member, workspace and key counts.
          *
          *     Deployment-wide, so it is not the caller's own memberships that
-         *     ``GET /api/v1/organizations/me/memberships`` lists: every organization
-         *     appears, including one the caller does not belong to and one with no usage.
+         *     ``GET /api/v1/organizations/me/memberships`` lists: without ``search`` every
+         *     organization appears, including one the caller does not belong to and one
+         *     with no usage.
          *     ``member_count`` counts active memberships, ``workspace_count`` every
          *     workspace, and ``key_count`` every key in its workspaces in any state.
          *     ``search`` narrows the page and the count together, and ``count`` is every
@@ -15214,7 +15215,10 @@ export interface components {
         };
         /**
          * DeploymentOrganizationsPublic
-         * @description One page of the deployment's organizations, oldest first; count is the deployment total.
+         * @description One page of the deployment's organizations, oldest first.
+         *
+         *     ``count`` is every organization matching the request's ``search``, or the
+         *     deployment total without one, never the page size.
          */
         DeploymentOrganizationsPublic: {
             /** Count */

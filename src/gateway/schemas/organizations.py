@@ -34,7 +34,11 @@ class DeploymentOrganizationPublic(BaseModel):
 
 
 class DeploymentOrganizationsPublic(BaseModel):
-    """One page of the deployment's organizations, oldest first; count is the deployment total."""
+    """One page of the deployment's organizations, oldest first.
+
+    ``count`` is every organization matching the request's ``search``, or the
+    deployment total without one, never the page size.
+    """
 
     data: list[DeploymentOrganizationPublic]
     count: int

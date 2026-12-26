@@ -324,10 +324,10 @@ def _org(index: int, name: str, slug: str) -> Organization:
 
 @pytest.mark.asyncio
 async def test_search_matches_a_name_case_insensitively(session: AsyncSession) -> None:
-    """The query's case differs from the stored case on purpose: the term is
-    lowercased and so is the column, so ``ACME`` finds ``Acme Corp``.
+    """The query's case differs from the stored case on purpose, and the slug
+    deliberately does NOT contain the term, so only the name comparison can answer.
     """
-    session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Beta", "beta")])
+    session.add_all([_org(0, "Acme Corp", "kappa-1"), _org(1, "Beta", "beta")])
     await session.commit()
 
     listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
@@ -335,20 +335,23 @@ async def test_search_matches_a_name_case_insensitively(session: AsyncSession) -
     )
 
     assert listed.count == 1
-    assert [(row.name, row.slug) for row in listed.data] == [("Acme Corp", "acme-corp")]
+    assert [(row.name, row.slug) for row in listed.data] == [("Acme Corp", "kappa-1")]
 
 
 @pytest.mark.asyncio
 async def test_search_matches_a_slug(session: AsyncSession) -> None:
-    session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Gamma", "gamma")])
+    """The slug deliberately shares no letters with any name, so only the slug
+    comparison can answer.
+    """
+    session.add_all([_org(0, "Acme Corp", "acme-corp"), _org(1, "Gamma", "zeta-9")])
     await session.commit()
 
     listed = await OrganizationService(session, membership_listener=None).list_all_organizations_with_counts(
-        search="GAMMA"
+        search="ZETA"
     )
 
     assert listed.count == 1
-    assert [(row.name, row.slug) for row in listed.data] == [("Gamma", "gamma")]
+    assert [(row.name, row.slug) for row in listed.data] == [("Gamma", "zeta-9")]
 
 
 @pytest.mark.asyncio

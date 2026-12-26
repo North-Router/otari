@@ -47,8 +47,9 @@ async def list_deployment_organizations(
     """List this deployment's organizations, oldest first, with their member, workspace and key counts.
 
     Deployment-wide, so it is not the caller's own memberships that
-    ``GET /api/v1/organizations/me/memberships`` lists: every organization
-    appears, including one the caller does not belong to and one with no usage.
+    ``GET /api/v1/organizations/me/memberships`` lists: without ``search`` every
+    organization appears, including one the caller does not belong to and one
+    with no usage.
     ``member_count`` counts active memberships, ``workspace_count`` every
     workspace, and ``key_count`` every key in its workspaces in any state.
     ``search`` narrows the page and the count together, and ``count`` is every
