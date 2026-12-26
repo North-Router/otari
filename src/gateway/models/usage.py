@@ -114,7 +114,7 @@ class UsageLog(Base):
     cache_tokens_in_prompt: Mapped[bool | None] = mapped_column()
     billing_meters: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     # Proof-of-routing for requests carrying a residency bar. ``none_as_null`` keeps an
-    # unstamped row at SQL NULL, so ``IS NULL`` audits count only rows without a bar.
+    # unstamped row (no bar in force, or a refusal row) at SQL NULL, not JSON 'null'.
     residency_audit: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     pricing_breakdown: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
     # The settled amount and the accounting truth for this row. Exact to the micro-dollar; see

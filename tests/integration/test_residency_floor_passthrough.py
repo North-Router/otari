@@ -5,8 +5,8 @@ come from the config ``sovereignty:`` blocks, mirroring
 ``test_org_residency_floor.py``. What is new here is the endpoint coverage:
 embeddings, rerank, audio and images each run through the shared pass-through
 scaffold, which must enforce the floor on every path it serves. Every refusal
-asserts the endpoint's provider SDK was never awaited and that nothing was
-spent or left held.
+asserts the endpoint's provider SDK was never awaited; the embeddings money
+path additionally asserts nothing was spent or left held.
 
 A rerank refusal needs a cohere instance because the openai provider class does
 not flag reranking, so a capability refusal (400) would land before the floor.
