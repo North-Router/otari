@@ -412,7 +412,7 @@ def domain_error(adapter: FormatAdapter[Any, Any], exc: TenancyError) -> HTTPExc
         return adapter.error(exc.status_code, "Internal server error", ErrorKind.API)
     headers = error_headers(exc.error_code) if exc.error_code is not None else {}
     if isinstance(exc, KeyScopeMissingError):
-        headers = {**headers, **exc.challenge}
+        headers = {**headers, **exc.headers}
     return adapter.error(
         exc.status_code,
         exc.message,

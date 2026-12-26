@@ -41,6 +41,7 @@ from gateway.api.routes._pipeline_admission import (
     _hosted_candidate,
     _serve_from_hosted_credential,
     _walks_candidates,
+    log_missing_scope_rejection,
     refuse_stored_state_on_hosted_credential,
 )
 from gateway.api.routes._pipeline_types import (
@@ -79,6 +80,7 @@ from gateway.core.error_codes import (
 )
 from gateway.core.settings.tools import effective_web_search_max_calls
 from gateway.exceptions import TenancyError
+from gateway.exceptions.api_keys_exceptions import KeyScopeMissingError
 from gateway.exceptions.inference_exceptions import StoredStateOnManagedCredentialError
 from gateway.exceptions.tools_exceptions import (
     CodeExecutionContainerBusyError,
@@ -528,6 +530,22 @@ async def prepare_gateway_tools(
             raise refusal.error
     except TenancyError as exc:
         await release_reservation(ctx)
+        if isinstance(exc, KeyScopeMissingError):
+            resolved = ctx.resolved_provider
+            await log_missing_scope_rejection(
+                db=ctx.db,
+                log_writer=ctx.log_writer,
+                api_key_id=ctx.api_key_id,
+                user_id=ctx.user_id,
+                model=resolved.model if resolved else ctx.requested_model or "",
+                requested_model=ctx.requested_model,
+                provider=resolved.instance if resolved else None,
+                endpoint=adapter.endpoint,
+                missing=exc,
+                started_at=ctx.started_at,
+                request_id=ctx.request_id,
+                tags=ctx.tags,
+            )
         raise domain_error(adapter, exc) from exc
     except HTTPException:
         await release_reservation(ctx)
