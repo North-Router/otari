@@ -883,6 +883,49 @@ def test_logged_exception_text_leaves_the_class_name_when_the_message_is_empty()
     assert logged_exception_text(RuntimeError()) == "RuntimeError"
 
 
+def test_logged_exception_text_shows_a_marker_rich_can_render() -> None:
+    """RichHandler renders log messages as markup, which reads "[redacted]" as a style tag and
+    prints nothing; the marker that shows is the one log_config masks with.
+    """
+    exc = RuntimeError("Incorrect api-key provided: 0123456789abcdef0123456789abcdef")
+
+    text = logged_exception_text(exc)
+
+    assert "Incorrect api-key provided" in text
+    assert "<redacted>" in text
+    assert "[redacted]" not in text
+
+
+def test_logged_exception_text_collapses_a_credential_only_message_to_the_class_name() -> None:
+    """A message that is nothing but the masked credential would render as a bare marker."""
+    assert logged_exception_text(RuntimeError("0123456789abcdef0123456789abcdef")) == "RuntimeError"
+
+
+def test_logged_exception_text_returns_the_class_name_past_the_size_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A message that large is an echoed request body; the guard rejects it before the shape
+    regexes run over all of it.
+    """
+
+    def _no_redaction(_message: str) -> str:
+        raise AssertionError("the size guard must reject before redaction runs")
+
+    monkeypatch.setattr("gateway.services.upstream_redaction.redact_upstream_message", _no_redaction)
+
+    assert logged_exception_text(RuntimeError("word " * 5000)) == "RuntimeError"
+
+
+def test_logged_exception_text_keeps_the_status_when_the_message_collapses() -> None:
+    exc = _ParamError(429, None, 'Invalid request: messages: [{"role":"user","content":"secret prompt"}]')
+
+    assert logged_exception_text(exc) == "_ParamError (HTTP 429)"
+
+
+def test_logged_exception_text_does_not_append_the_status_when_the_message_survives() -> None:
+    exc = _ParamError(400, None, "max_tokens must be less than or equal to 8192")
+
+    assert logged_exception_text(exc) == "max_tokens must be less than or equal to 8192"
+
+
 # The exact upstream Anthropic message for an out-of-credit account. Anthropic
 # returns this as a 400 invalid_request_error, not a 402.
 _ANTHROPIC_BILLING_MSG = (

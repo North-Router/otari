@@ -206,7 +206,7 @@ from gateway.services.tool_usage import (
     ToolUsageTally,
 )
 from gateway.services.traces import NativeToolCapture
-from gateway.services.upstream_redaction import logged_exception_text, stored_error_message
+from gateway.services.upstream_redaction import logged_exception_text, settlement_guard, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     workspace_for_key_id,
@@ -1895,21 +1895,22 @@ async def run_single_attempt_stream(
             exc, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(exc)
-        await _log_failure_and_refund(
-            ctx,
-            adapter,
-            provider,
-            model,
-            failure.logged_message,
-            failure.logged_status,
-            attribution=_failure_attribution(ctx),
-            error_code=failure.error_code,
-            tool_tally=tool_ctx.tally,
-            usage=_facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
-                adapter, exc
-            ),
-            native_capture=native_capture,
-        )
+        async with settlement_guard(provider, model):
+            await _log_failure_and_refund(
+                ctx,
+                adapter,
+                provider,
+                model,
+                failure.logged_message,
+                failure.logged_status,
+                attribution=_failure_attribution(ctx),
+                error_code=failure.error_code,
+                tool_tally=tool_ctx.tally,
+                usage=_facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
+                    adapter, exc
+                ),
+                native_capture=native_capture,
+            )
         # codeql[py/clear-text-logging-sensitive-data]
         _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, logged_exception_text(exc))
         raise with_provider_failure(
@@ -2502,32 +2503,35 @@ async def run_non_stream(
             e, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(e)
-        usage = _facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(adapter, e)
-        if (served_usage is not None or published is not None) and not settled:
-            # The provider answered and settling the answer failed here. What the
-            # settlement wrote is uncommitted, so it is discarded and the answer
-            # billed once below.
-            await _discard_uncommitted(ctx)
-            usage = served_usage
-        if published is not None and not settled:
-            # The answer's row is already written and cannot be retracted, so only its charge is redone.
-            await _settle_answer(ctx, provider, model, published, served_usage, key=answer_key)
-        else:
-            await _log_failure_and_refund(
-                ctx,
-                adapter,
-                provider,
-                model,
-                failure.logged_message,
-                failure.logged_status,
-                attribution=_failure_attribution(ctx),
-                error_code=failure.error_code,
-                # A settled request already paid for its tools and its answer.
-                tool_tally=None if settled else tool_ctx.tally,
-                usage=None if settled else usage,
-                charge_key=answer_key,
-                native_capture=native_capture,
+        async with settlement_guard(provider, model):
+            usage = _facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
+                adapter, e
             )
+            if (served_usage is not None or published is not None) and not settled:
+                # The provider answered and settling the answer failed here. What the
+                # settlement wrote is uncommitted, so it is discarded and the answer
+                # billed once below.
+                await _discard_uncommitted(ctx)
+                usage = served_usage
+            if published is not None and not settled:
+                # The answer's row is already written and cannot be retracted, so only its charge is redone.
+                await _settle_answer(ctx, provider, model, published, served_usage, key=answer_key)
+            else:
+                await _log_failure_and_refund(
+                    ctx,
+                    adapter,
+                    provider,
+                    model,
+                    failure.logged_message,
+                    failure.logged_status,
+                    attribution=_failure_attribution(ctx),
+                    error_code=failure.error_code,
+                    # A settled request already paid for its tools and its answer.
+                    tool_tally=None if settled else tool_ctx.tally,
+                    usage=None if settled else usage,
+                    charge_key=answer_key,
+                    native_capture=native_capture,
+                )
         # codeql[py/clear-text-logging-sensitive-data]
         _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, logged_exception_text(e))
         raise with_provider_failure(

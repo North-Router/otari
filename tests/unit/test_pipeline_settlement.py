@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import time
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime
@@ -3824,6 +3825,97 @@ async def test_the_provider_call_failed_line_redacts_the_providers_echo_of_the_r
         )
 
     [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Provider call failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_over_a_provider_echo_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refund's own row failed on top of a provider error echoing the request. The settlement
+    failure escapes in its place, so it must not carry the provider's text through the exception
+    chain into whatever logs it; the failure itself is logged redacted.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+    echo = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await _run_non_stream(monkeypatch, error=echo, reservation=_reservation())
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Settlement failed while handling")]
+    assert canary not in record.getMessage()
+    assert "rate lookup failed" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_at_stream_creation_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same pin for the stream-creation site: the failure row write fails there too."""
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+
+    async def failing_provider(**kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr(chat, "acompletion", failing_provider)
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=object(), reservation=_reservation())
+    call_kwargs = {"model": "openai:gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await run_single_attempt_stream(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs=call_kwargs,
+            provider=LLMProvider.OPENAI,
+            model="gpt-4",
+        )
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Settlement failed while handling")]
+    assert canary not in record.getMessage()
+    assert "rate lookup failed" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_the_stream_creation_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error at stream creation can echo the caller's prompt back; the log line gets
+    the same treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    async def failing_provider(**kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr(chat, "acompletion", failing_provider)
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=object(), reservation=_reservation())
+    call_kwargs = {"model": "openai:gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+
+    with pytest.raises(HTTPException):
+        await run_single_attempt_stream(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs=call_kwargs,
+            provider=LLMProvider.OPENAI,
+            model="gpt-4",
+        )
+
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Stream creation failed for")]
     assert canary not in record.getMessage()
     assert "RuntimeError" in record.getMessage()
 

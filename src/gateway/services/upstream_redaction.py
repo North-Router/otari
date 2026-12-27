@@ -3,8 +3,11 @@ not import gateway.api.
 """
 
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from gateway.core.error_details import ProviderDetail
+from gateway.log_config import _LOG_PLACEHOLDER, logger
 from gateway.secret_shapes import CREDENTIAL_SHAPES, REDACTION_PLACEHOLDER
 
 PASSTHROUGH_PROVIDER_ERROR_DETAIL = "The request could not be completed by the provider"
@@ -56,13 +59,56 @@ def redact_upstream_message(message: str) -> str:
     return redacted
 
 
+# Past this size a message is a provider echoing a whole request body back, and the shape
+# regexes would run over all of it only to reject it. The guard has to sit before the echo
+# check: a cap applied after redaction would already have paid for those regexes, and one
+# applied before it could cut the marker that triggers the rejection.
+_MAX_EXCEPTION_TEXT_CHARS = 16384
+
+
+def _class_floor(exc: BaseException) -> str:
+    """The class name, with the HTTP status when the exception carries one, so a message redacted
+    whole still says what kind of failure it was."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return f"{type(exc).__name__} (HTTP {status})"
+    return type(exc).__name__
+
+
 def logged_exception_text(exc: BaseException) -> str:
     """Providers occasionally echo the offending request back in the error body, so the exception
     text is redacted before a log line exactly as it is before the usage row. The class name is the
     floor, so a message redacted whole still leaves a debuggable line.
     """
-    redacted = redact_upstream_message(str(exc))
-    return redacted if redacted else type(exc).__name__
+    text = str(exc)
+    if len(text) > _MAX_EXCEPTION_TEXT_CHARS:
+        return _class_floor(exc)
+    redacted = redact_upstream_message(text)
+    explanatory = redacted.replace(REDACTION_PLACEHOLDER, "")
+    if not any(char.isalpha() for char in explanatory):
+        return _class_floor(exc)
+    # Rich renders log messages as markup, which would read "[redacted]" as a style tag and
+    # print nothing; the placeholder that shows is the one log_config masks with.
+    return redacted.replace(REDACTION_PLACEHOLDER, _LOG_PLACEHOLDER)
+
+
+@asynccontextmanager
+async def settlement_guard(provider: str, model: str) -> AsyncIterator[None]:
+    """Guards the settlement awaits of a request the provider already failed. One of them raising
+    chains the provider's raw text through ``__context__`` into every log of the escaping error,
+    so the failure is logged here redacted and the chain is broken before it escapes.
+    """
+    try:
+        yield
+    except Exception as settle_err:
+        logger.error(
+            "Settlement failed while handling a provider error for %s:%s: %s",
+            provider,
+            model,
+            logged_exception_text(settle_err),
+        )
+        settle_err.__suppress_context__ = True
+        raise
 
 
 def redacted_upstream_detail(message: str, fallback: str) -> str:

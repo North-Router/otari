@@ -767,7 +767,8 @@ def _extract_sync(data: bytes, extension: str) -> ExtractionResult:
     except _DoctypeDeclared:
         return ExtractionResult("", False, "document declares a DTD, which an Office file may not")
     except Exception as exc:  # noqa: BLE001 - surface as a failed extraction, not a 500
-        logger.warning("text extraction failed for %s: %s", extension, exc)
+        # The class only: a parser's error can quote the document text it choked on.
+        logger.warning("text extraction failed for %s: %s", extension, type(exc).__name__)
         return ExtractionResult("", False, f"extraction error: {type(exc).__name__}")
 
     if sink.full:

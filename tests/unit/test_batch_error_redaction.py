@@ -1,12 +1,16 @@
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from any_llm import LLMProvider
 from any_llm.types.batch import BatchResultError
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from gateway.api.deps import reset_config
+from gateway.api.routes.batches import _retrieve_batch_or_502
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.core.database import reset_db
 from gateway.core.error_details import ProviderDetail
@@ -116,6 +120,33 @@ def test_a_failed_batch_create_stores_provider_text_redacted(tmp_path: Path) -> 
     finally:
         reset_config()
         reset_db()
+
+
+@pytest.mark.asyncio
+async def test_the_batch_retrieve_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+
+    async def failing_retrieve(**_kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr("gateway.api.routes.batches.aretrieve_batch", failing_retrieve)
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            with pytest.raises(HTTPException):
+                await _retrieve_batch_or_502(LLMProvider.OPENAI, "batch-1", "openai", {})
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Batch retrieve failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
 
 
 def test_a_numeric_error_code_is_classified_as_its_http_status() -> None:

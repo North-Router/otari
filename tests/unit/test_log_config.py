@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 
 from gateway import log_config
+from gateway.services.upstream_redaction import logged_exception_text
 
 # A token long enough that RichHandler's narrow message column would hard-wrap it.
 LONG_SECRET = "gw-0cfzM-l0TufXyaDVCVE8J-P4dIgCle_lF8SVsF45Ty46Os3djCG8RfmLq8O-Mqwl"
@@ -135,6 +136,21 @@ def test_a_key_with_no_vendor_prefix_is_masked(configured_logger: io.StringIO, s
     output = configured_logger.getvalue()
     assert secret not in output
     assert "Incorrect API key provided: <redacted>" in output
+
+
+def test_a_redacted_exception_line_shows_its_marker_through_the_rich_handler(
+    configured_logger: io.StringIO,
+) -> None:
+    """The redacted line reaches the Rich handler like any other; its marker must survive the
+    markup rendering rather than be read as a style tag.
+    """
+    exc = RuntimeError("Incorrect api-key provided: 0123456789abcdef0123456789abcdef")
+
+    log_config.logger.error("Provider call failed: %s", logged_exception_text(exc))
+
+    output = configured_logger.getvalue()
+    assert "Incorrect api-key provided: <redacted>" in output
+    assert "[redacted]" not in output
 
 
 def test_prose_and_ids_that_look_like_keys_are_kept(configured_logger: io.StringIO) -> None:

@@ -239,7 +239,14 @@ class _AnyLlmFileSession(ProviderFileSession):
         try:
             await self._llm.adelete_file(file_id)
         except (*_FILE_CALL_ERRORS, NotImplementedError) as exc:
-            logger.warning("Could not remove %s file %s: %s", self.provider, file_id, exc)
+            # The class and status only: a provider's error body can echo what it was sent.
+            logger.warning(
+                "Could not remove %s file %s: %s (status %s)",
+                self.provider,
+                file_id,
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+            )
             return False
         return True
 
@@ -264,10 +271,21 @@ class _AnyLlmFileSession(ProviderFileSession):
         try:
             metadata = await self._llm.aretrieve_file(file_id)
         except _FILE_CALL_ERRORS as exc:
-            logger.warning("Could not read %s metadata for %s: %s", self.provider, file_id, exc)
+            # The class and status only: a provider's error body can echo what it was sent.
+            logger.warning(
+                "Could not read %s metadata for %s: %s (status %s)",
+                self.provider,
+                file_id,
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+            )
             return None
-        except Exception:  # noqa: BLE001 - a missing name is not a failure, so no exception escapes
-            logger.exception("Unexpected failure reading %s metadata for %s", self.provider, file_id)
+        except Exception as exc:  # noqa: BLE001 - a missing name is not a failure, so no exception escapes
+            # The class only: a provider's error body can echo what it was sent, and a traceback
+            # would print it.
+            logger.error(
+                "Unexpected failure reading %s metadata for %s: %s", self.provider, file_id, type(exc).__name__
+            )
             return None
         return metadata.filename or None
 

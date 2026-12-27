@@ -176,6 +176,7 @@ from gateway.services.sovereignty import SovereigntyMap, SovereigntyService
 from gateway.services.upstream_redaction import (
     PASSTHROUGH_PROVIDER_ERROR_DETAIL,
     logged_exception_text,
+    settlement_guard,
     stored_error_message,
 )
 from gateway.services.workspace_scope import (
@@ -1348,7 +1349,8 @@ async def run_passthrough(
             await refund_reservation(db, reservation)
 
         # Shielded like the cancellation branch: a task cancelled mid-refund must not strand the hold.
-        await run_to_completion(record_failure_and_refund())
+        async with settlement_guard(resolved.provider, resolved.model):
+            await run_to_completion(record_failure_and_refund())
 
         missing = missing_credential(e)
         if missing is not None:
@@ -2191,7 +2193,10 @@ async def run_decision(
                     await billing.release_hold(
                         organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key
                     )
-                except BaseException:
+                except BaseException as hold_error:
+                    # undo() runs under the request's own failure, whose text can be the
+                    # provider's echo of it; the chain would print that through this line.
+                    hold_error.__suppress_context__ = True
                     logger.exception(
                         "The hold of %s on organization %s is still claimed; release it by hand",
                         funding.hold,
@@ -2251,10 +2256,11 @@ async def run_decision(
     try:
         outcome = await call.dispatch()
     except DecisionCallError as exc:
-        await log_writer.put(
-            usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
-        )
-        await undo()
+        async with settlement_guard(provider_name, model):
+            await log_writer.put(
+                usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
+            )
+            await undo()
         logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
         raise exc.response from exc
     except BaseException:

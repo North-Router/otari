@@ -42,6 +42,7 @@ from gateway.ports.code_execution_port import (
     SandboxSessionGoneError,
     SandboxUnavailableError,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.types.code_execution import ResultBlock
 
 # Where a session's files live, and the directory the interpreter runs in, so a
@@ -289,12 +290,12 @@ def _lease_error(sdk: Any, exc: Exception, verb: str) -> SandboxNotReachableErro
     if isinstance(exc, sdk.AuthenticationError | sdk.PermissionDeniedError):
         # The deployment's own credential, so the message is for its operator
         # and never reaches the caller.
-        logger.error("boxd rejected this deployment's credential: %s", exc)
+        logger.error("boxd rejected this deployment's credential: %s", logged_exception_text(exc))
         return SandboxNotReachableError("sandbox provider misconfigured")
     # A conflict is a machine or snapshot mid-change, such as a snapshot still
     # being written: the same lease succeeds shortly.
     if isinstance(exc, sdk.RateLimitError | sdk.APIConnectionError | sdk.ConflictError | TimeoutError):
-        logger.warning("boxd could not %s a sandbox for now: %s", verb, exc)
+        logger.warning("boxd could not %s a sandbox for now: %s", verb, logged_exception_text(exc))
         return SandboxUnavailableError(_RETRY_AFTER_S)
     return SandboxNotReachableError(f"failed to {verb} a boxd sandbox: {exc}")
 

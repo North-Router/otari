@@ -122,7 +122,7 @@ from gateway.services.providers import (
     load_request_provider_filter,
     serve_on_hosted_provider,
 )
-from gateway.services.upstream_redaction import logged_exception_text, stored_error_message
+from gateway.services.upstream_redaction import logged_exception_text, settlement_guard, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -638,23 +638,24 @@ async def create_batch(
         await refund_reservation(db, reservation)
         raise
     except Exception as e:
-        await end_hold()
-        await log_writer.put(
-            await log_batch_usage(
-                db=db,
-                api_key_id=api_key_id,
-                model=model,
-                provider=resolved.instance,
-                endpoint=USAGE_ENDPOINT,
-                user_id=user_id,
-                error=stored_error_message(str(e)),
-                status_code=UpstreamFailure(e).logged_status,
-                counts_toward_budget=not budget_exempt,
-                deployment_paid=resolved.deployment_paid,
-                data_location=_served_location(resolved),
+        async with settlement_guard(provider, model):
+            await end_hold()
+            await log_writer.put(
+                await log_batch_usage(
+                    db=db,
+                    api_key_id=api_key_id,
+                    model=model,
+                    provider=resolved.instance,
+                    endpoint=USAGE_ENDPOINT,
+                    user_id=user_id,
+                    error=stored_error_message(str(e)),
+                    status_code=UpstreamFailure(e).logged_status,
+                    counts_toward_budget=not budget_exempt,
+                    deployment_paid=resolved.deployment_paid,
+                    data_location=_served_location(resolved),
+                )
             )
-        )
-        await refund_reservation(db, reservation)
+            await refund_reservation(db, reservation)
         logger.error("Batch create failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
     finally:

@@ -11,6 +11,7 @@ settles, whether the interruption lands mid-settle, mid-charge or mid-refund.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import timedelta
@@ -384,6 +385,35 @@ async def test_a_disconnect_while_a_failed_call_is_recorded_still_refunds_the_ho
     assert scopes[0].cancelled_caught is True
     assert ledger.refunded == [_HELD]
     assert ledger.settled == []
+
+
+@pytest.mark.asyncio
+async def test_the_provider_call_failed_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+
+    async def failing_provider(_resolved: ResolvedProvider) -> object:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            with pytest.raises(HTTPException):
+                await run_passthrough(**_request_args(failing_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Provider call failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert ledger.refunded == [_HELD]
 
 
 def _slow_settle(ledger: _Ledger, settling: asyncio.Event, release: asyncio.Event) -> Callable[..., Awaitable[None]]:

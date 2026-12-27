@@ -36,6 +36,7 @@ from gateway.ports.code_execution_port import (
     SandboxSessionGoneError,
     SandboxUnavailableError,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.types.code_execution import ResultBlock
 
 # Where a session's files live. E2B's own default working directory, which is
@@ -119,7 +120,7 @@ class E2BCodeExecutionAdapter(CodeExecutionPort):
         except sdk.AuthenticationException as exc:
             # The deployment's own credential, so the message is for its
             # operator and never reaches the caller.
-            logger.error("E2B rejected this deployment's credential: %s", exc)
+            logger.error("E2B rejected this deployment's credential: %s", logged_exception_text(exc))
             raise SandboxNotReachableError("sandbox provider misconfigured") from exc
         except (sdk.RateLimitException, sdk.ServiceBusyException, sdk.TimeoutException) as exc:
             raise SandboxUnavailableError(_RETRY_AFTER_S) from exc
