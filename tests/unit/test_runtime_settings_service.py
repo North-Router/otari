@@ -15,12 +15,15 @@ from gateway.services.runtime_settings_service import (
     MODEL_CACHE_TTL_SECONDS,
     MODEL_DISCOVERY_NEGATIVE_TTL_SECONDS,
     MODEL_DISCOVERY_TIMEOUT_SECONDS,
+    OPEN_SIGNUP,
     REJECT_USER_MISMATCH,
     REQUIRE_PRICING,
+    SETTABLE_KEYS,
     STREAM_MISSING_USAGE_POLICY,
     VISION_DESCRIBE_MODEL,
     VISION_STRATEGY,
     apply_override,
+    apply_overrides_from_db,
     load_overrides,
     validate_value,
 )
@@ -99,3 +102,48 @@ def test_apply_override_default_pricing_updates_process_flag() -> None:
         assert default_pricing_enabled() is True
     finally:
         configure_default_pricing(False)
+
+
+def test_open_signup_is_settable_and_applies_to_the_config() -> None:
+    """The signup kill switch: settable, bool-typed, applied by plain setattr on the live config."""
+    assert OPEN_SIGNUP in SETTABLE_KEYS
+    assert validate_value(OPEN_SIGNUP, False) is False
+    with pytest.raises(ValueError):
+        validate_value(OPEN_SIGNUP, "yes")
+
+    config = GatewayConfig(open_signup=True)
+    apply_override(config, OPEN_SIGNUP, False)
+    assert config.open_signup is False
+
+
+def test_startup_warns_when_a_stored_open_signup_shadows_the_config(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The stored kill switch wins over the config file, invisibly (it is OMITTED from the config
+    view), so the disagreement must at least be loud in the startup log."""
+    import logging
+
+    async def _run(configured: bool, stored: str) -> bool:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'shadow-{configured}-{stored}.db'}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            session.add(RuntimeSetting(key=OPEN_SIGNUP, value=stored))
+            await session.commit()
+        config = GatewayConfig(open_signup=configured)
+        async with factory() as session:
+            with caplog.at_level(logging.WARNING, logger="gateway"):
+                await apply_overrides_from_db(config, session)
+        await engine.dispose()
+        assert config.open_signup is (stored == "true")
+        return any("open_signup" in record.message for record in caplog.records)
+
+    with caplog.at_level(logging.WARNING):
+        warned_on_disagreement = asyncio.run(_run(configured=False, stored="true"))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        warned_on_agreement = asyncio.run(_run(configured=True, stored="true"))
+
+    assert warned_on_disagreement, "a stored open_signup that shadows the config must warn at startup"
+    assert not warned_on_agreement, "agreement between stored and configured needs no warning"

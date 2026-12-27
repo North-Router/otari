@@ -1986,6 +1986,22 @@ address an organization of its own. The signup form needs [mail](#mail)
 configured either way, because it sends a verification link; a provider sign-in
 does not. See [Signup](sign-in.md#signup).
 
+Unlike most tenancy knobs, `open_signup` is also changeable at runtime through
+`PATCH /api/v1/settings` (deployment operator: the master key or an operator
+session), so an operator can close public registration on a busy day without a
+restart. The override is stored in the database and reapplied at every start, so
+a restart does not silently reopen signup. Once set through the API it overrides
+the config file and the environment from then on: the API only ever changes
+which stored value wins, and handing control back to the config file means
+deleting the deployment's `open_signup` row from the `runtime_settings` table.
+Startup logs a warning when the stored value and the configured one disagree.
+Closing it refuses new registrations: an address an organization still wants (an
+invitee) can still claim its account, and an address that registered while
+signup was open can still finish verifying, so clearing a wave of unclaimed
+registrations is a separate step, through the blocked-emails list or by removing
+the accounts. A signed-in account that belongs to no organization can no longer
+create one either, the same as under closed-at-startup signup.
+
 ## Built-in tools and guardrails variables
 
 `GET /api/v1/tool-settings` shows effective sandbox, web-search, and guardrail

@@ -122,6 +122,9 @@ class UpdateSettingsRequest(BaseModel):
     model_discovery_negative_ttl_seconds: float | None = Field(default=None, ge=0)
     pricing_refresh: Literal["manual", "review", "auto"] | None = None
     public_catalog: bool | None = None
+    # The signup kill switch: false refuses a stranger's registration at once (invited addresses
+    # still claim); true reopens it. Persisted, so a restart does not silently reopen signup.
+    open_signup: bool | None = None
     stream_missing_usage_policy: Literal["estimate", "fail", "allow_free"] | None = None
     vision_strategy: Literal["describe", "ocr", "off"] | None = None
     # Nullable via model_fields_set: an explicit null clears the describe model, an omitted field is
