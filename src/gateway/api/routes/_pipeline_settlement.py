@@ -206,7 +206,7 @@ from gateway.services.tool_usage import (
     ToolUsageTally,
 )
 from gateway.services.traces import NativeToolCapture
-from gateway.services.upstream_redaction import stored_error_message
+from gateway.services.upstream_redaction import logged_exception_text, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     workspace_for_key_id,
@@ -574,7 +574,7 @@ def _attach_settled_cost(adapter: FormatAdapter[ResultT, Any], result: ResultT, 
     try:
         attached = adapter.attach_cost(result, settlement)
     except Exception as exc:
-        logger.warning("Failed to attach inline cost: %s", exc)
+        logger.warning("Failed to attach inline cost: %s", logged_exception_text(exc))
         attached = False
     record_inline_cost_settlement("attached" if attached else "unattached")
 
@@ -1911,7 +1911,7 @@ async def run_single_attempt_stream(
             native_capture=native_capture,
         )
         # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, exc)
+        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, logged_exception_text(exc))
         raise with_provider_failure(
             adapter.provider_error(exc, _model_as_named(provider, model, display_model)), exc, provider
         ) from exc
@@ -2529,7 +2529,7 @@ async def run_non_stream(
                 native_capture=native_capture,
             )
         # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, e)
+        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, logged_exception_text(e))
         raise with_provider_failure(
             adapter.provider_error(e, _model_as_named(provider, model, display_model)), e, provider
         ) from e

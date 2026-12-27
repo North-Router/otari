@@ -173,7 +173,11 @@ from gateway.services.providers import (
     unpriced_model_refusal,
 )
 from gateway.services.sovereignty import SovereigntyMap, SovereigntyService
-from gateway.services.upstream_redaction import PASSTHROUGH_PROVIDER_ERROR_DETAIL, stored_error_message
+from gateway.services.upstream_redaction import (
+    PASSTHROUGH_PROVIDER_ERROR_DETAIL,
+    logged_exception_text,
+    stored_error_message,
+)
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -1373,7 +1377,13 @@ async def run_passthrough(
             ) from e
 
         _, error_class = classify_local_attempt_error(e)
-        logger.error("Provider call failed for %s:%s (%s): %s", resolved.provider, resolved.model, error_class, e)
+        logger.error(
+            "Provider call failed for %s:%s (%s): %s",
+            resolved.provider,
+            resolved.model,
+            error_class,
+            logged_exception_text(e),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure.unclassified_detail(PASSTHROUGH_PROVIDER_ERROR_DETAIL),
@@ -2245,7 +2255,7 @@ async def run_decision(
             usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
         )
         await undo()
-        logger.error("Decision failed for %s:%s: %s", provider_name, model, exc)
+        logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
         raise exc.response from exc
     except BaseException:
         await undo()

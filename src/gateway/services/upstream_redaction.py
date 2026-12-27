@@ -56,6 +56,15 @@ def redact_upstream_message(message: str) -> str:
     return redacted
 
 
+def logged_exception_text(exc: BaseException) -> str:
+    """Providers occasionally echo the offending request back in the error body, so the exception
+    text is redacted before a log line exactly as it is before the usage row. The class name is the
+    floor, so a message redacted whole still leaves a debuggable line.
+    """
+    redacted = redact_upstream_message(str(exc))
+    return redacted if redacted else type(exc).__name__
+
+
 def redacted_upstream_detail(message: str, fallback: str) -> str:
     redacted = redact_upstream_message(message)
     explanatory = redacted.replace("[redacted]", "")

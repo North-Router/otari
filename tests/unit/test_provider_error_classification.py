@@ -52,6 +52,7 @@ from gateway.services.mcp_loop import MaxToolIterationsExceeded
 from gateway.services.provider_kwargs import MissingCredential
 from gateway.services.upstream_redaction import (
     MAX_EXPOSED_DETAIL_CHARS,
+    logged_exception_text,
     redact_upstream_message,
     redacted_upstream_detail,
 )
@@ -861,6 +862,25 @@ def test_redaction_rejects_validation_payload_echoes(raw: str) -> None:
 )
 def test_redaction_keeps_a_rejection_phrased_as_invalid_request(raw: str) -> None:
     assert redact_upstream_message(raw) == raw
+
+
+def test_logged_exception_text_passes_plain_prose_through() -> None:
+    assert logged_exception_text(RuntimeError("connection refused")) == "connection refused"
+
+
+def test_logged_exception_text_collapses_a_payload_echo_to_the_class_name() -> None:
+    exc = RuntimeError('Invalid request: messages: [{"role":"user","content":"secret prompt"}]')
+    assert logged_exception_text(exc) == "RuntimeError"
+
+
+def test_logged_exception_text_is_length_capped() -> None:
+    text = logged_exception_text(ValueError("word " * 500))
+    assert len(text) <= MAX_EXPOSED_DETAIL_CHARS
+    assert text.endswith("...")
+
+
+def test_logged_exception_text_leaves_the_class_name_when_the_message_is_empty() -> None:
+    assert logged_exception_text(RuntimeError()) == "RuntimeError"
 
 
 # The exact upstream Anthropic message for an out-of-credit account. Anthropic

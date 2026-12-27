@@ -47,6 +47,7 @@ from gateway.services.tools import (
     parse_code_execution_header,
     resolve_code_executor_preference,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.types.country_gate import CountryGate
 from gateway.types.key_scope import KeyScope
 from gateway.types.normalization_target import NormalizationTarget, VisionSpend
@@ -202,9 +203,9 @@ async def normalize_request_messages(
         if provider_container:
             # An aborted pass leaves the payload as it arrived, so forwarding it would hand the
             # provider the caller's own file ids.
-            logger.warning("content normalization failed for a provider container: %s", exc)
+            logger.warning("content normalization failed for a provider container: %s", logged_exception_text(exc))
             raise ProviderUploadFailedError from exc
-        logger.warning("content normalization failed; forwarding messages unchanged: %s", exc)
+        logger.warning("content normalization failed; forwarding messages unchanged: %s", logged_exception_text(exc))
         return messages, NormalizationStats(vision_spend=spend)
     return normalized, stats
 

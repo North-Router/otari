@@ -1563,6 +1563,44 @@ async def test_a_failed_stream_is_logged_at_the_level_its_cause_calls_for(
 
 
 @pytest.mark.asyncio
+async def test_the_streaming_error_line_redacts_the_providers_echo_of_the_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+
+    async def _failing_stream() -> AsyncIterator[str]:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+        yield  # pragma: no cover
+
+    async def _ignore_error(exc: BaseException) -> None:
+        return None
+
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=gateway_logger.name):
+            async for _ in streaming_generator(
+                stream=_failing_stream(),
+                format_chunk=_format_chunk,
+                extract_usage=lambda _: None,
+                fmt=OPENAI_STREAM_FORMAT,
+                on_complete=_noop_complete,
+                on_error=_ignore_error,
+                label="test:model",
+                is_external_failure=lambda _exc: True,
+            ):
+                pass
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Streaming error for test:model")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+
+
+@pytest.mark.asyncio
 async def test_a_failed_settle_on_close_does_not_replace_the_disconnect() -> None:
     """Reading usage off the chunk nobody took can fail; the stream still closes as the client leaving."""
     source = _UsageAfterIdle()

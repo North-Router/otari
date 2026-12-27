@@ -3806,6 +3806,29 @@ async def test_non_stream_provider_failure_logs_error_and_refunds_once(
 
 
 @pytest.mark.asyncio
+async def test_the_provider_call_failed_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    with pytest.raises(HTTPException):
+        await _run_non_stream(
+            monkeypatch,
+            error=RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]'),
+            reservation=_reservation(),
+        )
+
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Provider call failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+
+
+@pytest.mark.asyncio
 async def test_non_stream_http_exception_refunds_without_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

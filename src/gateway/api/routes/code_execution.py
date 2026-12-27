@@ -87,6 +87,7 @@ from gateway.services.tools import (
     unfunded_tool_detail,
     unpriced_tool_detail,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.services.workspace_scope import organization_for_key_id, workspace_for_key_id
 from gateway.types.key_scope import KeyScope
 from gateway.types.tool_charges import GATEWAY_TOOL_PRICING_PROVIDER, gateway_tool_pricing_key
@@ -398,7 +399,7 @@ async def execute_code(
         else:
             # A session that never opened never reached the backend's exit, which is what gives a claim back.
             await give_back_claim()
-        logger.error("Direct code execution failed on %s: %s", port.label, exc)
+        logger.error("Direct code execution failed on %s: %s", port.label, logged_exception_text(exc))
         raise error from exc
     except BaseException:
         await refund_reservation(db, reservation)

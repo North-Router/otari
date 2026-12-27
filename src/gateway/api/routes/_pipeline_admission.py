@@ -249,6 +249,7 @@ from gateway.services.traces import (
     read_turn_content,
     resolve_session,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -2753,7 +2754,7 @@ async def resolve_request_context(
             raise _country_refusal(adapter, detail, code=exc.error_code) from exc
         except Exception as exc:
             await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
-            logger.error("Request setup failed after reservation: %s", exc)
+            logger.error("Request setup failed after reservation: %s", logged_exception_text(exc))
             raise adapter.error(
                 500,
                 "Failed to process request attachments",

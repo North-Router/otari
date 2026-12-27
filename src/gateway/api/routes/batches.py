@@ -122,7 +122,7 @@ from gateway.services.providers import (
     load_request_provider_filter,
     serve_on_hosted_provider,
 )
-from gateway.services.upstream_redaction import stored_error_message
+from gateway.services.upstream_redaction import logged_exception_text, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -321,7 +321,7 @@ async def _retrieve_batch_or_502(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Batch retrieve failed for %s: %s", provider, e)
+        logger.error("Batch retrieve failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
     return batch
 
@@ -655,7 +655,7 @@ async def create_batch(
             )
         )
         await refund_reservation(db, reservation)
-        logger.error("Batch create failed for %s: %s", provider, e)
+        logger.error("Batch create failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
     finally:
         try:
@@ -852,7 +852,7 @@ async def cancel_batch(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Batch cancel failed for %s: %s", provider, e)
+        logger.error("Batch cancel failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
 
     response_data = batch.model_dump()
@@ -935,12 +935,12 @@ async def list_batches(
             # A provider that cannot page by cursor rejects after; the walk's follow-up then ends
             # with what it has gathered.
             if attempt == 0:
-                logger.error("Batch list failed for %s: %s", provider, e)
+                logger.error("Batch list failed for %s: %s", provider, logged_exception_text(e))
                 raise provider_call_failure(e) from e
             last_id = None
             break
         except Exception as e:
-            logger.error("Batch list failed for %s: %s", provider, e)
+            logger.error("Batch list failed for %s: %s", provider, logged_exception_text(e))
             raise provider_call_failure(e) from e
         if not page:
             last_id = None
@@ -1034,7 +1034,7 @@ async def retrieve_batch_results(
             ),
         ) from e
     except Exception as e:
-        logger.error("Batch results retrieve failed for %s: %s", provider, e)
+        logger.error("Batch results retrieve failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
 
     try:
