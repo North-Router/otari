@@ -532,6 +532,32 @@ def test_the_app_serves_the_same_config_object_it_was_given(tmp_path: Path) -> N
     assert app.state.config is config
 
 
+def test_the_container_builds_the_identity_adapter_against_the_live_config(tmp_path: Path) -> None:
+    """The OAuth adapter reads open_signup off the config the container captured at build time.
+
+    That is the live object only while ``build_container`` and ``app.state.config`` share it;
+    the identity assertion above pins the sharing, this pins the consequence: after a live
+    close, an adapter the container builds NOW holds the closed value. A refactor that hands
+    the container its own copy fails here even if the identity pin still passes.
+    """
+    from unittest.mock import MagicMock
+
+    from gateway.ports.identity_provider_port import IdentityProviderPort
+
+    config = GatewayConfig(
+        database_url=f"sqlite:///{tmp_path / 'settings-container.db'}",
+        master_key=AUTH["Authorization"].removeprefix("Bearer "),
+        open_signup=True,
+    )
+    app = create_app(config)
+    with TestClient(app) as client:
+        assert client.patch(f"{API_ROOT}/settings", headers=AUTH, json={"open_signup": False}).status_code == 200
+
+        adapter = app.state.container.resolve(IdentityProviderPort, MagicMock(), uow=MagicMock())
+
+        assert adapter._open_signup is False
+
+
 def test_patch_applies_float_and_clears_nullable_field(tmp_path: Path) -> None:
     config = GatewayConfig(
         database_url=f"sqlite:///{tmp_path / 'settings-float.db'}",

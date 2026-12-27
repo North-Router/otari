@@ -196,8 +196,9 @@ async def apply_overrides_from_db(config: GatewayConfig, session: AsyncSession) 
             # A stored open_signup shadows the config file and the environment, and it is not in
             # the dashboard's config view, so a later config-only close would silently do nothing.
             logger.warning(
-                "Stored open_signup=%s overrides the configured value %s; signup follows the stored "
-                "value until it is set again through PATCH /api/v1/settings.",
+                "Stored open_signup=%s overrides the configured value %s; the configured value is "
+                "ignored while the stored override exists (PATCH /api/v1/settings only replaces "
+                "the stored value; deleting the runtime_settings row hands control back).",
                 value,
                 getattr(config, key, None),
             )

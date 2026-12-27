@@ -1337,11 +1337,12 @@ def test_the_kill_switch_override_survives_a_restart(tmp_path: Path) -> None:
 
 
 def test_the_kill_switch_closes_the_reset_door_too(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
-    """A password reset is not a side door round a closed kill switch.
+    """A password reset request is not a side door round a closed kill switch.
 
-    The reset path reads ``open_signup`` in ``user_service``, not in the signup route, so
-    this pins that the live flip reaches it: a revoked invitee that an OPEN signup would
-    let claim through a reset gets nothing once the switch is thrown.
+    The reset-request reader in ``user_service`` is a different call site from the signup
+    route, so this pins that the live flip reaches it: a revoked invitee that an OPEN
+    deployment would let claim through a reset request gets nothing once the switch is
+    thrown.
     """
     with _client(tmp_path, open_signup=True) as client:
         invitation_id = _invited_identity(client, tmp_path, email="eve@example.com")
@@ -1353,3 +1354,21 @@ def test_the_kill_switch_closes_the_reset_door_too(tmp_path: Path, recorded_mail
 
         assert response.status_code == 200
         assert len(recorded_mail.sent) == mail_before
+
+
+def test_the_kill_switch_leaves_pending_verifications_completable(
+    tmp_path: Path, recorded_mail: RecordingTransport
+) -> None:
+    """An address that registered while the switch was open can still verify after the close.
+
+    The switch refuses NEW registrations; it does not strand accounts already mid-
+    verification. Clearing a hostile wave of unclaimed registrations is the separate
+    operator step the docs name (blocked-emails list / account removal), not this switch.
+    """
+    with _client(tmp_path, open_signup=True) as client:
+        token = _captured_verification_link(recorded_mail, client, email="early@example.com")
+        _set_open_signup(client, enabled=False)
+
+        verified = client.post(f"{API_ROOT}/auth/verify-email", json={"token": token, "password": PASSWORD})
+
+        assert verified.status_code == 200
