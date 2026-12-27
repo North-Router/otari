@@ -1999,7 +1999,8 @@ Closing it refuses new registrations: an address an organization still wants (an
 invitee) can still claim its account, and an address that registered while
 signup was open can still finish verifying, so clearing a wave of unclaimed
 registrations is a separate step, through the blocked-emails list or by removing
-the accounts.
+the accounts. A signed-in account that belongs to no organization can no longer
+create one either, the same as under closed-at-startup signup.
 
 ## Built-in tools and guardrails variables
 

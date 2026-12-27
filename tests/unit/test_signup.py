@@ -1273,6 +1273,8 @@ _SETTINGS_AUTH = {"Authorization": f"Bearer {MASTER_KEY}"}
 def _set_open_signup(client: TestClient, *, enabled: bool) -> None:
     response = client.patch(f"{API_ROOT}/settings", headers=_SETTINGS_AUTH, json={"open_signup": enabled})
     assert response.status_code == 200, response.text
+    # A PATCH that silently dropped the unknown field also answers 200; confirm the switch moved.
+    assert client.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is enabled
 
 
 def test_the_kill_switch_closes_signup_without_a_restart(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
