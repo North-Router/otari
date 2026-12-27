@@ -16530,6 +16530,11 @@ export interface components {
             master_key_source: "configured" | "generated";
             /** Model Discovery */
             model_discovery: boolean;
+            /**
+             * Open Signup
+             * @description Whether an unknown address may register with its own organization. Runtime-settable through this endpoint (the signup kill switch); echoed here so the write and the read agree without consulting the public bootstrap.
+             */
+            open_signup: boolean;
             /** Require Pricing */
             require_pricing: boolean;
             /**

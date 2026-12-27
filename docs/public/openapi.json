@@ -11296,6 +11296,11 @@
             "title": "Model Discovery",
             "type": "boolean"
           },
+          "open_signup": {
+            "description": "Whether an unknown address may register with its own organization. Runtime-settable through this endpoint (the signup kill switch); echoed here so the write and the read agree without consulting the public bootstrap.",
+            "title": "Open Signup",
+            "type": "boolean"
+          },
           "require_pricing": {
             "title": "Require Pricing",
             "type": "boolean"
@@ -11315,6 +11320,7 @@
           "model_discovery",
           "default_pricing",
           "require_pricing",
+          "open_signup",
           "master_key_source",
           "secret_key_configured",
           "config"
