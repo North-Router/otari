@@ -1987,11 +1987,17 @@ configured either way, because it sends a verification link; a provider sign-in
 does not. See [Signup](sign-in.md#signup).
 
 Unlike most tenancy knobs, `open_signup` is also changeable at runtime through
-`PATCH /api/v1/settings` (master key), so an operator can close public
-registration on a busy day without a restart. The override is stored in the
-database and reapplied at every start, so a restart does not silently reopen
-signup; closing it this way still lets an address an organization still wants
-(an invitee) claim its account. Set it back with the same call.
+`PATCH /api/v1/settings` (deployment operator: the master key or an operator
+session), so an operator can close public registration on a busy day without a
+restart. The override is stored in the database and reapplied at every start, so
+a restart does not silently reopen signup. Once set through the API it wins over
+the config file and the environment until it is set again through the same call;
+startup logs a warning when the stored value and the configured one disagree.
+Closing it refuses new registrations: an address an organization still wants (an
+invitee) can still claim its account, and an address that registered while
+signup was open can still finish verifying, so clearing a wave of unclaimed
+registrations is a separate step, through the blocked-emails list or by removing
+the accounts.
 
 ## Built-in tools and guardrails variables
 

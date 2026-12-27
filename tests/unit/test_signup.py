@@ -1334,3 +1334,22 @@ def test_the_kill_switch_override_survives_a_restart(tmp_path: Path) -> None:
 
     with _client(tmp_path, open_signup=True) as restarted:
         assert restarted.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is False
+
+
+def test_the_kill_switch_closes_the_reset_door_too(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """A password reset is not a side door round a closed kill switch.
+
+    The reset path reads ``open_signup`` in ``user_service``, not in the signup route, so
+    this pins that the live flip reaches it: a revoked invitee that an OPEN signup would
+    let claim through a reset gets nothing once the switch is thrown.
+    """
+    with _client(tmp_path, open_signup=True) as client:
+        invitation_id = _invited_identity(client, tmp_path, email="eve@example.com")
+        _cancel(client, invitation_id)
+        _set_open_signup(client, enabled=False)
+
+        mail_before = len(recorded_mail.sent)
+        response = client.post(f"{API_ROOT}/auth/password/reset", json={"email": "eve@example.com"})
+
+        assert response.status_code == 200
+        assert len(recorded_mail.sent) == mail_before

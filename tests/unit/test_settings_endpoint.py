@@ -515,6 +515,23 @@ def test_patch_open_signup_flips_the_live_config(tmp_path: Path) -> None:
     assert config.open_signup is False
 
 
+def test_the_app_serves_the_same_config_object_it_was_given(tmp_path: Path) -> None:
+    """Every live-kill-switch read path depends on there being ONE config object.
+
+    The OAuth identity adapter captures the config when the container builds it, so the
+    kill switch is only honest for OAuth first sign-ins while ``app.state.config`` IS the
+    caller's object. If a refactor ever copies or rebuilds it, this pin fails and the
+    adapter's captured value must be re-audited.
+    """
+    config = GatewayConfig(
+        database_url=f"sqlite:///{tmp_path / 'settings-one-object.db'}",
+        master_key=AUTH["Authorization"].removeprefix("Bearer "),
+    )
+    app = create_app(config)
+
+    assert app.state.config is config
+
+
 def test_patch_applies_float_and_clears_nullable_field(tmp_path: Path) -> None:
     config = GatewayConfig(
         database_url=f"sqlite:///{tmp_path / 'settings-float.db'}",
