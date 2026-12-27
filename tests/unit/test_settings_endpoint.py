@@ -126,6 +126,8 @@ def test_settings_defaults(tmp_path: Path) -> None:
     assert body["default_pricing"] is False
     assert body["require_pricing"] is True
     assert body["master_key_source"] == "configured"
+    # The signup kill switch reads back from the same endpoint that writes it.
+    assert body["open_signup"] is False
 
 
 def test_settings_reports_secret_key_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -500,8 +502,9 @@ def test_patch_applies_widened_settable_fields(tmp_path: Path) -> None:
 def test_patch_open_signup_flips_the_live_config(tmp_path: Path) -> None:
     """The kill switch field is accepted and applied, not silently dropped as an unknown field.
 
-    ``open_signup`` stays out of the dashboard's config view (it is OMITTED), so the
-    assertion is on the running config the signup paths read, not on the response body.
+    ``open_signup`` stays out of the dashboard's config view (it is OMITTED), but the
+    settings response carries it top level, so the write echoes the effective value here
+    rather than only on the public bootstrap.
     """
     config = GatewayConfig(
         database_url=f"sqlite:///{tmp_path / 'settings-open-signup.db'}",
@@ -513,6 +516,7 @@ def test_patch_open_signup_flips_the_live_config(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert config.open_signup is False
+    assert response.json()["open_signup"] is False
 
 
 def test_the_app_serves_the_same_config_object_it_was_given(tmp_path: Path) -> None:
