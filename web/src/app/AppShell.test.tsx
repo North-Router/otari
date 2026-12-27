@@ -237,6 +237,7 @@ const SETTINGS_WITH_PRICING: GatewaySettings = {
   model_discovery: true,
   default_pricing: true,
   require_pricing: false,
+  open_signup: false,
   master_key_source: "configured",
   secret_key_configured: true,
   config: [],

@@ -87,6 +87,13 @@ class GatewaySettings(BaseModel):
     model_discovery: bool
     default_pricing: bool
     require_pricing: bool
+    open_signup: bool = Field(
+        description=(
+            "Whether an unknown address may register with its own organization. Runtime-settable "
+            "through this endpoint (the signup kill switch); echoed here so the write and the read "
+            "agree without consulting the public bootstrap."
+        )
+    )
     master_key_source: Literal["configured", "generated"] = Field(
         description="Whether the dashboard master key is configured at startup or generated and stored by Otari."
     )
@@ -214,6 +221,7 @@ def _current_settings(config: GatewayConfig) -> GatewaySettings:
         model_discovery=config.model_discovery,
         default_pricing=config.default_pricing,
         require_pricing=config.require_pricing,
+        open_signup=config.open_signup,
         master_key_source="configured" if config.master_key is not None else "generated",
         secret_key_configured=secret_box_configured(),
         config=_config_fields(config),
