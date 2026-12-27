@@ -15,8 +15,10 @@ from gateway.services.runtime_settings_service import (
     MODEL_CACHE_TTL_SECONDS,
     MODEL_DISCOVERY_NEGATIVE_TTL_SECONDS,
     MODEL_DISCOVERY_TIMEOUT_SECONDS,
+    OPEN_SIGNUP,
     REJECT_USER_MISMATCH,
     REQUIRE_PRICING,
+    SETTABLE_KEYS,
     STREAM_MISSING_USAGE_POLICY,
     VISION_DESCRIBE_MODEL,
     VISION_STRATEGY,
@@ -99,3 +101,15 @@ def test_apply_override_default_pricing_updates_process_flag() -> None:
         assert default_pricing_enabled() is True
     finally:
         configure_default_pricing(False)
+
+
+def test_open_signup_is_settable_and_applies_to_the_config() -> None:
+    """The signup kill switch: settable, bool-typed, applied by plain setattr on the live config."""
+    assert OPEN_SIGNUP in SETTABLE_KEYS
+    assert validate_value(OPEN_SIGNUP, False) is False
+    with pytest.raises(ValueError):
+        validate_value(OPEN_SIGNUP, "yes")
+
+    config = GatewayConfig(open_signup=True)
+    apply_override(config, OPEN_SIGNUP, False)
+    assert config.open_signup is False

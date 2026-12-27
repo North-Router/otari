@@ -27309,6 +27309,8 @@ export interface components {
             models_dev_cache_ttl_seconds?: number | null;
             /** Models Dev Metadata */
             models_dev_metadata?: boolean | null;
+            /** Open Signup */
+            open_signup?: boolean | null;
             /** Pricing Refresh */
             pricing_refresh?: ("manual" | "review" | "auto") | null;
             /** Public Catalog */

@@ -1986,6 +1986,13 @@ address an organization of its own. The signup form needs [mail](#mail)
 configured either way, because it sends a verification link; a provider sign-in
 does not. See [Signup](sign-in.md#signup).
 
+Unlike most tenancy knobs, `open_signup` is also changeable at runtime through
+`PATCH /api/v1/settings` (master key), so an operator can close public
+registration on a busy day without a restart. The override is stored in the
+database and reapplied at every start, so a restart does not silently reopen
+signup; closing it this way still lets an address an organization still wants
+(an invitee) claim its account. Set it back with the same call.
+
 ## Built-in tools and guardrails variables
 
 `GET /api/v1/tool-settings` shows effective sandbox, web-search, and guardrail

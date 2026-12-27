@@ -1,5 +1,9 @@
 """SSRF gates (mcp_allow_*, web_search_allow_private_hosts, *_url) are deliberately not settable:
 loosening one is a security decision.
+
+``open_signup`` IS settable so an operator can close public registration the minute a launch goes
+loud, without a restart; every signup read path resolves the live config per request, and the
+override persists in the database across restarts.
 """
 
 from dataclasses import dataclass
@@ -30,6 +34,7 @@ VISION_DESCRIBE_MAX_TOKENS = "vision_describe_max_tokens"
 BUDGET_ESTIMATE_DEFAULT_OUTPUT_TOKENS = "budget_estimate_default_output_tokens"
 PRICING_REFRESH = "pricing_refresh"
 PUBLIC_CATALOG = "public_catalog"
+OPEN_SIGNUP = "open_signup"
 
 # Stored as a string in runtime_settings and parsed back per the key's spec; None is valid only for
 # a nullable string and is stored as empty.
@@ -68,6 +73,7 @@ _SPECS: dict[str, _Spec] = {
     VISION_DESCRIBE_MODEL: _Spec("str", nullable=True),
     PRICING_REFRESH: _Spec("str", options=PRICING_REFRESH_POLICIES),
     PUBLIC_CATALOG: _Spec("bool"),
+    OPEN_SIGNUP: _Spec("bool"),
 }
 
 SETTABLE_KEYS = tuple(_SPECS)

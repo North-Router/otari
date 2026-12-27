@@ -33803,6 +33803,17 @@
             ],
             "title": "Models Dev Metadata"
           },
+          "open_signup": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Signup"
+          },
           "pricing_refresh": {
             "anyOf": [
               {

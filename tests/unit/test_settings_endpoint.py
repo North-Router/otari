@@ -497,6 +497,24 @@ def test_patch_applies_widened_settable_fields(tmp_path: Path) -> None:
     assert by_key["stream_missing_usage_policy"]["value"] == "fail"
 
 
+def test_patch_open_signup_flips_the_live_config(tmp_path: Path) -> None:
+    """The kill switch field is accepted and applied, not silently dropped as an unknown field.
+
+    ``open_signup`` stays out of the dashboard's config view (it is OMITTED), so the
+    assertion is on the running config the signup paths read, not on the response body.
+    """
+    config = GatewayConfig(
+        database_url=f"sqlite:///{tmp_path / 'settings-open-signup.db'}",
+        master_key=AUTH["Authorization"].removeprefix("Bearer "),
+        open_signup=True,
+    )
+    with TestClient(create_app(config)) as client:
+        response = client.patch(f"{API_ROOT}/settings", headers=AUTH, json={"open_signup": False})
+
+    assert response.status_code == 200
+    assert config.open_signup is False
+
+
 def test_patch_applies_float_and_clears_nullable_field(tmp_path: Path) -> None:
     config = GatewayConfig(
         database_url=f"sqlite:///{tmp_path / 'settings-float.db'}",

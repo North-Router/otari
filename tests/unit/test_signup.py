@@ -1263,3 +1263,74 @@ def test_a_lapsed_verification_link_is_refused_without_proving_the_password(
         refused = client.post(f"{API_ROOT}/auth/verify-email", json={"token": token, "password": PASSWORD})
 
     assert refused.status_code == 400, refused.text
+
+
+# --- The signup kill switch: open_signup changed at runtime through the settings API ---
+
+_SETTINGS_AUTH = {"Authorization": f"Bearer {MASTER_KEY}"}
+
+
+def _set_open_signup(client: TestClient, *, enabled: bool) -> None:
+    response = client.patch(f"{API_ROOT}/settings", headers=_SETTINGS_AUTH, json={"open_signup": enabled})
+    assert response.status_code == 200, response.text
+
+
+def test_the_kill_switch_closes_signup_without_a_restart(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """A live flip from open to closed takes effect on the very next request.
+
+    The whole point of the knob: a launch goes loud, the operator PATCHes signup
+    shut, and strangers stop founding tenants without anything restarting. The
+    refusal is the same silent one a closed deployment always gives.
+    """
+    with _client(tmp_path, open_signup=True) as client:
+        assert client.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is True
+        _set_open_signup(client, enabled=False)
+        assert client.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is False
+
+        identities_before = _identity_count(tmp_path)
+        organizations_before = _organization_count(tmp_path)
+        mail_before = len(recorded_mail.sent)
+
+        assert _signup(client, email="stranger@example.com").status_code == 200
+
+        assert _identity_count(tmp_path) == identities_before
+        assert _organization_count(tmp_path) == organizations_before
+        assert len(recorded_mail.sent) == mail_before
+
+
+def test_the_kill_switch_leaves_invited_addresses_claimable(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """Closing signup refuses strangers, not the addresses an organization still wants."""
+    with _client(tmp_path, open_signup=True) as client:
+        _set_open_signup(client, enabled=False)
+        _invited_identity(client, tmp_path, email="ada@example.com")
+
+        token = _captured_verification_link(recorded_mail, client, email="ada@example.com")
+
+        assert (
+            client.post(f"{API_ROOT}/auth/verify-email", json={"token": token, "password": PASSWORD}).status_code == 200
+        )
+
+
+def test_the_kill_switch_reopens_signup(tmp_path: Path, recorded_mail: RecordingTransport) -> None:
+    """The switch is a switch: reopening is the same PATCH, and registration resumes."""
+    with _client(tmp_path) as client:
+        before = _identity_count(tmp_path)
+        _set_open_signup(client, enabled=True)
+
+        assert _signup(client, email="stranger@example.com").status_code == 200
+
+        assert _identity_count(tmp_path) == before + 1
+
+
+def test_the_kill_switch_override_survives_a_restart(tmp_path: Path) -> None:
+    """A restart must not silently reopen signup: the override is a database row, not memory.
+
+    The second client boots with ``open_signup: true`` in its config file, which is
+    exactly what prod carries; only the persisted override keeps it closed.
+    """
+    with _client(tmp_path, open_signup=True) as client:
+        _set_open_signup(client, enabled=False)
+        assert client.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is False
+
+    with _client(tmp_path, open_signup=True) as restarted:
+        assert restarted.get(f"{API_ROOT}/bootstrap").json()["open_signup"] is False
