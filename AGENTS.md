@@ -18,6 +18,7 @@ Root `CLAUDE.md` is a `@AGENTS.md` import; always edit `AGENTS.md`, never `CLAUD
   - `make lint-workflows` runs `zizmor` when touching `.github/workflows/` or `.github/actions/`.
 - **Tests**:
   - `make test-unit` / `make test-integration` / `make test-libs` / `make test-frameworks`.
+  - Full-suite unit runs go through `otari-test` when it is on PATH (`make test-unit` does this automatically): it refuses uncommitted trees (commit first), caches pass/fail per commit sha, and serializes runs across agents — never re-run what the cache already covers for your HEAD. Do not invoke `pytest tests/unit` wholesale to bypass it; single-file/single-test debugging runs are fine. `make test-unit OTARI_TEST=` forces plain pytest.
   - Dashboard tests: `pnpm --dir web test` (use `pnpm`, never `npm`).
   - Dashboard screens: read `web/design/DESIGN.md` before you add or change anything a person sees, and follow its four steps. The last is to look: `LOOK=/people pnpm --dir web run e2e:look` saves pictures of that route.
   - Dashboard lines: a page never draws its own; the shared components do (`web/design/lines.md`). After a dashboard change, build and run `pnpm --dir web run e2e:lines`, which measures every route. `-g "/budgets"` narrows it.

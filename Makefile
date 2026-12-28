@@ -82,11 +82,28 @@ web/node_modules/.install-stamp: web/pnpm-lock.yaml web/package.json web/pnpm-wo
 # with `make test PYTEST_WORKERS=8` where the server can take it.
 PYTEST_WORKERS ?= 4
 
+# Prefer the serialized, cached unit-test runner when it is installed
+# (North-Router/otari-test-runner, `otari-test` on PATH): it refuses
+# uncommitted trees, caches pass/fail per commit sha, and holds a
+# system-wide lock so concurrent agents share one run instead of
+# repeating it. It runs the unit suite only; integration stays here.
+# Force plain pytest with `make test-unit OTARI_TEST=`.
+OTARI_TEST ?= $(shell command -v otari-test 2>/dev/null)
+
 test:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST)
+	uv run pytest -v -n $(PYTEST_WORKERS) tests/integration
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit tests/integration
+endif
 
 test-unit:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST)
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit
+endif
 
 test-integration:
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/integration
