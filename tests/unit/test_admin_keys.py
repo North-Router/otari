@@ -32,6 +32,7 @@ from gateway.core.unit_of_work import UnitOfWork
 from gateway.main import create_app
 from gateway.models.api_keys import APIKey
 from gateway.models.tenancy import DashboardSession, Organization, User, Workspace
+from gateway.models.users import User as AttributionUser
 from gateway.repositories.api_keys import ApiKeyRepositories
 from gateway.repositories.organizations import OrganizationRepositories
 from gateway.services.api_keys import ApiKeyService
@@ -98,6 +99,13 @@ def _rows() -> tuple[list[object], list[APIKey], dict[str, str], uuid.UUID]:
     beta_one = Workspace(id=uuid.UUID("bbbbbbbb-0000-4000-8000-0000000000bb"), name="Beta one", organization_id=_BETA)
     users = _users()
     alpha_user, beta_user = str(users[0].id), str(users[1].id)
+    # ``api_keys.user_id`` is a FK to the attribution table, not the identity
+    # table: mint the rows the production flows mint, so the seeded keys are
+    # rows a real database would accept.
+    attributions = [
+        AttributionUser(user_id=alpha_user, alias=f"User {alpha_user}"),
+        AttributionUser(user_id=beta_user, alias=f"User {beta_user}"),
+    ]
     keys = [
         _key("k1", alpha_one.id, user_id=alpha_user, created_at=_EPOCH + timedelta(days=3)),
         _key("k2", alpha_one.id, user_id=alpha_user, is_active=False, created_at=_EPOCH + timedelta(days=1)),
@@ -112,6 +120,7 @@ def _rows() -> tuple[list[object], list[APIKey], dict[str, str], uuid.UUID]:
             alpha_two,
             beta_one,
             *users,
+            *attributions,
         ],
         keys,
         {"alpha_user": alpha_user, "beta_user": beta_user},

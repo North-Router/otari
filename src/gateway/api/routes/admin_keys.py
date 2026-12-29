@@ -43,7 +43,11 @@ async def list_deployment_keys(
     ] = None,
     workspace_id: Annotated[uuid.UUID | None, Query(description="Narrow to keys in this workspace.")] = None,
     is_active: Annotated[
-        bool | None, Query(description="Narrow to active keys when true, revoked ones when false.")
+        bool | None,
+        Query(
+            description="Narrow to enabled keys when true, disabled ones (revoked included) "
+            "when false. Expiry is not considered."
+        ),
     ] = None,
 ) -> DeploymentKeysPublic:
     """List this deployment's API keys, newest first, with the id as the tie-break.

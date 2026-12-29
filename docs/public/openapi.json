@@ -41499,7 +41499,7 @@
             }
           },
           {
-            "description": "Narrow to active keys when true, revoked ones when false.",
+            "description": "Narrow to enabled keys when true, disabled ones (revoked included) when false. Expiry is not considered.",
             "in": "query",
             "name": "is_active",
             "required": false,
@@ -41512,7 +41512,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Narrow to active keys when true, revoked ones when false.",
+              "description": "Narrow to enabled keys when true, disabled ones (revoked included) when false. Expiry is not considered.",
               "title": "Is Active"
             }
           }

@@ -30251,7 +30251,7 @@ export interface operations {
                 organization_id?: string | null;
                 /** @description Narrow to keys in this workspace. */
                 workspace_id?: string | null;
-                /** @description Narrow to active keys when true, revoked ones when false. */
+                /** @description Narrow to enabled keys when true, disabled ones (revoked included) when false. Expiry is not considered. */
                 is_active?: boolean | null;
             };
             header?: never;
