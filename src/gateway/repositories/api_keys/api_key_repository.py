@@ -3,7 +3,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Never
 
-from sqlalchemy import Update, case, func, inspect, select, update
+from sqlalchemy import ColumnElement, Update, case, func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,6 +83,69 @@ class ApiKeyRepository(BaseRepository[APIKey, Never, Never]):
             .group_by(organization_id)
         )
         return {organization: count for organization, count in result.all()}
+
+    def _deployment_conditions(
+        self,
+        *,
+        user_id: str | None,
+        organization_id: uuid.UUID | None,
+        workspace_id: uuid.UUID | None,
+        is_active: bool | None,
+    ) -> list[ColumnElement[bool]]:
+        """One list of filter conditions for both the page and the count query, so the two cannot drift."""
+        organization = organization_group_column()
+        return [
+            condition
+            for condition in (
+                None if user_id is None else APIKey.user_id == user_id,
+                None if organization_id is None else organization == organization_id,
+                None if workspace_id is None else APIKey.workspace_id == workspace_id,
+                None if is_active is None else APIKey.is_active.is_(is_active),
+            )
+            if condition is not None
+        ]
+
+    async def deployment_keys(
+        self,
+        *,
+        user_id: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = None,
+        is_active: bool | None = None,
+        skip: int = 0,
+        limit: int = 100,
+    ) -> list[APIKey]:
+        """A page of deployment-wide keys, newest first, with ``id`` breaking creation-time ties."""
+        statement = (
+            join_to_organization(select(APIKey).select_from(APIKey), APIKey.workspace_id)
+            .where(
+                *self._deployment_conditions(
+                    user_id=user_id, organization_id=organization_id, workspace_id=workspace_id, is_active=is_active
+                )
+            )
+            .order_by(APIKey.created_at.desc(), APIKey.id)
+            .offset(skip)
+            .limit(limit)
+        )
+        result = await self.db.execute(statement)
+        return list(result.scalars().all())
+
+    async def deployment_key_count(
+        self,
+        *,
+        user_id: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = None,
+        is_active: bool | None = None,
+    ) -> int:
+        """Every key matching the filters, or the deployment total without them; never a page size."""
+        statement = join_to_organization(select(func.count()).select_from(APIKey), APIKey.workspace_id).where(
+            *self._deployment_conditions(
+                user_id=user_id, organization_id=organization_id, workspace_id=workspace_id, is_active=is_active
+            )
+        )
+        result = await self.db.execute(statement)
+        return int(result.scalar_one())
 
     async def revoke_by_hash(self, key_hash: str) -> None:
         """Possession of a key grants revocation of that credential only, and no caller can undo it."""
