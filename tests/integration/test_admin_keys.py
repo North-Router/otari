@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.models.api_keys import APIKey
 from gateway.models.tenancy import DashboardSession, Organization, OrganizationMember, User, Workspace
+from gateway.models.users import User as AttributionUser
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
 
 from .conftest import declared_test_providers, shared_test_config
@@ -77,6 +78,10 @@ def _identity(
     session.add(user)
     session.commit()
     session.refresh(user)
+    # ``api_keys.user_id`` is a FK to the attribution table, not the identity
+    # table, so mint the row the production flows would mint before any key
+    # names this identity.
+    session.add(AttributionUser(user_id=str(user.id), alias=f"User {user.id}"))
     session.add(
         OrganizationMember(organization_id=organization_id, user_id=user.id, role=role, status=membership_status)
     )
