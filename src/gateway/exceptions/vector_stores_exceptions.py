@@ -13,8 +13,8 @@ from gateway.exceptions import (
     TenancyForbiddenError,
     TenancyNotFoundError,
     TenancyValidationError,
+    scope_challenge,
 )
-from gateway.exceptions.api_keys_exceptions import scope_challenge
 from gateway.types.key_scope import KeyScope
 
 
@@ -84,6 +84,28 @@ class EmbeddingModelChangeRefusedError(TenancyValidationError):
         )
 
 
+class ReindexInProgressError(TenancyConflictError):
+    def __init__(self, reindex_id: str, model: str) -> None:
+        super().__init__(
+            f"The vector store is already being re-indexed to {model} ({reindex_id}). Cancel that first, or wait for it"
+        )
+
+
+class ReindexUnnecessaryError(TenancyValidationError):
+    def __init__(self, model: str) -> None:
+        super().__init__(f"The vector store already uses {model} with that dimension")
+
+
+class ReindexNotPausedError(TenancyConflictError):
+    def __init__(self, status: str) -> None:
+        super().__init__(f"Only a paused re-index can be resumed; this one is {status}")
+
+
+class ReindexOverError(TenancyConflictError):
+    def __init__(self, status: str) -> None:
+        super().__init__(f"The re-index is {status}, so it can no longer be cancelled")
+
+
 class ConnectionInUseError(TenancyConflictError):
     def __init__(self, stores: int) -> None:
         super().__init__(
@@ -120,11 +142,20 @@ class ConnectionChangedError(TenancyConflictError):
         )
 
 
+class ConnectionMovedMeanwhileError(TenancyConflictError):
+    def __init__(self) -> None:
+        super().__init__(
+            "The workspace's vector database connection changed while this request was being checked, so the key sent "
+            "was not saved. Read the connection, then send the request again."
+        )
+
+
 class ConnectionChangeRefusedError(TenancyConflictError):
     def __init__(self) -> None:
         super().__init__(
             "The connection's provider and api_base cannot change while vector stores are recorded on it, empty "
-            "ones included. Delete or forget the stores first, or change only the key and the defaults."
+            "ones included. Delete or forget the stores first, or change only the key, the CA certificate and the "
+            "defaults."
         )
 
 
@@ -146,6 +177,20 @@ class VectorDatabaseUnavailableError(TenancyError):
         super().__init__(
             f"The vector database could not complete the request ({reason}). Otari could not confirm what the "
             "database did, so it kept its records as they were; try again."
+        )
+
+
+class WorkspacePostgresDisabledError(VectorDatabaseUnavailableError):
+    """The operator has not allowed workspaces a PostgreSQL database of their own, so none is dialed."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+
+    def __init__(self) -> None:
+        TenancyError.__init__(
+            self,
+            "This deployment does not allow a workspace's own PostgreSQL vector database. An operator who trusts the "
+            "workspaces' database servers can set vector_store_workspace_postgres_enabled: true in config.yml, or "
+            "OTARI_VECTOR_STORE_WORKSPACE_POSTGRES_ENABLED=true.",
         )
 
 

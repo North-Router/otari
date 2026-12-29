@@ -6387,6 +6387,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/organizations/me/traces/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity
+         * @description What the sessions of a window spent and used, by session, model and branch for each quarter of an hour.
+         *
+         *     ``end`` defaults to now and never passes it, ``start`` defaults to a day before ``end``, and the
+         *     window is at most the deployment's trace retention long. One that holds too much starts later, at
+         *     the ``start`` of the answer. The filters pick sessions as the list does, and each session comes
+         *     whole, with what ran before ``start`` or after ``end``. One that called no model is left out.
+         */
+        get: operations["organization-traces-trace_activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/organizations/me/traces/audit/break-glass": {
         parameters: {
             query?: never;
@@ -8762,6 +8787,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/traces/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity
+         * @description What the sessions of a window spent and used, by session, model and branch for each quarter of an hour.
+         *
+         *     ``end`` defaults to now and never passes it, ``start`` defaults to a day before ``end``, and the
+         *     window is at most the deployment's trace retention long. One that holds too much starts later, at
+         *     the ``start`` of the answer. The filters pick sessions as the list does, and each session comes
+         *     whole, with what ran before ``start`` or after ``end``. One that called no model is left out.
+         */
+        get: operations["traces-trace_activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/traces/audit/break-glass": {
         parameters: {
             query?: never;
@@ -10834,7 +10884,8 @@ export interface paths {
          * @description Connect the workspace's vector database, or replace the connection. Workspace owners and admins only.
          *
          *     ``api_base`` must reach public addresses only. A connection that vector stores use cannot move to another
-         *     database; only its key and defaults can change.
+         *     database; only its key, its CA certificate and defaults can change. The password in a PostgreSQL ``api_base`` is
+         *     taken out of it and kept as ``api_key`` is.
          */
         put: operations["vector-stores-put_vector_database_connection"];
         post?: never;
@@ -11452,6 +11503,101 @@ export interface components {
         ActiveOrganizationUpdateRequest: {
             /** Name */
             name: string;
+        };
+        /** ActivityModelPublic */
+        ActivityModelPublic: {
+            /** Id */
+            id: string;
+            /** Provider */
+            provider: string | null;
+        };
+        /**
+         * ActivitySessionsPublic
+         * @description One entry per session that called a model, by start.
+         */
+        ActivitySessionsPublic: {
+            /** Harness */
+            harness: (string | null)[];
+            /** Id */
+            id: string[];
+            /** Name */
+            name: (string | null)[];
+            /** Workspace Id */
+            workspace_id: string[];
+        };
+        /**
+         * ActivityTaskPublic
+         * @description A branch of a repository, as sessions with receipts on report it.
+         */
+        ActivityTaskPublic: {
+            /** Branch */
+            branch: string;
+            /** Repo */
+            repo: string;
+        };
+        /**
+         * ActivityWorkPublic
+         * @description One entry per session, model and branch in each quarter of an hour, by time. A call is in the quarter it
+         *     began in. Times are epoch milliseconds.
+         */
+        ActivityWorkPublic: {
+            /**
+             * At
+             * @description When the first call began.
+             */
+            at: number[];
+            /**
+             * Cache Read
+             * @description Tokens of `tokens_in` read from the provider's cache, 0 when unknown.
+             */
+            cache_read: number[];
+            /**
+             * Cost
+             * @description USD. What a session cost beside its calls is with its last one, so they add up to its cost.
+             */
+            cost: number[];
+            /**
+             * Failed
+             * @description How many calls failed. With those of `took`, they are all the calls: an attempt a fallback recovered is none of its own, and adds its time, tokens and cost only where it used or cost anything.
+             */
+            failed: number[];
+            /**
+             * Model
+             * @description Index into `models`, or -1.
+             */
+            model: number[];
+            /**
+             * Ms
+             * @description How long all of the calls took, added up.
+             */
+            ms: number[];
+            /**
+             * Session
+             * @description Index into `sessions`.
+             */
+            session: number[];
+            /**
+             * Task
+             * @description Index into `tasks` of the branch its receipt is under, or -1.
+             */
+            task: number[];
+            /**
+             * Tokens In
+             * @description Input tokens, cache reads and writes included.
+             */
+            tokens_in: number[];
+            /** Tokens Out */
+            tokens_out: number[];
+            /**
+             * Took
+             * @description How long each call that did not fail took, in tenths of a second.
+             */
+            took: number[][];
+            /**
+             * Until
+             * @description When the last call ended, which can be after the quarter has.
+             */
+            until: number[];
         };
         /**
          * AgentModelRecommendation
@@ -16399,8 +16545,9 @@ export interface components {
          *     A workspace manager forgetting a store leaves a record with ``reason`` null and ``forgotten_by`` the manager.
          *     A removal Otari gave up on leaves one with ``forgotten_by`` ``otari`` and ``reason`` saying why:
          *     ``connection_removed`` (the workspace's connection was gone with nothing kept of it), ``database_changed`` (the
-         *     deployment's database is no longer the store's) or ``unreachable`` (the database could not be reached for a
-         *     day). With ``file_id`` set, the record is of that file's chunks in the
+         *     deployment's database is no longer the store's), ``database_not_allowed`` (the deployment does not allow
+         *     workspaces a database of this kind, so it was not contacted) or ``unreachable`` (the database could not be
+         *     reached for a day). With ``file_id`` set, the record is of that file's chunks in the
          *     listed collections, those whose ``ingestion_id`` is one of ``generations``; without, of the collections whole.
          *
          *     ``api_base`` is the connection's, without any query, fragment or user info it carried. For a store on a former
@@ -24095,7 +24242,7 @@ export interface components {
          * @description Why a removal from a vector database was given up and listed with the forgotten stores.
          * @enum {string}
          */
-        RemovalGivenUp: "connection_removed" | "database_changed" | "unreachable";
+        RemovalGivenUp: "connection_removed" | "database_changed" | "database_not_allowed" | "unreachable";
         /** RequestPasswordResetRequest */
         RequestPasswordResetRequest: {
             /**
@@ -26560,6 +26707,30 @@ export interface components {
              */
             object: "list";
         };
+        /**
+         * TraceActivityPublic
+         * @description What the sessions of a window came to, by column.
+         */
+        TraceActivityPublic: {
+            /** End */
+            end: number;
+            /** Models */
+            models: components["schemas"]["ActivityModelPublic"][];
+            /**
+             * Organization Id
+             * @description The organization this answers for, or null where it is the whole deployment.
+             */
+            organization_id: string | null;
+            sessions: components["schemas"]["ActivitySessionsPublic"];
+            /**
+             * Start
+             * @description The window served, in epoch milliseconds.
+             */
+            start: number;
+            /** Tasks */
+            tasks: components["schemas"]["ActivityTaskPublic"][];
+            work: components["schemas"]["ActivityWorkPublic"];
+        };
         /** TraceBucketPublic */
         TraceBucketPublic: {
             /**
@@ -28099,6 +28270,8 @@ export interface components {
             default_embedding_model: string | null;
             /** Has Api Key */
             has_api_key: boolean;
+            /** Has Ca Certificate */
+            has_ca_certificate: boolean;
             /**
              * Id
              * Format: uuid
@@ -28107,8 +28280,15 @@ export interface components {
             /** Last4 */
             last4: string | null;
             last_probe: components["schemas"]["ConnectionProbe"];
+            /**
+             * Notice
+             * @description What still depends on the settings a change just replaced. Null anywhere else.
+             */
+            notice?: string | null;
             /** Provider */
             provider: string;
+            /** Region */
+            region: string | null;
             /**
              * Updated At
              * Format: date-time
@@ -28132,12 +28312,22 @@ export interface components {
             api_base?: string | null;
             /** Api Key */
             api_key?: string | null;
+            /**
+             * Ca Certificate
+             * @description PostgreSQL only: the PEM certificates of the authority that signed the database server's certificate, for one that public authorities do not vouch for, as Amazon RDS and Supabase use. Certificates only, never a private key. They replace the public authorities for this connection.
+             */
+            ca_certificate?: string | null;
             /** Default Embedding Dimension */
             default_embedding_dimension?: number | null;
             /** Default Embedding Model */
             default_embedding_model?: string | null;
             /** Provider */
             provider?: string | null;
+            /**
+             * Region
+             * @description Applies to indexes created from now on.
+             */
+            region?: string | null;
         };
         /**
          * VectorDatabaseConnectionWrite
@@ -28146,23 +28336,33 @@ export interface components {
         VectorDatabaseConnectionWrite: {
             /**
              * Api Base
-             * @description The database's URL. It must reach public addresses only.
+             * @description The database's URL, such as `https://host:6333` for Qdrant or `postgresql://user@host:5432/database` for PostgreSQL. It must reach public addresses only. The password in a PostgreSQL address is stored as `api_key` is, encrypted, and never shown again. Leave it out for pinecone, which has one address; every other provider needs it.
              */
-            api_base: string;
+            api_base?: string | null;
             /**
              * Api Key
-             * @description The database's key, if it takes one.
+             * @description The database's key, if it takes one. For PostgreSQL, the user's password, which it requires.
              */
             api_key?: string | null;
+            /**
+             * Ca Certificate
+             * @description PostgreSQL only: the PEM certificates of the authority that signed the database server's certificate, for one that public authorities do not vouch for, as Amazon RDS and Supabase use. Certificates only, never a private key. They replace the public authorities for this connection.
+             */
+            ca_certificate?: string | null;
             /** Default Embedding Dimension */
             default_embedding_dimension?: number | null;
             /** Default Embedding Model */
             default_embedding_model?: string | null;
             /**
              * Provider
-             * @description The any-vector provider, such as qdrant.
+             * @description The any-vector provider: qdrant, pinecone, or pgvector where the deployment sets `vector_store_workspace_postgres_enabled`.
              */
             provider: string;
+            /**
+             * Region
+             * @description Where Otari creates indexes, as cloud/region, for a provider that has regions. Left out, pinecone uses aws/us-east-1.
+             */
+            region?: string | null;
         };
         /**
          * VectorStoreCreateRequest
@@ -40661,6 +40861,56 @@ export interface operations {
             };
         };
     };
+    "organization-traces-trace_activity": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "organization-traces-list_organization_break_glass_reads": {
         parameters: {
             query?: {
@@ -44567,6 +44817,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TraceListPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "traces-trace_activity": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityPublic"];
                 };
             };
             /** @description Validation Error */

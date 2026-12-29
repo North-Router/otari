@@ -1,17 +1,38 @@
+import json
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Never
 
-from sqlalchemy import ColumnElement, and_, delete, false, func, or_, select, true, update
+from sqlalchemy import (
+    ColumnElement,
+    String,
+    and_,
+    case,
+    cast,
+    delete,
+    exists,
+    false,
+    func,
+    insert,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 
 from gateway.core.database import database_refusal
 from gateway.core.sql import dialect_name, json_member_in, readable_json
 from gateway.core.unit_of_work import UnitOfWork
-from gateway.models.vector_stores import VectorStoreFile, VectorStoreFileStatus
+from gateway.models.vector_stores import (
+    VectorStoreFile,
+    VectorStoreFilePublication,
+    VectorStoreFileStatus,
+)
 from gateway.repositories.base_repository import BaseRepository
+from gateway.repositories.vector_stores.vector_store_job_repository import failed_in_run, in_a_run
 from gateway.repositories.vector_stores.vector_store_repository import (
     FOREIGN_KEY_VIOLATION,
     UNIQUE_VIOLATION,
@@ -45,6 +66,12 @@ class PublishedFile:
     matches: bool
 
 
+@dataclass(frozen=True)
+class ServedFile:
+    published_generation: uuid.UUID
+    attributes: dict[str, Any] | None
+
+
 def attributes_match(dialect: str, attributes: Any, search_filter: SearchFilter) -> ColumnElement[bool]:
     """Whether ``attributes``, read by ``readable_json``, satisfy a filter ``check_filter`` has let through."""
     if isinstance(search_filter, CompoundFilter):
@@ -54,12 +81,41 @@ def attributes_match(dialect: str, attributes: Any, search_filter: SearchFilter)
     return json_member_in(dialect, attributes, search_filter.key, value if isinstance(value, list) else [value])
 
 
+def _generation_in(index_version: int) -> ColumnElement[uuid.UUID | None]:
+    """A file's generation in one index of its store, None where it has none.
+
+    The file's row counts first: an instance of the version before publications writes only that. The lookup is
+    a subquery because PostgreSQL answers a join by reading far more than the page asked for.
+    """
+    publication = (
+        select(VectorStoreFilePublication.generation)
+        .where(
+            VectorStoreFilePublication.vector_store_id == VectorStoreFile.vector_store_id,
+            VectorStoreFilePublication.file_id == VectorStoreFile.file_id,
+            VectorStoreFilePublication.index_version == index_version,
+        )
+        .correlate(VectorStoreFile)
+        .scalar_subquery()
+    )
+    return case(
+        (VectorStoreFile.index_version == index_version, VectorStoreFile.published_generation), else_=publication
+    )
+
+
 def _published(vector_store_id: str, index_version: int) -> tuple[ColumnElement[bool], ...]:
     return (
         VectorStoreFile.vector_store_id == vector_store_id,
-        VectorStoreFile.index_version == index_version,
         VectorStoreFile.status == VectorStoreFileStatus.COMPLETED,
-        VectorStoreFile.published_generation.is_not(None),
+        _generation_in(index_version).is_not(None),
+        VectorStoreFile.removing_at.is_(None),
+    )
+
+
+def _missing(vector_store_id: str, index_version: int) -> tuple[ColumnElement[bool], ...]:
+    return (
+        VectorStoreFile.vector_store_id == vector_store_id,
+        VectorStoreFile.status == VectorStoreFileStatus.COMPLETED,
+        _generation_in(index_version).is_(None),
         VectorStoreFile.removing_at.is_(None),
     )
 
@@ -205,17 +261,245 @@ class VectorStoreFileRepository(BaseRepository[VectorStoreFile, Never, Never]):
     async def change(self, row: VectorStoreFile, values: dict[str, Any]) -> VectorStoreFile:
         return await self.update(row, values)
 
+    async def publish(
+        self,
+        row: VectorStoreFile,
+        *,
+        index_version: int,
+        generation: uuid.UUID,
+        chunk_count: int,
+        usage_bytes: int,
+    ) -> None:
+        """Record what one index serves of the file. The caller locks the file."""
+        await self.db.execute(
+            delete(VectorStoreFilePublication)
+            .where(
+                VectorStoreFilePublication.vector_store_id == row.vector_store_id,
+                VectorStoreFilePublication.file_id == row.file_id,
+                VectorStoreFilePublication.index_version == index_version,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self.db.add(
+            VectorStoreFilePublication(
+                vector_store_id=row.vector_store_id,
+                file_id=row.file_id,
+                index_version=index_version,
+                generation=generation,
+                chunk_count=chunk_count,
+                usage_bytes=usage_bytes,
+            )
+        )
+        await self.db.flush()
+
+    async def served_generations(self, vector_store_id: str, file_id: str) -> list[uuid.UUID]:
+        """The generations of the file that an index of its store serves, which no cleanup may delete. An older
+        instance records its own on the file's row alone.
+        """
+        result = await self.db.execute(
+            select(VectorStoreFilePublication.generation)
+            .where(
+                VectorStoreFilePublication.vector_store_id == vector_store_id,
+                VectorStoreFilePublication.file_id == file_id,
+            )
+            .union(
+                select(VectorStoreFile.published_generation).where(
+                    VectorStoreFile.vector_store_id == vector_store_id,
+                    VectorStoreFile.file_id == file_id,
+                    VectorStoreFile.published_generation.is_not(None),
+                )
+            )
+        )
+        return list(result.scalars())
+
+    async def served_by_index(self, row: VectorStoreFile) -> dict[int, uuid.UUID]:
+        """The version of every index serving the file, with its generation there."""
+        result = await self.db.execute(
+            select(VectorStoreFilePublication.index_version, VectorStoreFilePublication.generation).where(
+                VectorStoreFilePublication.vector_store_id == row.vector_store_id,
+                VectorStoreFilePublication.file_id == row.file_id,
+            )
+        )
+        served = {version: generation for version, generation in result.all()}
+        if row.published_generation is not None:
+            served[row.index_version] = row.published_generation
+        return served
+
+    async def largest_served(
+        self, vector_store_id: str, index_version: int, *, besides: str, limit: int
+    ) -> list[tuple[str, uuid.UUID]]:
+        """Other files this index serves, those of most chunks first, with their generation in it."""
+        generation = _generation_in(index_version)
+        result = await self.db.execute(
+            select(VectorStoreFile.file_id, generation)
+            .where(*_published(vector_store_id, index_version), VectorStoreFile.file_id != besides)
+            .order_by(VectorStoreFile.chunk_count.desc(), VectorStoreFile.file_id)
+            .limit(limit)
+        )
+        return [(file_id, served) for file_id, served in result.all() if served is not None]
+
+    async def serves(self, vector_store_id: str, index_version: int, file_id: str, generation: uuid.UUID) -> bool:
+        """Whether this index still serves this generation of the file."""
+        result = await self.db.execute(
+            select(VectorStoreFile.file_id).where(
+                *_published(vector_store_id, index_version),
+                VectorStoreFile.file_id == file_id,
+                _generation_in(index_version) == generation,
+            )
+        )
+        return result.first() is not None
+
+    async def record_publications(self, vector_store_id: str, index_version: int) -> None:
+        """Record what the files' own rows say this index serves, where an older instance wrote only those. Each
+        insert locks its file, so they go in the order a purge locks files.
+        """
+        await self.db.execute(
+            insert(VectorStoreFilePublication)
+            .from_select(
+                ["vector_store_id", "file_id", "index_version", "generation", "chunk_count", "usage_bytes"],
+                select(
+                    VectorStoreFile.vector_store_id,
+                    VectorStoreFile.file_id,
+                    VectorStoreFile.index_version,
+                    VectorStoreFile.published_generation,
+                    VectorStoreFile.chunk_count,
+                    VectorStoreFile.usage_bytes,
+                )
+                .where(
+                    *_published(vector_store_id, index_version),
+                    VectorStoreFile.index_version == index_version,
+                    ~exists().where(
+                        VectorStoreFilePublication.vector_store_id == VectorStoreFile.vector_store_id,
+                        VectorStoreFilePublication.file_id == VectorStoreFile.file_id,
+                        VectorStoreFilePublication.index_version == index_version,
+                    ),
+                )
+                .order_by(VectorStoreFile.file_id),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    async def withdraw_index(self, vector_store_id: str, index_version: int) -> None:
+        """Forget what this index served, once it is being dropped."""
+        await self.db.execute(
+            delete(VectorStoreFilePublication)
+            .where(
+                VectorStoreFilePublication.vector_store_id == vector_store_id,
+                VectorStoreFilePublication.index_version == index_version,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    async def count_completed(self, vector_store_id: str) -> int:
+        result = await self.db.execute(
+            select(func.count())
+            .select_from(VectorStoreFile)
+            .where(
+                VectorStoreFile.vector_store_id == vector_store_id,
+                VectorStoreFile.status == VectorStoreFileStatus.COMPLETED,
+                VectorStoreFile.removing_at.is_(None),
+            )
+        )
+        return int(result.scalar_one())
+
+    async def count_missing(self, vector_store_id: str, index_version: int) -> int:
+        """How many searchable files this index does not serve."""
+        result = await self.db.execute(
+            select(func.count()).select_from(VectorStoreFile).where(*_missing(vector_store_id, index_version))
+        )
+        return int(result.scalar_one())
+
+    async def count_failed(self, vector_store_id: str, index_version: int, reindex_id: str) -> tuple[int, int]:
+        """How many of the files this index misses the run failed on, and how many of those nobody agreed to leave
+        out.
+        """
+        owner, file_id = VectorStoreFile.vector_store_id, VectorStoreFile.file_id
+        result = await self.db.execute(
+            select(
+                func.count(), func.count(case((failed_in_run(reindex_id, owner, file_id, waived=False), file_id)))
+            ).where(*_missing(vector_store_id, index_version), failed_in_run(reindex_id, owner, file_id))
+        )
+        failed, unwaived = result.one()
+        return int(failed), int(unwaived)
+
+    async def missing(self, vector_store_id: str, index_version: int, *, reindex_id: str, limit: int) -> list[str]:
+        """Searchable files this index does not serve and the run has not queued, by file id, held against removal.
+        One being removed is passed over.
+        """
+        if dialect_name(self.db) != "postgresql":
+            await self.db.execute(delete(VectorStoreFile).where(false()))
+        result = await self.db.execute(
+            select(VectorStoreFile.file_id)
+            .where(
+                *_missing(vector_store_id, index_version),
+                ~in_a_run(reindex_id, VectorStoreFile.vector_store_id, VectorStoreFile.file_id),
+            )
+            .order_by(VectorStoreFile.file_id)
+            .limit(limit)
+            .with_for_update(read=True, key_share=True, skip_locked=True, of=VectorStoreFile)
+        )
+        return list(result.scalars())
+
+    async def missing_among(
+        self, vector_store_id: str, index_version: int, file_ids: Sequence[str] | None
+    ) -> list[str]:
+        """Which of these files, or of all with None, are searchable and not served by this index, locked, by file
+        id.
+        """
+        if dialect_name(self.db) != "postgresql":
+            await self.db.execute(delete(VectorStoreFile).where(false()))
+        query = (
+            select(VectorStoreFile.file_id)
+            .where(*_missing(vector_store_id, index_version))
+            .order_by(VectorStoreFile.file_id)
+            .with_for_update()
+        )
+        if file_ids is None:
+            return list((await self.db.execute(query)).scalars())
+        found: list[str] = []
+        for start in range(0, len(file_ids), _IDS_PER_QUERY):
+            some = VectorStoreFile.file_id.in_(file_ids[start : start + _IDS_PER_QUERY])
+            found.extend((await self.db.execute(query.where(some))).scalars())
+        return found
+
+    async def fail(self, vector_store_id: str, messages: dict[str, str]) -> None:
+        """These files are not searchable any more. The caller locks them."""
+        if messages:
+            await self.db.execute(
+                update(VectorStoreFile),
+                [
+                    {
+                        "vector_store_id": vector_store_id,
+                        "file_id": file_id,
+                        "status": VectorStoreFileStatus.FAILED,
+                        "last_error_code": "server_error",
+                        "last_error_message": message[:1024],
+                        "chunk_count": 0,
+                        "usage_bytes": 0,
+                    }
+                    for file_id, message in messages.items()
+                ],
+            )
+
+    async def chunking_strategies(self, vector_store_id: str) -> list[dict[str, Any]]:
+        """Every way the store's files were cut."""
+        written = cast(VectorStoreFile.chunking_strategy, String)
+        result = await self.db.execute(
+            select(func.min(written)).where(VectorStoreFile.vector_store_id == vector_store_id).group_by(written)
+        )
+        return [json.loads(strategy) for strategy in result.scalars()]
+
     async def remove(self, row: VectorStoreFile) -> None:
         await self.delete(row)
 
     async def published_among(
         self, vector_store_id: str, file_ids: Collection[str], index_version: int, *, matching: SearchFilter | None
-    ) -> dict[str, VectorStoreFile]:
-        """These files where a search may serve them and ``matching`` selects them, by file id."""
+    ) -> dict[str, ServedFile]:
+        """These files where a search of this index may serve them and ``matching`` selects them, by file id."""
         if not file_ids:
             return {}
         named = list(file_ids)
-        query = select(VectorStoreFile).where(
+        query = select(VectorStoreFile.file_id, _generation_in(index_version), VectorStoreFile.attributes).where(
             *_published(vector_store_id, index_version), VectorStoreFile.file_id.in_(named)
         )
         if matching is not None:
@@ -233,8 +517,8 @@ class VectorStoreFileRepository(BaseRepository[VectorStoreFile, Never, Never]):
                     select(read.c.file_id).where(attributes_match(dialect, read.c.attributes, matching))
                 )
             )
-        result = await self.db.execute(query.execution_options(populate_existing=True))
-        return {row.file_id: row for row in result.scalars()}
+        result = await self.db.execute(query)
+        return {file_id: ServedFile(generation, attributes) for file_id, generation, attributes in result}
 
     async def published(
         self,
@@ -245,7 +529,7 @@ class VectorStoreFileRepository(BaseRepository[VectorStoreFile, Never, Never]):
         after: str | None,
         limit: int,
     ) -> Sequence[PublishedFile]:
-        """The files whose published generation a search may serve, ordered by file id, from just past ``after``.
+        """The files a search of this index may serve, with their generation in it, by file id from past ``after``.
 
         Each says whether its attributes, as they are now, satisfy ``matching``. One
         that does not is returned too, so a caller can bound the files it reads.
@@ -253,7 +537,7 @@ class VectorStoreFileRepository(BaseRepository[VectorStoreFile, Never, Never]):
         dialect = dialect_name(self.db)
         page = select(
             VectorStoreFile.file_id,
-            VectorStoreFile.published_generation,
+            _generation_in(index_version).label("generation"),
             readable_json(dialect, VectorStoreFile.attributes).label("attributes"),
         ).where(*_published(vector_store_id, index_version))
         if after is not None:
@@ -261,6 +545,6 @@ class VectorStoreFileRepository(BaseRepository[VectorStoreFile, Never, Never]):
         rows = page.order_by(VectorStoreFile.file_id).limit(limit).subquery()
         matches = true() if matching is None else attributes_match(dialect, rows.c.attributes, matching)
         result = await self.db.execute(
-            select(rows.c.file_id, rows.c.published_generation, matches.label("matches")).order_by(rows.c.file_id)
+            select(rows.c.file_id, rows.c.generation, matches.label("matches")).order_by(rows.c.file_id)
         )
         return [PublishedFile(file_id, generation, bool(matched)) for file_id, generation, matched in result]

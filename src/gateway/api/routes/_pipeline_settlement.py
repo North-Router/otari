@@ -105,14 +105,12 @@ from gateway.core.error_codes import (
     error_reason_of,
 )
 from gateway.core.metered_pricing import (
-    ChargeLine,
     billable_usage_of,
     priced_per_request,
     quantize_cost,
 )
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.core.usage import (
-    cache_read_tokens_of,
     cache_tokens_in_prompt_of,
     cache_write_1h_tokens_of,
     cache_write_tokens_of,
@@ -121,6 +119,7 @@ from gateway.core.usage import (
     provider_reported_cost_of,
     provider_web_searches_of,
     reasoning_tokens_of,
+    reported_cache_read_tokens_of,
     service_tier_of,
 )
 from gateway.exceptions import TenancyError
@@ -349,7 +348,7 @@ async def record_usage(
         usage_log.prompt_tokens = usage_data.prompt_tokens
         usage_log.completion_tokens = usage_data.completion_tokens
         usage_log.total_tokens = usage_data.total_tokens
-        usage_log.cache_read_tokens = cache_read_tokens_of(usage_data)
+        usage_log.cache_read_tokens = reported_cache_read_tokens_of(usage_data)
         usage_log.cache_write_tokens = cache_write_tokens_of(usage_data)
         usage_log.cache_write_1h_tokens = cache_write_1h_tokens_of(usage_data)
         usage_log.reasoning_tokens = reasoning_tokens_of(usage_data)
@@ -404,7 +403,7 @@ async def record_usage(
             if usage_data and provider and (resolved is None or is_estimated_rate(resolved))
             else None
         )
-        priced: tuple[Decimal, dict[str, int], list[ChargeLine]] | None = None
+        priced = None
         if reported is not None:
             pricing_source = REPORTED_SOURCE
             usage_log.cost = reported.cost
@@ -416,7 +415,7 @@ async def record_usage(
         elif usage_data:
             _warn_unpriced_model(f"{provider}:{model}" if provider else model)
         if resolved is not None and priced is not None:
-            cost, meters, breakdown = priced
+            cost, meters, breakdown, usage_log.token_rates = priced
             pricing_source = resolved.source
             usage_log.cost = cost
             usage_log.billing_meters = meters
@@ -428,6 +427,7 @@ async def record_usage(
     # No rate entry produced a fixed override amount, so the row names none; a rate no completion
     # meter reads held nothing, so the row keeps no cost.
     if cost_override is not None and estimate_settles(resolved.pricing if resolved is not None else None):
+        usage_log.token_rates = None
         usage_log.cost = to_usd(cost_override)
         usage_log.pricing_source = None
         usage_log.pricing_reference = None
@@ -438,6 +438,7 @@ async def record_usage(
     if at_least is not None and resolved is not None and estimate_settles(resolved.pricing):
         floor = to_usd(at_least.estimate(resolved.pricing))
         if usage_log.cost is None or usage_log.cost < floor:
+            usage_log.token_rates = None
             usage_log.cost = floor
             usage_log.pricing_breakdown = None
             usage_log.pricing_source = None

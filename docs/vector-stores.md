@@ -19,8 +19,13 @@ served: attach files one at a time.
 ## Supported databases
 
 Otari reaches a database through [any-vector](https://github.com/mozilla-ai/otari/tree/main/any-vector).
-Today that is Qdrant, Cloud or self-hosted. Keyword and hybrid search need
-Qdrant 1.20 or later.
+Today that is:
+
+| Database | `provider` | Needs |
+| --- | --- | --- |
+| Qdrant, Cloud or self-hosted | `qdrant` | 1.20 or later for keyword and hybrid search |
+| PostgreSQL, self-hosted or from a provider | `pgvector` | The pgvector extension, 0.8.0 or later. For a workspace's own database, a setting the operator turns on. See [PostgreSQL with pgvector](#postgresql-with-pgvector). |
+| Pinecone, its serverless indexes | `pinecone` | A key that may create indexes. See [Pinecone](#pinecone) for what Otari creates in your project. |
 
 ## Connect your database
 
@@ -43,7 +48,7 @@ curl -X PUT http://localhost:8000/api/v1/workspaces/<workspace-id>/vector-databa
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/v1/workspaces/{workspace_id}/vector-database` | Read the connection. Any member of the workspace may. The key is never returned, only `last4`. |
+| `GET /api/v1/workspaces/{workspace_id}/vector-database` | Read the connection. Any member of the workspace may. The key is never returned, only `last4`, and no part of a PostgreSQL password: `has_api_key` says one is set. |
 | `PUT /api/v1/workspaces/{workspace_id}/vector-database` | Create or replace the connection. |
 | `PATCH /api/v1/workspaces/{workspace_id}/vector-database` | Change the fields sent. |
 | `DELETE /api/v1/workspaces/{workspace_id}/vector-database` | Remove it. Refused (409) while a vector store uses it. See [after a connection is deleted](#after-a-connection-is-deleted-or-moved). |
@@ -58,30 +63,350 @@ Rules the connection follows:
   yourself and configure it as the deployment's database (below).
 - **A key needs https.** A connection that holds an `api_key` must have an
   `https://` `api_base`, on `PUT` and on `PATCH`, so the key is never sent in
-  the clear. A database without a key may use `http://`.
+  the clear. A database without a key may use `http://`. PostgreSQL is always
+  reached over TLS, with the server's certificate verified.
 - **The key is encrypted** with `OTARI_SECRET_KEY`, as provider keys are.
+- **Some providers have one address.** Leave `api_base` out for Pinecone; any
+  other value is refused. Every other provider needs it, and none takes
+  Pinecone's address.
 - **A connection that stores use cannot move.** Its `provider` and `api_base`
-  are fixed while any store is recorded on it, an empty one included; its key
-  and defaults can change. A new `api_base` on a connection that holds a key needs the key in the
+  are fixed while any store is recorded on it, an empty one included; its key,
+  `ca_certificate` and defaults can change. A new `api_base` on a connection that holds a key needs the key in the
   same request, since the next call would send it there.
 - **A failed test is an answer, not an error.** `POST .../test` answers 200
   with `last_probe.ok` false and `last_probe.error` naming the kind of failure.
 
-#### After a connection is deleted or moved
+### PostgreSQL with pgvector
+
+A workspace can connect a PostgreSQL database of its own only where the operator
+has turned it on. It is off by default:
+
+```yaml
+vector_store_workspace_postgres_enabled: true
+```
+
+Turn it on where you trust the database servers your workspaces connect, such
+as one team's self-hosted gateway. A server you do not control should not be
+allowed yet, so leave it off on a deployment open to others. Otari checks and
+bounds what these servers answer (see [Poolers and
+connections](#poolers-and-connections)); that is a limit, not a guarantee.
+
+Set it the same on every instance and worker. While it is off, connecting,
+changing or testing such a database answers 403 and names the setting. If you
+turn it off later, the connections already stored are not used: a search that
+needs the database and a new store answer 403 (a search with no file to look in
+still answers an empty page), files being ingested fail and can be attached again once it is
+on, and data of deleted stores waiting to be removed is given up after a day and
+listed with the [forgotten stores](#forgetting-a-store-whose-database-is-gone),
+reason `database_not_allowed`, for you to delete by hand.
+Such a connection can still be deleted, or replaced by one to another kind of database.
+
+[The deployment's own database](#the-deployments-database) does not need the
+setting.
+
+Connect a PostgreSQL database that has the
+[pgvector](https://github.com/pgvector/pgvector) extension by its connection
+string:
+
+```bash
+curl -X PUT http://localhost:8000/api/v1/workspaces/<workspace-id>/vector-database \
+  -H "Otari-Key: <master-key>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "provider": "pgvector",
+    "api_base": "postgresql://otari@db.example.com:5432/app",
+    "api_key": "<password>",
+    "default_embedding_model": "openai:text-embedding-3-small",
+    "default_embedding_dimension": 1536
+  }'
+```
+
+You can also paste the string as your provider shows it, password included, and
+leave `api_key` out. Otari takes the password out and stores it as it stores a
+key: encrypted, and never returned.
+
+#### Prepare the database
+
+Otari never installs the extension, which takes rights its user should not have.
+Install it once, then give Otari a user of its own:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE ROLE otari LOGIN PASSWORD '<password>';
+CREATE SCHEMA otari AUTHORIZATION otari;
+```
+
+That is all the user needs where every user may connect to the database and use
+the schema the extension is in, as PostgreSQL's defaults allow. Otherwise add
+`GRANT CONNECT ON DATABASE app TO otari` and `GRANT USAGE ON SCHEMA <schema> TO
+otari`. pgvector 0.8.0 is the oldest Otari takes; install the newest your
+provider offers, since later releases fix bugs in it.
+
+Otari makes one table per store, in a schema named `otari`, and touches nothing
+else. To use another schema, add `?schema=<name>` to the address. A connection
+that stores use cannot change its schema, any more than its server.
+
+#### Change the password or the user
+
+**The same user with a new password** is always accepted. Change it in
+PostgreSQL, then send it as `api_key` with `PATCH`. For the deployment's
+database, change it where it already is, in `vector_store_database_url` or in
+`vector_store_database_api_key`, and restart: Otari does not start with a
+password in both. Calls fail with `authentication` between the two steps.
+
+**Another user** is part of the address, so on a workspace's connection it is a
+move: `PUT` and `PATCH` answer 409 while any store is recorded on the
+connection, an empty one included. Do not hand the tables to another user or
+take rights from the current one while there are stores: Otari goes on signing
+in as the current user. To replace it, delete the workspace's stores, change the
+connection, and keep the old user as it is until [their removals
+end](#after-a-connection-is-deleted-or-moved), about a day as a rule, since
+Otari still signs in as it to remove what those stores left. The new user needs the rights above.
+
+The deployment's database takes another user while stores are on it. A table
+belongs to the user that made it, and only its owner can drop it, so go in the
+order below. From step 2 on, starting Otari with the old user again is not
+enough to go back: it has no rights on the tables the new user makes or is
+given. To go back, stop Otari, swap the membership with
+`REVOKE otari FROM otari_new; GRANT otari_new TO otari;`, and only then start it
+with the old user. If step 5 has run, let the old user sign in again first, with
+`ALTER ROLE otari LOGIN;`.
+
+1. In that database, as a superuser, make the new user a member of the old one.
+   It can then use and drop every table there is:
+
+   ```sql
+   CREATE ROLE otari_new LOGIN PASSWORD '<password>';
+   GRANT otari TO otari_new;
+   GRANT USAGE, CREATE ON SCHEMA otari TO otari_new;
+   ```
+
+   Give it directly any other right the old user was granted, such as `CONNECT`.
+   Then sign in to that database as `otari_new`, from where Otari runs, and
+   check that this answers `t` twice. Nothing has changed for Otari yet:
+
+   ```sql
+   SELECT pg_has_role('otari', 'USAGE'), has_schema_privilege('otari', 'CREATE');
+   ```
+2. Change the user in `vector_store_database_url`, and the password. Stop every
+   instance and worker before the first one starts with the new user: one still
+   on the old user cannot use a store made with the new one.
+3. Once they all run as the new user, hand over the tables the old one owns in
+   the schema, with their indexes, and nothing else:
+
+   ```sql
+   DO $$
+   DECLARE
+     store regclass;
+   BEGIN
+     FOR store IN
+       SELECT oid FROM pg_class
+       WHERE relnamespace = 'otari'::regnamespace AND relowner = 'otari'::regrole AND relkind = 'r'
+     LOOP
+       EXECUTE format('ALTER TABLE %s OWNER TO otari_new', store);
+     END LOOP;
+   END $$;
+   ```
+
+4. Take the membership away, so that the new user stands on its own:
+
+   ```sql
+   ALTER SCHEMA otari OWNER TO otari_new;
+   REVOKE otari FROM otari_new;
+   ```
+
+   Check it: search a store made before the change, then create a store, ingest
+   a file into it, search it and delete it. If one fails, `GRANT otari TO
+   otari_new` gives the rights back while you find the one that is missing.
+5. Only then retire the old user:
+
+   ```sql
+   ALTER ROLE otari NOLOGIN;
+   ```
+
+#### What a connection test says
+
+`POST .../test` says what is missing. `last_probe.error` is one of these, beside
+the general ones such as `authentication`, `network` and `timeout`:
+
+| `last_probe.error` | What to do |
+| --- | --- |
+| `extension_missing` | Run `CREATE EXTENSION vector` in this database. |
+| `extension_too_old` | Update pgvector to 0.8.0 or later. |
+| `certificate_refused` | The server's certificate could not be verified. Send `ca_certificate`, and check that the address uses the host name on the certificate. |
+| `database_not_found` | The server has no database of the name in the address. |
+| `permission_denied` | Let the user create tables in the schema. |
+| `read_only` | The address leads to a read replica. Use the primary's. |
+
+#### TLS and the CA certificate
+
+On a workspace's connection, Otari always verifies the server's certificate and
+its host name, as `sslmode=verify-full` does. An address that asks for `require`
+or `verify-ca` is accepted and verified in full all the same; one that asks for
+less is refused. [The deployment's database](#the-deployments-database) follows
+the `sslmode` its URL gives, and `require` there does not verify the certificate.
+
+Otari does not support channel binding, so an address with
+`channel_binding=require`, as Neon shows it, is refused. Remove that parameter;
+a workspace's connection still verifies the certificate and the host name.
+
+Some providers sign their servers' certificates with an authority of their own,
+which no system knows, Amazon RDS and Supabase among them. Download the
+provider's certificate and send its text as `ca_certificate`:
+
+```bash
+jq -n --rawfile ca provider-ca.pem '{ca_certificate: $ca}' |
+  curl -X PATCH http://localhost:8000/api/v1/workspaces/<workspace-id>/vector-database \
+    -H "Otari-Key: <master-key>" -H "Content-Type: application/json" -d @-
+```
+
+It must hold PEM certificates and nothing else, a private key least of all, in
+at most 262,144 characters. It replaces the public authorities for this
+connection. Reads show only `has_ca_certificate`; send `null` to remove it. A
+server whose certificate does not carry the host name you connect to cannot be
+used, even with its CA certificate.
+
+#### Poolers and connections
+
+Each Otari process holds at most four connections per sign-in, opened when
+needed and closed after 30 seconds without use. The four are those in use or
+ready for it: one that is closing can overlap with the next for a moment. A
+sign-in is one address, user,
+password and CA certificate, so the limit is not one for the whole database:
+after you change the password, connections with the old one can stay open beside
+the new ones until they have gone 30 seconds without use, and workspaces that
+connect one database as different users have four each. Count four for every
+sign-in and process, and twice that while a password changes. A pooler in
+front, such as PgBouncer, works in session and in transaction mode.
+
+Otari checks and bounds what the server answers, and ends a connection that
+breaks those rules, which `last_probe.error` shows as `network`. Limits a
+healthy server can meet:
+
+- TLS 1.2 needs an ECDHE cipher, which every current server and pooler offers.
+- The server's certificates are together at most about 16 KB.
+- A password is stored with at most 100,000 `scram_iterations` (PostgreSQL's
+  default is 4,096).
+
+The answers being read from every workspace's PostgreSQL database together hold
+at most 32 MB in one Otari process. Past that the largest search fails with
+"too much is being read from vector databases at once" and can be made again.
+
+#### Limits and search
+
+- Vectors have at most 4,000 dimensions. Up to 2,000 they are stored in full,
+  and above that at half the precision, which is what pgvector can index.
+- A chunk's text and attributes are together at most 64 KiB. A chunk with more
+  than 32 KiB of text, such as a table padded with long runs of spaces, is cut in
+  parts, each its own record with a `chunk_part` field.
+- Vector search uses an approximate index. When it finds fewer chunks than
+  asked, Otari searches again without the index, so a narrow filter still finds
+  every chunk it matches.
+- Hybrid search is always there. Its keyword half ranks with PostgreSQL's
+  `ts_rank`, which counts how often a word occurs but not how rare it is across
+  the store, as Qdrant's BM25 does.
+- Words are matched as written, in lower case, in every language: `refund` does
+  not find `refunds`. English words such as `the` and `what` are left out of the
+  query. Those of other languages are not, so a question in another language
+  leans more on them; `search_mode: "vector"` avoids that.
+
+### Pinecone
+
+A key is all it takes:
+
+```json
+{
+  "provider": "pinecone",
+  "api_key": "<pinecone-key>",
+  "region": "aws/us-east-1",
+  "default_embedding_model": "openai:text-embedding-3-small"
+}
+```
+
+The key must be allowed to list and create indexes and to read and write data.
+One that may not create them fails a file with "the key may not create indexes".
+
+**Otari creates the indexes.** A Pinecone index holds vectors of one width, in
+one region, for good. So Otari creates one the first time a store needs it,
+named for example `otari-1536-cosine-aws-us-east-1`, and keeps each store in a
+namespace of its own there. Stores with vectors of the same width share the
+index. A first file can wait up to a minute while its index gets ready.
+
+**Otari never deletes an index.** Deleting a store deletes its namespace.
+Deleting the connection leaves the indexes, empty once the stores' data is gone;
+delete them in Pinecone's console if you want them gone.
+
+**`region` says where new indexes go**, as `cloud/region`. Left out, it is
+`aws/us-east-1`, the only region Pinecone's free plan offers. Changing it moves
+nothing: a store with data stays where it is and keeps working.
+
+**Your plan's limits apply.** On the free plan that is 5 indexes, so stores of at
+most 5 different vector widths, and 100 stores in each. Past a limit, a file
+fails and its message names the limit. Attach it again once there is room.
+Pinecone also holds at most 100,000 bytes of text in a record. A chunk over that,
+such as a table padded with long runs of spaces, is cut in parts, each its own
+record with a `chunk_part` field.
+
+**A new key must be for the same project.** Every Pinecone project has the same
+address, so Otari looks for one of the workspace's collections with the new key
+before it saves it. While stores have data, it refuses (400) a key that finds
+none of them, or any new key while Pinecone does not answer.
+
+**Keep the old key valid for a day after deleting your last store.** With no
+store left to look for, a new key is saved even when Otari could not tell whose
+project it is for. Data still waiting to be [deleted](#deleting) is then removed
+with the old key, and the answer's `notice` says so. If you revoke the old key
+first, Otari tries the new one, and uses it only where it finds the data. Where
+it finds none, the removal is retried for a day and then listed with the
+[forgotten stores](#forgetting-a-store-whose-database-is-gone), even if nothing
+was left.
+
+**A file is completed once searches find it.** Pinecone's searches see a write a
+moment after it is made, usually under a second. Otari waits for that, for at
+most two minutes, then completes the file anyway and logs a warning.
+
+**Removed chunks go a moment after Pinecone accepts the delete.** A removal
+counts as finished once Pinecone has taken it. Someone searching the project
+directly can still see the chunks until its searches catch up, usually under a
+second. Otari's own search leaves them out from the start.
+
+**A key change while a first file is ingested leaves an empty namespace, for a
+while.** The store then takes a new name for its collection, such as
+`otari_<store id>_v1_1a2b3c4d`, and a worker deletes the old namespace with the
+key it was made with. The store never goes back to the old name, so this is safe
+even if you put the old key back. The old key must stay valid for this too, and
+the answer's `notice` says so. If the namespace cannot be deleted for a day, it is
+listed with the forgotten stores under its own name.
+
+**Upgrade first.** Connect Pinecone only once every instance and worker runs a
+version that supports it: an older one cannot ingest into it or delete from it.
+
+### After a connection is deleted or moved
 
 Deleting a connection, or the workspace that holds it, answers at once, and the
 connection is gone from every read, list and test straight away; a new one can
 be made at once. If data of deleted stores is still waiting to be removed from
 the database (see [Deleting](#deleting)), Otari keeps the old address and key
 until that removal ends, then erases them: about a day at most, once the window
-for late writes has passed, or once it still fails 24 hours after it was made. The key stays encrypted as
+for late writes has passed, or once it still fails 24 hours after it was made.
+The exception is a removal that Otari keeps putting off because it is itself
+busy, reading too much from PostgreSQL databases at once: that one is not given
+up, and its address and encrypted key are kept until it runs, however long that
+takes. The operator sees it as `outcome="deferred"` in the
+`otari_vector_store_removals_total` counter. The key stays encrypted as
 it was, nothing in the API or the dashboard can read or use it, and it is erased
 as soon as the last of those removals is done or given up. With nothing
 waiting, the delete erases everything at once.
 
 Pointing a connection at another `api_base` works the same way: for up to a
-day, Otari still contacts the old address with the old key to remove deleted
-stores' data there, and deletes nothing on the new one.
+day, or longer for a removal put off as above, Otari still contacts the old
+address with the old key to remove deleted stores' data there, and deletes
+nothing on the new one.
+
+On PostgreSQL those removals also use the CA certificate saved with them, which
+can no longer be changed: let them finish before you give the server a
+certificate that CA does not validate, or they are given up and listed with the
+forgotten stores, for you to delete by hand.
 
 Erasing the account that owned the workspace blanks a kept key at once, as it
 does the workspace's live keys. The removals waiting on it then fail, and are
@@ -93,7 +418,17 @@ On a deployment you run, the operator can configure one database for every
 workspace that has not connected its own. This one may be on a private network,
 and may use `http://` even with a key: it is the operator's own network, and a
 self-hosted Qdrant on it often runs without TLS. Use `https://` wherever the
-traffic leaves a network you trust.
+traffic leaves a network you trust. Pinecone is always reached over `https://`:
+Otari does not start with an `http://` address for it.
+
+For PostgreSQL, `vector_store_database_url` is `postgresql://user@host:5432/database`
+and `vector_store_database_api_key` the user's password. The server's
+certificate is verified unless the URL says otherwise: add `?sslmode=disable`
+for a server without TLS, `?sslmode=require` for TLS with a certificate that is
+not checked, or `?sslrootcert=/path/to/ca.pem` to name the authority that signed
+it. `sslrootcert` goes with `verify-ca` or `verify-full`, the default, and is
+refused beside another `sslmode`. Give it a database of its own rather than the gateway's: a large ingestion
+would compete with every request for it.
 
 ```yaml
 vector_store_database_provider: qdrant
@@ -104,13 +439,33 @@ vector_store_default_embedding_model: openai:text-embedding-3-small
 vector_store_default_embedding_dimension: 1536
 ```
 
+For Pinecone, leave `vector_store_database_url` out, and set
+`vector_store_database_region` if new indexes should go elsewhere than
+`aws/us-east-1`. The URL cannot tell two Pinecone projects apart, so
+`vector_store_database_name` is required: give it another value whenever you
+change to a key of another project. If you forget, Otari logs a warning at
+startup when the key finds none of the stores it looks for, at most 10. A
+removal that does not find a store's collection is not taken as done either: it
+is retried for a day, then listed with the forgotten stores as
+`database_changed`. The same happens if you deleted the namespace yourself.
+
+After a move to another Pinecone project, a namespace whose creation was cut
+short just before the move can stay behind, empty, in the former project. Delete
+it by hand: its name starts with `otari_<store id>_v`. If you forgot to change
+`vector_store_database_name`, the forgotten stores may not list it.
+
 A store remembers which database it was created on. Connecting a workspace
 database later does not move the stores already on the deployment's.
 
 The store records the database by `vector_store_database_name` when it is set,
 and by the URL otherwise. Changing `vector_store_database_api_key` is always
-fine. With a name, the URL's host, port and scheme can change too, as long as
-the name stays. Without one, a new URL reads as another database: deleting a
+fine, except to another Pinecone project's (above). For Pinecone, change it when
+no removal is waiting: Otari cannot tell a new key of the same project from
+another project's, so a store already deleted once, but not yet a second time,
+can end up listed with the forgotten stores although nothing is left. With a name, the URL's host,
+port and scheme can change too, as long as the name stays; on PostgreSQL the
+user can change even without one, in [this order](#change-the-password-or-the-user).
+Without one, a new URL reads as another database: deleting a
 store made before still answers at once, but the worker does not look for its
 chunks on the new server, where it would find nothing and lose track of the
 ones still on the old one. It keeps trying for a day, then lists the removal
@@ -365,7 +720,7 @@ default size differs, files fail with a dimension mismatch. Create the store
 again to fix it. The number is the index version, so a later re-index can build
 its collection beside the one in use. When the dimension is not known, the
 collection is created once the first file is ingested. A file whose vectors are
-wider than the database holds (65,536 dimensions on Qdrant) fails, and leaves
+wider than the database holds (65,536 dimensions on Qdrant, 20,000 on Pinecone, 4,000 on PostgreSQL) fails, and leaves
 the store unpinned and without a collection.
 
 If creating a store fails once its collection exists (the workspace's
@@ -380,7 +735,7 @@ it left and its workspace:
   be gone.
 - "whether a store owns it is unknown": Otari could not check in time whether
   the store was saved after all, so it did not try to drop the collection. Check
-  before dropping it by hand: its name is `otari_<store id>_v1`, and if that
+  before dropping it by hand: its name starts with `otari_<store id>_v1`, and if that
   store exists (`GET /api/v1/vector_stores/<store id>` with a key of the
   workspace), the collection is the store's and must stay.
 
@@ -475,7 +830,8 @@ stores](#forgetting-a-store-whose-database-is-gone), with `reason` saying why:
 | `reason` | What happened |
 | --- | --- |
 | `unreachable` | Your database could not be reached or refused the delete for a day, or its key could not be decrypted. |
-| `database_changed` | The store is on the deployment's database, which is no longer configured, or is configured as another one (see above). |
+| `database_changed` | The store is on the deployment's database, which is no longer configured, or is configured as another one (see above), or its Pinecone key does not find the store's collection. |
+| `database_not_allowed` | The store is on a workspace's PostgreSQL database and [the deployment does not allow those](#postgresql-with-pgvector). Otari did not contact it, so what the record names is still there to delete by hand. |
 | `connection_removed` | The connection was gone and nothing of it was kept, as when it was deleted outside Otari. |
 
 Every process with `vector_store_ingestion_enabled` runs these removals, up to
@@ -489,13 +845,15 @@ down to every 30 seconds, and goes back to the interval once a file or store is
 removed through it. Within a process, the two never work at once on databases
 with the same provider and address, whichever connection they are reached
 through and however the address is written. So one that does not answer keeps
-one of the two waiting, at most 25 seconds a try, while the other goes on with
+one of the two waiting, 25 seconds a try as a rule, while the other goes on with
 other databases' removals. One server reached under two host names counts as
-two databases, and each process has its own two.
+two databases, and each process has its own two. All Pinecone connections share
+one address, so they count as one database here.
 
 The `otari_vector_store_removals_total` counter counts removals finished
-(`outcome="deleted"`), failed tries (`retried`) and removals given up
-(`given_up`). Each failed try and each removal given up also logs a warning,
+(`outcome="deleted"`), failed tries (`retried`), tries put off for a minute
+because Otari was reading too much from every database at once (`deferred`, which
+never counts toward giving up) and removals given up (`given_up`). Each failed try and each removal given up also logs a warning,
 once per wait rather than once per pass. A record given up names the database's
 provider and address as they were when the removal was made, so it still says
 where the chunks are once the connection or the workspace is gone. A workspace's
@@ -838,7 +1196,7 @@ the query.
 
 ### Hybrid or vector search
 
-Where your database can run hybrid search (Qdrant 1.20 or later), Otari runs it:
+Where your database can run hybrid search (Qdrant 1.20 or later, PostgreSQL, Pinecone), Otari runs it:
 vector and keyword search fused by your database. Otherwise it runs vector
 search. The page says which in `search_mode` (`hybrid` or `vector`, or `null`
 when the store had nothing to search), an Otari addition. A request can choose
@@ -968,6 +1326,7 @@ response does:
 | An option, filter or query Otari refuses (see above) | 400 | No |
 | The key lacks `files:read` or `inference:run` | 403 | No |
 | The key reaches no such store | 404 | No |
+| The search needs a workspace's PostgreSQL database and the deployment does not allow those | 403 | No |
 | The store is being deleted | 409 | No |
 | The model the store is pinned to no longer resolves on the deployment | 409 | No |
 | The key is over its rate limit | 429 | No |
