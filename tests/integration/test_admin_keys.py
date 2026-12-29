@@ -118,7 +118,7 @@ def _key(
 
 @pytest.fixture
 def world(client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]) -> _World:
-    """Alpha holding two workspaces and four keys, Beta one workspace and one key, an operator in Beta only."""
+    """Alpha holding two workspaces and three keys, Beta one workspace and one key, an operator in Beta only."""
     # One master-key call provisions the tenancy root, so the organizations built
     # below sit beside a real default rather than replacing it.
     assert client.get(f"{API_ROOT}/organizations/me", headers=master_key_header).status_code == status.HTTP_200_OK
