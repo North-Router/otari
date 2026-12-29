@@ -343,9 +343,9 @@ def test_main_discovers_tests_root_and_fails_on_overlay_import(tmp_path: Path, m
     _write(tmp_path, "src/gateway/__init__.py", "")
     _write(tmp_path, "tests/unit/test_thing.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "tests/unit/test_thing.py", "from gateway.overlay.billing import charge\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 @pytest.mark.parametrize(
@@ -391,9 +391,9 @@ def test_main_walks_the_light_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     _write(tmp_path, "src/gateway/__init__.py", "")
     _write(tmp_path, "tests/unit/test_thing.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "cli/src/otari_agent/hook.py", "from gateway.core.config import load_config\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 @pytest.mark.parametrize("relative_path", ["src/any_search/_api.py", "tests/test_fake.py", "scripts/record_fixture.py"])
@@ -439,9 +439,9 @@ def test_main_walks_the_libraries_tests_included(tmp_path: Path, monkeypatch: py
     _write(tmp_path, "src/gateway/__init__.py", "")
     _write(tmp_path, "tests/unit/test_thing.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "any-fetch/tests/conformance/test_conformance.py", "import gateway\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def test_main_refuses_to_run_without_a_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -449,11 +449,11 @@ def test_main_refuses_to_run_without_a_library(tmp_path: Path, monkeypatch: pyte
     _write(tmp_path, "tests/unit/test_thing.py", "")
     _point_main_at(tmp_path, monkeypatch)
     monkeypatch.setitem(check.LIBRARY_ROOTS, "any_search", tmp_path / "missing")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def test_real_gateway_tree_is_clean() -> None:
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
 
 
 def test_the_gateway_package_is_an_allowed_top_level_package(tmp_path: Path) -> None:
@@ -482,9 +482,9 @@ def test_main_fails_on_a_new_top_level_package(tmp_path: Path, monkeypatch: pyte
     _write(tmp_path, "src/gateway/__init__.py", "")
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/otari_probe/__init__.py", "")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def test_a_service_may_not_import_the_feature_registry(tmp_path: Path) -> None:
@@ -626,9 +626,9 @@ def test_main_fails_on_a_service_that_imports_a_database_library(
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
     monkeypatch.setattr(check, "FLAT_MODULE_BASELINE", ("gateway/services/thing_service.py",))
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/services/thing_service.py", "from sqlalchemy import select\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def _use_empty_flat_module_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -702,9 +702,9 @@ def test_main_fails_on_a_new_top_level_service_module(tmp_path: Path, monkeypatc
     _write(tmp_path, "src/gateway/services/__init__.py", "")
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/services/things.py", "")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 _TRANSACTION_REMEDY = "only a Unit of Work block ends a transaction"
@@ -841,13 +841,13 @@ def test_main_fails_on_a_commit_outside_the_unit_of_work(tmp_path: Path, monkeyp
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
     monkeypatch.setattr(check, "FLAT_MODULE_BASELINE", ("gateway/services/thing_service.py",))
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(
         tmp_path,
         "src/gateway/services/thing_service.py",
         "async def save(db: object) -> None:\n    await db.commit()\n",
     )
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 _UNIT_OF_WORK_REMEDY = (
@@ -910,13 +910,13 @@ def test_main_fails_on_a_unit_of_work_built_outside_the_factory(
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
     monkeypatch.setattr(check, "FLAT_MODULE_BASELINE", ("gateway/services/thing_service.py",))
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(
         tmp_path,
         "src/gateway/services/thing_service.py",
         "def build(db: object) -> object:\n    return UnitOfWork(db)\n",
     )
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def test_only_the_module_level_factory_is_exempt(tmp_path: Path) -> None:
@@ -1159,9 +1159,9 @@ def test_main_fails_on_a_package_named_for_no_domain(tmp_path: Path, monkeypatch
     _write(tmp_path, "src/gateway/services/__init__.py", "")
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/services/billing/__init__.py", "")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 def test_main_fails_on_a_new_module_in_a_package_on_the_domain_name_baseline(
@@ -1172,9 +1172,9 @@ def test_main_fails_on_a_new_module_in_a_package_on_the_domain_name_baseline(
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
     monkeypatch.setattr(check, "DOMAIN_NAME_BASELINE", {"gateway/services/tenancy/": ("__init__.py",)})
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/services/tenancy/invite.py", "")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 _DOMAINS = {"gadgets", "things", "widgets"}
@@ -1272,9 +1272,9 @@ def test_main_fails_on_an_import_of_another_domains_repositories(
     _write(tmp_path, "src/gateway/repositories/things/__init__.py", "")
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/core/thing.py", "from gateway.repositories.things import ThingRepository\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 _SERVICE_PACKAGE_REMEDY = "code outside a domain imports what its service package root exports"
@@ -1345,9 +1345,9 @@ def test_main_fails_on_an_import_below_a_service_package_root(tmp_path: Path, mo
     _write(tmp_path, "src/gateway/services/things/_store.py", "")
     _write(tmp_path, "tests/__init__.py", "")
     _point_main_at(tmp_path, monkeypatch)
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(tmp_path, "src/gateway/core/thing.py", "from gateway.services.things._store import Store\n")
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 _THING = "gateway.models.things.Thing"
@@ -1608,11 +1608,11 @@ def test_main_fails_on_a_second_module_that_uses_a_model(tmp_path: Path, monkeyp
     _point_main_at(tmp_path, monkeypatch)
     _write_thing_model(tmp_path / "src")
     monkeypatch.setattr(check, "MODEL_ACCESS", _thing_access())
-    assert check.main() == 0
+    assert check.main(["--jobs", "1"]) == 0
     _write(
         tmp_path, "src/gateway/services/things/_store.py", "from gateway.models.things import Thing\n\nROW = Thing()\n"
     )
-    assert check.main() == 1
+    assert check.main(["--jobs", "1"]) == 1
 
 
 # ---------------------------------------------------------------------------

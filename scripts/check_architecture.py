@@ -94,20 +94,25 @@ Enforces:
     recorded and a package's dissolution is proved by its ceiling reaching zero.
 
 Usage:
-    uv run python scripts/check_architecture.py
+    uv run python scripts/check_architecture.py [--jobs N]
+
+    --jobs N spreads the checks over N worker processes; the default is
+    min(8, the cpu count) and --jobs 1 runs everything in this process alone.
 
 Exit codes:
     0 - No violations
     1 - Violations found
 """
 
+import argparse
 import ast
 import functools
+import os
 import re
 import sys
 from collections.abc import Callable, Container, Iterable, Iterator
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
@@ -2185,54 +2190,100 @@ def check_model_access(src_root: Path) -> list[str]:
     return violations
 
 
-def main() -> int:
+def _check_one_file(py_file: Path, root: Path, rule_key: str | None = None) -> list[tuple[Path, int, str, str]]:
+    if rule_key is None:
+        found = check_file(py_file, root)
+    else:
+        found = check_file(py_file, root, rule_key)
+    return [(py_file, lineno, module, message) for lineno, module, message in found]
+
+
+def _worker(spec: tuple[str, tuple[Any, ...]]) -> list[Any]:
+    func_name, args = spec
+    result: list[Any] = globals()[func_name](*args)
+    return result
+
+
+def _parallel_map(specs: list[tuple[str, tuple[Any, ...]]], jobs: int, chunksize: int = 8) -> list[list[Any]]:
+    if jobs <= 1 or len(specs) <= 1:
+        return [_worker(s) for s in specs]
+    try:
+        import multiprocessing as mp
+
+        ctx = mp.get_context("fork")
+    except (ValueError, ImportError):
+        return [_worker(s) for s in specs]
+    with ctx.Pool(jobs) as pool:
+        result = pool.map(_worker, specs, chunksize=chunksize)
+        pool.close()
+        pool.join()
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--jobs", type=int, default=None)
+    ns, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
+    jobs = ns.jobs if ns.jobs is not None else min(8, os.cpu_count() or 4)
+
     for required_root in (GATEWAY_ROOT, TESTS_ROOT, CLI_ROOT, *LIBRARY_ROOTS.values()):
         if not required_root.is_dir():
             print(f"❌ Expected directory not found at {required_root}")
             return 1
 
     import_violations: list[tuple[Path, int, str, str]] = []
+    file_specs: list[tuple[str, tuple[Any, ...]]] = []
     for py_file in sorted(GATEWAY_ROOT.rglob("*.py")):
         if "__pycache__" in py_file.parts:
             continue
-        import_violations.extend(
-            (py_file, lineno, module, message) for lineno, module, message in check_file(py_file, SRC_ROOT)
-        )
+        file_specs.append(("_check_one_file", (py_file, SRC_ROOT)))
     for py_file in sorted(CLI_ROOT.rglob("*.py")):
         if "__pycache__" in py_file.parts:
             continue
-        import_violations.extend(
-            (py_file, lineno, module, message) for lineno, module, message in check_file(py_file, CLI_ROOT)
-        )
+        file_specs.append(("_check_one_file", (py_file, CLI_ROOT)))
     for rule_key, library_root in LIBRARY_ROOTS.items():
         for py_file in sorted(library_root.rglob("*.py")):
             if "__pycache__" in py_file.parts:
                 continue
-            import_violations.extend(
-                (py_file, lineno, module, message)
-                for lineno, module, message in check_file(py_file, library_root, rule_key)
-            )
+            file_specs.append(("_check_one_file", (py_file, library_root, rule_key)))
     for py_file in sorted(TESTS_ROOT.rglob("*.py")):
         if "__pycache__" in py_file.parts:
             continue
-        import_violations.extend(
-            (py_file, lineno, module, message) for lineno, module, message in check_file(py_file, REPO_ROOT)
-        )
+        file_specs.append(("_check_one_file", (py_file, REPO_ROOT)))
 
-    naming_violations = check_naming_conventions(SRC_ROOT)
-    package_violations = check_top_level_packages(SRC_ROOT)
-    flat_module_violations = check_flat_modules(SRC_ROOT)
-    database_violations = check_database_imports(SRC_ROOT)
-    transaction_violations = check_transaction_control(SRC_ROOT)
-    unit_of_work_violations = check_unit_of_work_construction(SRC_ROOT)
+    for found in _parallel_map(file_specs, jobs):
+        import_violations.extend(found)
+
     domains, domains_page_violations = read_domains_page(REPO_ROOT / DOMAINS_DOC)
+    rule_specs: list[tuple[str, tuple[Any, ...]]] = [
+        ("check_naming_conventions", (SRC_ROOT,)),
+        ("check_top_level_packages", (SRC_ROOT,)),
+        ("check_flat_modules", (SRC_ROOT,)),
+        ("check_database_imports", (SRC_ROOT,)),
+        ("check_transaction_control", (SRC_ROOT,)),
+        ("check_unit_of_work_construction", (SRC_ROOT,)),
+        ("check_repository_imports", (SRC_ROOT, domains)),
+        ("check_service_package_imports", (SRC_ROOT, domains)),
+        ("check_model_access", (SRC_ROOT,)),
+        ("check_import_cycles", (SRC_ROOT,)),
+        ("check_composition_root_behavior", (SRC_ROOT,)),
+    ]
+    rule_workers = min(jobs, 4)
+    (
+        naming_violations,
+        package_violations,
+        flat_module_violations,
+        database_violations,
+        transaction_violations,
+        unit_of_work_violations,
+        repository_import_violations,
+        service_package_import_violations,
+        model_access_violations,
+        import_cycle_violations,
+        composition_root_violations,
+    ) = _parallel_map(rule_specs, rule_workers, chunksize=1)
     domain_name_violations = domains_page_violations + (check_domain_names(SRC_ROOT, domains) if domains else [])
-    repository_import_violations = check_repository_imports(SRC_ROOT, domains)
-    service_package_import_violations = check_service_package_imports(SRC_ROOT, domains)
     non_domain_import_violations = check_non_domain_service_imports(SRC_ROOT, domains) if domains else []
-    model_access_violations = check_model_access(SRC_ROOT)
-    import_cycle_violations = check_import_cycles(SRC_ROOT)
-    composition_root_violations = check_composition_root_behavior(SRC_ROOT)
 
     if import_violations:
         print("❌ Architecture violations found:\n")
