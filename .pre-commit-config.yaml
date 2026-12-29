@@ -9,15 +9,9 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
-      - id: check-architecture
-        name: architecture check
-        entry: uv run python scripts/check_architecture.py
-        language: system
-        pass_filenames: false
-        always_run: true
-      - id: check-alembic-heads
-        name: alembic single head
-        entry: uv run python scripts/check_alembic_heads.py
+      - id: parallel-checks
+        name: parallel heavy checks
+        entry: sh scripts/run_parallel_checks.sh
         language: system
         pass_filenames: false
         always_run: true
