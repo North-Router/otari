@@ -8668,6 +8668,28 @@
         "title": "DeploymentBootstrap",
         "type": "object"
       },
+      "DeploymentKeysPublic": {
+        "description": "One page of the deployment's API keys, newest first.\n\n``count`` is every key matching the request's filters, or the deployment\ntotal without them, never the page size.",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/KeyInfo"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "DeploymentKeysPublic",
+        "type": "object"
+      },
       "DeploymentOrganizationPublic": {
         "description": "One organization on the deployment, with how much it holds.",
         "properties": {
@@ -41383,6 +41405,149 @@
           }
         ],
         "summary": "Unblock Email",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/keys": {
+      "get": {
+        "description": "List this deployment's API keys, newest first, with the id as the tie-break.\n\nDeployment-wide, so it is not the caller's own keys that\n``GET /api/v1/keys`` lists: without filters every key appears, including\none in an organization the caller does not belong to.\nThe filters combine, ``skip`` and ``limit`` page the result, and ``count``\nis every key matching the filters, not the page size.\nRefused with 404 to anyone who is not a deployment operator.",
+        "operationId": "admin-list_deployment_keys",
+        "parameters": [
+          {
+            "description": "Number of records to skip",
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Number of records to skip",
+              "minimum": 0,
+              "title": "Skip",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of records to return",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "description": "Maximum number of records to return",
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Narrow to keys owned by this user.",
+            "in": "query",
+            "name": "user_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to keys owned by this user.",
+              "title": "User Id"
+            }
+          },
+          {
+            "description": "Narrow to keys whose workspace belongs to this organization.",
+            "in": "query",
+            "name": "organization_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to keys whose workspace belongs to this organization.",
+              "title": "Organization Id"
+            }
+          },
+          {
+            "description": "Narrow to keys in this workspace.",
+            "in": "query",
+            "name": "workspace_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to keys in this workspace.",
+              "title": "Workspace Id"
+            }
+          },
+          {
+            "description": "Narrow to active keys when true, revoked ones when false.",
+            "in": "query",
+            "name": "is_active",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Narrow to active keys when true, revoked ones when false.",
+              "title": "Is Active"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentKeysPublic"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "XApiKeyAuth": []
+          }
+        ],
+        "summary": "List Deployment Keys",
         "tags": [
           "admin"
         ]

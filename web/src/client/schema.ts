@@ -124,6 +124,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Deployment Keys
+         * @description List this deployment's API keys, newest first, with the id as the tie-break.
+         *
+         *     Deployment-wide, so it is not the caller's own keys that
+         *     ``GET /api/v1/keys`` lists: without filters every key appears, including
+         *     one in an organization the caller does not belong to.
+         *     The filters combine, ``skip`` and ``limit`` page the result, and ``count``
+         *     is every key matching the filters, not the page size.
+         *     Refused with 404 to anyone who is not a deployment operator.
+         */
+        get: operations["admin-list_deployment_keys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/organizations": {
         parameters: {
             query?: never;
@@ -15182,6 +15209,19 @@ export interface components {
             terms_url: string | null;
         };
         /**
+         * DeploymentKeysPublic
+         * @description One page of the deployment's API keys, newest first.
+         *
+         *     ``count`` is every key matching the request's filters, or the deployment
+         *     total without them, never the page size.
+         */
+        DeploymentKeysPublic: {
+            /** Count */
+            count: number;
+            /** Data */
+            data: components["schemas"]["KeyInfo"][];
+        };
+        /**
          * DeploymentOrganizationPublic
          * @description One organization on the deployment, with how much it holds.
          */
@@ -30186,6 +30226,48 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "admin-list_deployment_keys": {
+        parameters: {
+            query?: {
+                /** @description Number of records to skip */
+                skip?: number;
+                /** @description Maximum number of records to return */
+                limit?: number;
+                /** @description Narrow to keys owned by this user. */
+                user_id?: string | null;
+                /** @description Narrow to keys whose workspace belongs to this organization. */
+                organization_id?: string | null;
+                /** @description Narrow to keys in this workspace. */
+                workspace_id?: string | null;
+                /** @description Narrow to active keys when true, revoked ones when false. */
+                is_active?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentKeysPublic"];
+                };
             };
             /** @description Validation Error */
             422: {

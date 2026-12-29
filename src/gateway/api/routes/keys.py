@@ -287,6 +287,17 @@ class KeyInfo(BaseModel):
         )
 
 
+class DeploymentKeysPublic(BaseModel):
+    """One page of the deployment's API keys, newest first.
+
+    ``count`` is every key matching the request's filters, or the deployment
+    total without them, never the page size.
+    """
+
+    data: list[KeyInfo]
+    count: int
+
+
 class UpdateKeyRequest(BaseModel):
     """Request model for updating a key."""
 

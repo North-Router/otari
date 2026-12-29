@@ -167,6 +167,33 @@ class ApiKeyService:
         async with self._uow:
             return await self._keys.names_by_id(key_ids, workspace_ids=workspace_ids)
 
+    async def deployment_keys(
+        self,
+        *,
+        user_id: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = None,
+        is_active: bool | None = None,
+        skip: int = 0,
+        limit: int = 100,
+    ) -> tuple[list[APIKey], int]:
+        """One page of deployment-wide keys plus the total matching the filters, counted separately
+        so ``count`` never becomes the page size.
+        """
+        async with self._uow:
+            keys = await self._keys.deployment_keys(
+                user_id=user_id,
+                organization_id=organization_id,
+                workspace_id=workspace_id,
+                is_active=is_active,
+                skip=skip,
+                limit=limit,
+            )
+            count = await self._keys.deployment_key_count(
+                user_id=user_id, organization_id=organization_id, workspace_id=workspace_id, is_active=is_active
+            )
+        return keys, count
+
     async def summaries_in_workspace(
         self, workspace_id: uuid.UUID, key_ids: Collection[str] | None = None
     ) -> list[KeySummary]:
