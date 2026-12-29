@@ -142,8 +142,9 @@ def world(client: TestClient, master_key_header: dict[str, str], db_session_fact
 
         alpha_user, _ = _identity(session, email="member@alpha.test", organization_id=alpha.id)
         beta_user, _ = _identity(session, email="holder@beta.test", organization_id=beta.id)
-        # k1 and k3 share a creation day, so the id tie-break has to answer; the
-        # operator's own Beta key sits in the organization it belongs to.
+        # k1 and k3 share a creation day, so the id tie-break has to answer;
+        # k4 belongs to the Beta member, so the operator's own organization
+        # holds a key too.
         session.add_all(
             [
                 _key(alpha_one.id, alpha_user, label="k1", age_days=3),

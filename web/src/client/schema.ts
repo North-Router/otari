@@ -135,7 +135,7 @@ export interface paths {
          * List Deployment Keys
          * @description List this deployment's API keys, newest first, with the id as the tie-break.
          *
-         *     Deployment-wide, so it is not the caller's own keys that
+         *     Deployment-wide, so it is not the caller's organization's keys that
          *     ``GET /api/v1/keys`` lists: without filters every key appears, including
          *     one in an organization the caller does not belong to.
          *     The filters combine, ``skip`` and ``limit`` page the result, and ``count``

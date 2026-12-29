@@ -41412,7 +41412,7 @@
     },
     "/api/v1/admin/keys": {
       "get": {
-        "description": "List this deployment's API keys, newest first, with the id as the tie-break.\n\nDeployment-wide, so it is not the caller's own keys that\n``GET /api/v1/keys`` lists: without filters every key appears, including\none in an organization the caller does not belong to.\nThe filters combine, ``skip`` and ``limit`` page the result, and ``count``\nis every key matching the filters, not the page size.\nRefused with 404 to anyone who is not a deployment operator.",
+        "description": "List this deployment's API keys, newest first, with the id as the tie-break.\n\nDeployment-wide, so it is not the caller's organization's keys that\n``GET /api/v1/keys`` lists: without filters every key appears, including\none in an organization the caller does not belong to.\nThe filters combine, ``skip`` and ``limit`` page the result, and ``count``\nis every key matching the filters, not the page size.\nRefused with 404 to anyone who is not a deployment operator.",
         "operationId": "admin-list_deployment_keys",
         "parameters": [
           {

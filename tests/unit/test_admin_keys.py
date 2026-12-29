@@ -16,11 +16,13 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlmodel import SQLModel
@@ -137,10 +139,20 @@ _FULL_ORDER = ["k1", "k4", "k3", "k2"]
 # =============================================================================
 
 
+def _fk_on(dbapi_connection: Any, _record: object) -> None:
+    """Enforce foreign keys on every connection, as the app's own engine does,
+    so a fixture row the real database would refuse cannot pass here.
+    """
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
 @pytest_asyncio.fixture
 async def session() -> AsyncIterator[AsyncSession]:
     """A session on an empty in-memory database."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    event.listen(engine.sync_engine, "connect", _fk_on)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(SQLModel.metadata.create_all)
@@ -150,11 +162,13 @@ async def session() -> AsyncIterator[AsyncSession]:
         await engine.dispose()
 
 
-async def _seeded(session: AsyncSession) -> tuple[ApiKeyService, dict[str, str], uuid.UUID]:
+async def _seeded(
+    session: AsyncSession, extra: list[APIKey] | None = None
+) -> tuple[ApiKeyService, dict[str, str], uuid.UUID]:
     rows, keys, ids, alpha_one = _rows()
     session.add_all(rows)
     await session.flush()
-    session.add_all(keys)
+    session.add_all(keys + (extra or []))
     await session.commit()
     uow = UnitOfWork(session)
     service = ApiKeyService(uow, ApiKeyRepositories.on(uow), users=UserAccess(OrganizationRepositories.on(uow)))
@@ -234,6 +248,34 @@ async def test_the_filters_combine(session: AsyncSession) -> None:
     assert nobody_count == 0
 
 
+@pytest.mark.asyncio
+async def test_an_expired_but_enabled_key_answers_to_is_active_true(session: AsyncSession) -> None:
+    """Expiry is an auth-time fact, not a column this read interprets.
+
+    The published description promises expiry is not considered, so an expired
+    key that still carries ``is_active`` is an enabled key here: it answers to
+    ``is_active=true`` and not to ``false``.
+    """
+    expired = APIKey(
+        id="k5",
+        key_hash="hash-k5",
+        workspace_id=uuid.UUID("aaaaaaaa-0000-4000-8000-0000000000aa"),
+        user_id=None,
+        is_active=True,
+        created_at=_EPOCH,
+        expires_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    service, _ids, _workspace = await _seeded(session, extra=[expired])
+
+    enabled, enabled_count = await service.deployment_keys(is_active=True)
+    assert "k5" in [key.id for key in enabled]
+    assert enabled_count == 4
+
+    disabled, disabled_count = await service.deployment_keys(is_active=False)
+    assert "k5" not in [key.id for key in disabled]
+    assert disabled_count == 1
+
+
 # =============================================================================
 # The route
 # =============================================================================
@@ -253,6 +295,7 @@ def _config(tmp_path: Path) -> GatewayConfig:
 
 def _write(tmp_path: Path, write: Callable[[Session], None]) -> None:
     sync_engine = create_sync_engine(f"sqlite:///{tmp_path / _DB_NAME}")
+    event.listen(sync_engine, "connect", _fk_on)
     try:
         with sessionmaker(bind=sync_engine)() as db:
             write(db)

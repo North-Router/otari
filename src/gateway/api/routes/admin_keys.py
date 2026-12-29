@@ -1,8 +1,9 @@
 """Deployment-wide API key list: every key on the deployment, newest first, with filters.
 
 The key-list twin of ``routes/admin_organizations.py``. ``GET /api/v1/keys``
-reads only the caller's own workspace; this spans every organization, so a
-key's organization is its workspace's, as the organization key counts read it.
+reads only the caller's organization's keys; this spans every organization, so
+a key's organization is its workspace's, as the organization key counts read
+it.
 
 Read-only, and gated like the rest of the admin surface: the master key or a
 dashboard session clears ``verify_master_key``, and
@@ -52,7 +53,7 @@ async def list_deployment_keys(
 ) -> DeploymentKeysPublic:
     """List this deployment's API keys, newest first, with the id as the tie-break.
 
-    Deployment-wide, so it is not the caller's own keys that
+    Deployment-wide, so it is not the caller's organization's keys that
     ``GET /api/v1/keys`` lists: without filters every key appears, including
     one in an organization the caller does not belong to.
     The filters combine, ``skip`` and ``limit`` page the result, and ``count``
