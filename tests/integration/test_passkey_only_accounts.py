@@ -17,6 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from _mail_support import RecordingTransport, configure_mail, token_in
+from _roster_support import opened_session, operator_organization_id, session_from_an_invitation, write_invitation_row
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.core.error_codes import ERROR_CODE_HEADER, LAST_SIGN_IN_METHOD, REAUTHENTICATION_REQUIRED
 from gateway.rate_limit import RateLimiter
@@ -42,30 +43,29 @@ def authenticator() -> SoftwareAuthenticator:
     return SoftwareAuthenticator(rp_id=RP_ID, origin=ORIGIN)
 
 
-def _member_signed_in(
-    client: TestClient,
-    master_key_header: dict[str, str],
-    email: str = EMAIL,
-    *,
-    mail: RecordingTransport | None = None,
+@pytest.fixture(autouse=True)
+def invitations_reach_a_mailbox(
+    test_config: GatewayConfig, monkeypatch: pytest.MonkeyPatch, recorded_mail: RecordingTransport
 ) -> None:
-    """Invite a member, accept with a password, and sign in with it, leaving the cookie on ``client``.
+    """Let the deployment email, since an invitee makes an account only from a link mailed to them."""
+    configure_mail(monkeypatch, test_config)
+    monkeypatch.setattr(test_config, "public_base_url", ORIGIN)
 
-    With mail configured the invitation is mailed rather than handed back, so ``mail`` is where
-    its link is read from.
+
+def _member_signed_in(client: TestClient, master_key_header: dict[str, str], email: str = EMAIL) -> None:
+    """Invite a member, make their account with a password, sign in and accept, leaving the cookie on ``client``.
+
+    The invitation row is written rather than sent, because a deployment that can email keeps only the
+    token's hash.
     """
-    invited = client.post(
-        f"{API_ROOT}/organizations/me/member-invitations",
-        json={"email": email, "role": "member"},
-        headers=master_key_header,
-    )
-    assert invited.status_code == 201, invited.text
-    token = token_in(mail.last) if mail is not None else invited.json()["accept_link"].split("token=")[1]
-    accepted = client.post(f"{API_ROOT}/invitations/accept", json={"token": token, "password": PASSWORD})
-    assert accepted.status_code == 200, accepted.text
     client.cookies.clear()
-    signed_in = client.post(f"{API_ROOT}/auth/session", json={"email": email, "password": PASSWORD})
-    assert signed_in.status_code == 200, signed_in.text
+    organization_id = operator_organization_id(client, master_key_header)
+    with opened_session(cast(FastAPI, client.app).state.config.database_url) as session:
+        token = write_invitation_row(session, organization_id=organization_id, email=email)
+    cookie = session_from_an_invitation(client, email=email, password=PASSWORD, token=token)
+    client.cookies.set(SESSION_COOKIE_NAME, cookie)
+    accepted = client.post(f"{API_ROOT}/invitations/accept", json={"token": token})
+    assert accepted.status_code == 200, accepted.text
 
 
 def _register(client: TestClient, authenticator: SoftwareAuthenticator) -> dict[str, Any]:
@@ -404,7 +404,7 @@ def test_an_emailed_reset_link_restores_a_passwordless_account(
 ) -> None:
     """Lost every passkey with password sign-in off: the mailbox is the way back in."""
     configure_mail(monkeypatch, test_config)
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
     _register(client, authenticator)
     assert client.delete(f"{API_ROOT}/auth/password").status_code == 204
     client.cookies.clear()
