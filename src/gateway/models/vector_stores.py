@@ -4,6 +4,7 @@ vector.
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
@@ -24,6 +25,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from gateway.models.base import Base, UtcDateTime
+from gateway.models.money import UsdCost
 
 
 def new_vector_store_id() -> str:
@@ -181,7 +183,7 @@ class VectorStore(Base):
         CheckConstraint("visibility IN ('private', 'workspace')", name="ck_vector_stores_visibility"),
         CheckConstraint("index_version >= 1", name="ck_vector_stores_index_version"),
         CheckConstraint(
-            "next_index_version IS NULL OR next_index_version > index_version",
+            "next_index_version IS NULL OR next_index_version <> index_version",
             name="ck_vector_stores_next_index_version",
         ),
     )
@@ -403,6 +405,8 @@ class VectorStoreJob(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)
     heartbeat_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)
     checkpoint: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
+    # Of a re-index's file that failed; an upload's is on the file itself.
+    last_error_code: Mapped[str | None] = mapped_column(String(64), default=None)
     last_error: Mapped[str | None] = mapped_column(String(1024), default=None)
     kept_until: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_now, server_default=func.now())
@@ -416,6 +420,9 @@ class VectorStoreReindex(Base):
     ``wait_until`` holds the run's files back after a rate limit. While ``closing_since`` is set, uploads to the store
     wait so the last files can catch up; ``close_after`` is the earliest it may be set again. The old index stays
     until ``old_index_kept_until``.
+
+    A run that takes the store back to the index another left names that run in ``rolls_back``. Once it completes,
+    the other has no old index any more: its ``old_index_kept_until`` is None again.
     """
 
     __tablename__ = "vector_store_reindexes"
@@ -424,7 +431,7 @@ class VectorStoreReindex(Base):
             "status IN ('queued', 'in_progress', 'paused', 'completed', 'failed', 'cancelled')",
             name="ck_vector_store_reindexes_status",
         ),
-        UniqueConstraint("vector_store_id", "to_index_version", name="uq_vector_store_reindexes_version"),
+        Index("ix_vector_store_reindexes_version", "vector_store_id", "to_index_version"),
         Index(
             "uq_vector_store_reindexes_active",
             "vector_store_id",
@@ -450,6 +457,7 @@ class VectorStoreReindex(Base):
         ForeignKey("users.user_id", ondelete="SET NULL", name="fk_vector_store_reindexes_user"), default=None
     )
     client_country: Mapped[str | None] = mapped_column(String(2), default=None)
+    rolls_back: Mapped[str | None] = mapped_column(String(64), default=None)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default=VectorStoreReindexStatus.QUEUED)
     reason: Mapped[str | None] = mapped_column(String(32), default=None)
     error: Mapped[str | None] = mapped_column(String(1024), default=None)
@@ -472,6 +480,9 @@ class VectorStoreReindex(Base):
     to_text_limit: Mapped[int | None] = mapped_column(Integer, default=None)
     skip_failed_files: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     pauses: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    estimated_cost: Mapped[Decimal | None] = mapped_column(UsdCost(), default=None)
+    # None until a call that had a price.
+    cost: Mapped[Decimal | None] = mapped_column(UsdCost(), default=None)
     closing_since: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)
     wait_until: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)
     rate_limited_since: Mapped[datetime | None] = mapped_column(UtcDateTime(), default=None)

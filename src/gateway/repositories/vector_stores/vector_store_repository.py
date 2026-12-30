@@ -3,16 +3,17 @@ inside the workspace reaches which store.
 """
 
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Never
 
-from sqlalchemy import ColumnElement, Select, and_, delete, false, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, Subquery, and_, delete, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from gateway.core.database import database_refusal
-from gateway.core.sql import dialect_name
+from gateway.core.sql import dialect_name, limit_lock_waits
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.models.vector_stores import VectorStore, VectorStoreVisibility, collection_name_for
 from gateway.repositories.base_repository import BaseRepository
@@ -25,6 +26,21 @@ _CREATOR_FK = "fk_vector_stores_created_by"
 class CallerGone(Exception):
     """The user or API key a row names was deleted after the request authenticated; raised so the service needs no
     database import."""
+
+
+@asynccontextmanager
+async def naming_the_caller(*constraints: str) -> AsyncIterator[None]:
+    """Around a write of a row whose foreign keys these are: says so when the key or user it names is gone. The
+    caller holds whatever else the row names.
+    """
+    try:
+        yield
+    except IntegrityError as exc:
+        code, constraint = database_refusal(exc)
+        # SQLite names no constraint.
+        if code in FOREIGN_KEY_VIOLATION and constraint in (*constraints, None):
+            raise CallerGone from exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -93,6 +109,41 @@ class StoreAudience:
         return and_(in_workspace, reached)
 
 
+def stores_reached(audience: StoreAudience) -> Select[str]:
+    return select(VectorStore.id).where(audience.predicate())
+
+
+def stores_kept(audience: StoreAudience) -> Select[str]:
+    """Those ``audience`` reaches, without those being deleted."""
+    return stores_reached(audience).where(VectorStore.removing_at.is_(None))
+
+
+def stores_towards(audience: StoreAudience, model: str, dimension: int | None) -> Subquery:
+    """The stores ``audience`` reaches, those being deleted aside, each with whether it already is ``on_model`` with
+    that dimension: the model's own for None.
+    """
+    width = VectorStore.embedding_dimension
+    has_it = (
+        or_(VectorStore.embedding_dimension_requested.is_(False), width.is_(None))
+        if dimension is None
+        else width == dimension
+    )
+    return (
+        select(
+            VectorStore.id,
+            VectorStore.created_at,
+            VectorStore.name,
+            VectorStore.visibility,
+            VectorStore.embedding_model,
+            VectorStore.embedding_target,
+            width,
+            and_(VectorStore.embedding_model == model, has_it).label("on_model"),
+        )
+        .where(audience.predicate(), VectorStore.removing_at.is_(None))
+        .subquery()
+    )
+
+
 def stores_without_collection(connection_id: uuid.UUID) -> Select[str]:
     return select(VectorStore.id).where(
         VectorStore.connection_id == connection_id, VectorStore.collection_created.is_(False)
@@ -106,6 +157,10 @@ def _another_name(store: VectorStore) -> str:
 class VectorStoreRepository(BaseRepository[VectorStore, Never, Never]):
     def __init__(self, uow: UnitOfWork) -> None:
         super().__init__(uow, VectorStore)
+
+    async def limit_lock_waits(self, milliseconds: int) -> None:
+        """Of every statement left in this step, whatever it locks."""
+        await limit_lock_waits(self.db, milliseconds)
 
     async def add(self, **values: Any) -> VectorStore:
         row = VectorStore(**values)

@@ -11,10 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.applications import Starlette
 
 from gateway.api.deps._base import UnitOfWorkDep, get_config
+from gateway.api.deps.api_keys import ApiKeyServiceDep
 from gateway.api.deps.organizations import WorkspaceAccessDep
 from gateway.core.config import GatewayConfig
 from gateway.core.database import get_db
 from gateway.core.unit_of_work import UnitOfWork, create_unit_of_work
+from gateway.models.api_keys import APIKey
+from gateway.repositories.api_keys import detached_copy
 from gateway.repositories.files import FileRepositories
 from gateway.repositories.vector_stores import VectorStoreRepositories
 from gateway.repositories.vector_stores.vector_database_connection_repository import (
@@ -33,9 +36,11 @@ from gateway.services.vector_stores import (
     VectorDatabaseOpener,
     VectorStoreCreators,
     VectorStoreFileRemovals,
+    VectorStoreReindexes,
     VectorStoreReindexing,
     VectorStoreSearch,
     VectorStoreService,
+    WorkspaceReindexes,
 )
 
 
@@ -91,6 +96,34 @@ def get_vector_store_service(
 
 
 VectorStoreServiceDep = Annotated[VectorStoreService, Depends(get_vector_store_service)]
+
+
+def key_kept(api_key: APIKey) -> APIKey:
+    """A copy that outlives a rollback of the request's session."""
+    return detached_copy(api_key, allowed_models=api_key.allowed_models)
+
+
+def key_outside_budgets(api_key: APIKey) -> APIKey:
+    """A copy to price a call with that no budget refuses. It must never pay for one."""
+    copy = key_kept(api_key)
+    copy.exclude_from_budget = True
+    return copy
+
+
+def get_vector_store_reindexes(
+    uow: UnitOfWorkDep, keys: ApiKeyServiceDep, config: Annotated[GatewayConfig, Depends(get_config)]
+) -> VectorStoreReindexes:
+    return VectorStoreReindexes(uow, VectorStoreRepositories.on(uow), keys=keys, config=config)
+
+
+VectorStoreReindexesDep = Annotated[VectorStoreReindexes, Depends(get_vector_store_reindexes)]
+
+
+def get_workspace_reindexes(uow: UnitOfWorkDep, keys: ApiKeyServiceDep) -> WorkspaceReindexes:
+    return WorkspaceReindexes(uow, VectorStoreRepositories.on(uow), keys=keys)
+
+
+WorkspaceReindexesDep = Annotated[WorkspaceReindexes, Depends(get_workspace_reindexes)]
 
 
 def _app_file_backends(app: Starlette) -> FileBackends | None:

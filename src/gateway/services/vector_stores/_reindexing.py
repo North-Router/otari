@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 
 from any_vector import AnyVector, AnyVectorError, NotFoundError, Point, Record
 from gateway.core.config import GatewayConfig
@@ -79,7 +80,7 @@ from gateway.services.vector_stores._ingestion import (
     _Target,
     safe_text_limit,
 )
-from gateway.services.vector_stores._reindexes import NO_NEXT_INDEX, ReindexPayer, abandon_reindex
+from gateway.services.vector_stores._reindexes import NO_NEXT_INDEX, ReindexPayer, abandon_reindex, model_of
 from gateway.services.vector_stores._removals import (
     collections_by_version,
     late_writes_window,
@@ -140,12 +141,12 @@ _WHY = {
     VectorStoreReindexReason.BUDGET: "A budget that applies to the API key is spent, or its balance is too low. Raise "
     "it, then resume.",
     VectorStoreReindexReason.ACCESS: "The access rules of the workspace or of a provider refused the embedding calls.",
-    VectorStoreReindexReason.EMBEDDING_MODEL: "The new embedding model cannot be used at the moment. Check that it is "
-    "configured and answers, then resume.",
-    VectorStoreReindexReason.EMBEDDING_DIMENSION: "The new embedding model answers with vectors of another size than "
-    "the new index holds.",
-    VectorStoreReindexReason.VECTOR_DATABASE: "The vector database refused the new index or could not be reached. "
-    "Check its connection and its free space, then resume.",
+    VectorStoreReindexReason.EMBEDDING_MODEL: "The embedding model to move to cannot be used at the moment. Check that "
+    "it is configured and answers, then resume.",
+    VectorStoreReindexReason.EMBEDDING_DIMENSION: "The embedding model to move to answers with vectors of another size "
+    "than its index holds.",
+    VectorStoreReindexReason.VECTOR_DATABASE: "The vector database refused the index to move to, or could not be "
+    "reached. Check its connection and its free space, then resume.",
     VectorStoreReindexReason.FILES_FAILED: "Some files could not be brought over. Resume to try them again, or resume "
     "without them.",
     VectorStoreReindexReason.UNEXPECTED: "The re-index stopped on an unexpected problem. Resume to try again.",
@@ -407,14 +408,14 @@ class _FileCopies(VectorStoreIngestion):
                 await self._hand_back(claim, exc.message)
             return
         if isinstance(exc, TextRefusedError) and isinstance(target, _CopyTarget):
-            await self._leave_out_if_others_pass(claim, target, exc.message)
+            await self._leave_out_if_others_pass(claim, target, exc.message, code=exc.code)
             return
         if exc.reason is None:
-            await self._leave_out(claim, target, exc.message)
+            await self._leave_out(claim, target, exc.message, code=exc.code)
             return
         if isinstance(exc, CollectionMissingError) and await self._end(claim):
             return
-        status = await self._pause_for(claim, target, exc.reason)
+        status = await self._pause_for(claim, target, exc.reason, error=exc.for_the_run)
         if status == VectorStoreReindexStatus.COMPLETED:
             await self._wait_or_leave_out(claim, target, exc.message)
             return
@@ -438,7 +439,7 @@ class _FileCopies(VectorStoreIngestion):
         if target is not None and target.advanced:
             await self._start_over_later(claim, target, exc.message, wait=_backoff(1))
             return
-        if claim.spent < self._limits.max_attempts:
+        if await self._spent(claim) < self._limits.max_attempts:
             await self._try_later(claim, target, exc.message)
             return
         if isinstance(target, _CopyTarget):
@@ -470,10 +471,12 @@ class _FileCopies(VectorStoreIngestion):
         else:
             await self._start_over_later(claim, target, message, wait=_LATE_FILE_WAIT)
 
-    async def _leave_out_if_others_pass(self, claim: _Claim, target: _CopyTarget, message: str) -> None:
+    async def _leave_out_if_others_pass(
+        self, claim: _Claim, target: _CopyTarget, message: str, *, code: str = "server_error"
+    ) -> None:
         """Only a real text of another file, embedded now, says that the file is what is wrong."""
         try:
-            if claim.spent > self._limits.max_attempts + _COMPARISONS_CUT_SHORT:
+            if await self._spent(claim) > self._limits.max_attempts + _COMPARISONS_CUT_SHORT:
                 # Its worker died in the comparison each time, and each one is billed.
                 down: IngestionRefusedError | IngestionRetryableError | None = _model_down(
                     claim, message, "Comparing it with other files never finished."
@@ -497,7 +500,7 @@ class _FileCopies(VectorStoreIngestion):
         elif down is not None:
             await self._refused(claim, target, down)
         else:
-            await self._leave_out(claim, target, message)
+            await self._leave_out(claim, target, message, code=code)
 
     async def _outage(
         self, claim: _Claim, target: _CopyTarget, message: str
@@ -606,7 +609,7 @@ class _FileCopies(VectorStoreIngestion):
             async with self._tx() as repos:
                 store, run = await _led(repos, claim, moving=True)
                 return await _fail(
-                    repos, store, run, _index_gone(), now=now, late_until=now + late_writes_window(self._config)
+                    repos, store, run, _index_gone(run), now=now, late_until=now + late_writes_window(self._config)
                 )
         except _Lost:
             return False
@@ -660,7 +663,9 @@ class _FileCopies(VectorStoreIngestion):
                 await _pause(repos, run, reason, now=self._clock(), error=error)
             return status
 
-    async def _leave_out(self, claim: _Claim, target: _Target | None, message: str) -> None:
+    async def _leave_out(
+        self, claim: _Claim, target: _Target | None, message: str, *, code: str = "server_error"
+    ) -> None:
         """The file stays searchable in the index it is in, and the run counts it as failed. What was written for it
         is kept, for a resume that tries it again.
         """
@@ -676,6 +681,7 @@ class _FileCopies(VectorStoreIngestion):
                     claim,
                     {
                         "status": VectorStoreJobStatus.FAILED,
+                        "last_error_code": code,
                         "last_error": message[:1024],
                         "failed_after_pauses": None if run is None else run.pauses,
                         "updated_at": now,
@@ -815,7 +821,7 @@ class VectorStoreReindexing(VectorStoreIngestion):
             await _settled(self._give_up(step, exc))
         except IngestionRefusedError as exc:
             logger.warning("Re-index %s stopped: %s", step.reindex_id, exc.message)
-            await _settled(self._halt(step, exc.reason or VectorStoreReindexReason.UNEXPECTED))
+            await _settled(self._halt(step, exc.reason or VectorStoreReindexReason.UNEXPECTED, error=exc.for_the_run))
         except IngestionRetryableError as exc:
             logger.warning("Re-index %s could not take a step: %s", step.reindex_id, exc.message)
             await _settled(self._again(step, exc.reason or VectorStoreReindexReason.UNEXPECTED))
@@ -846,14 +852,14 @@ class VectorStoreReindexing(VectorStoreIngestion):
                 values = _queued_again(now + wait, now) | {"uncounted_attempts": step.attempt}
             await repos.jobs.settle(step.job_id, step.attempt, values)
 
-    async def _halt(self, step: _Step, reason: VectorStoreReindexReason) -> None:
+    async def _halt(self, step: _Step, reason: VectorStoreReindexReason, *, error: str | None = None) -> None:
         async with self._tx() as repos:
             try:
                 _store, run = await _led(repos, step)
             except _Lost:
                 return
             if run.status in (VectorStoreReindexStatus.QUEUED, VectorStoreReindexStatus.IN_PROGRESS):
-                await _pause(repos, run, reason, now=self._clock())
+                await _pause(repos, run, reason, now=self._clock(), error=error)
         await self._rest(step, timedelta(0), after=VectorStoreReindexStatus.PAUSED)
 
     async def _again(self, step: _Step, reason: VectorStoreReindexReason) -> None:
@@ -887,13 +893,14 @@ class VectorStoreReindexing(VectorStoreIngestion):
             # One that cannot be used is found before the model is paid to be measured.
             await self._database_of(repos, store)
             strategies = await repos.files.chunking_strategies(store.id)
+            wanted = await model_of(repos, run)
         longest = max(_chunk_sizes(strategy)[0] for strategy in strategies or [{}])
         acting = await self._embedder.identify(run.api_key_id, run.workspace_id, run.user_id)
-        model = await self._embedder.resolve(acting, run.to_embedding_model)
+        model = await self._embedder.resolve(acting, wanted)
         if model is None:
             raise _CannotMove(
                 VectorStoreReindexReason.EMBEDDING_MODEL,
-                f"The embedding model {run.to_embedding_model} does not resolve on this deployment.",
+                f"The embedding model {wanted} does not resolve on this deployment.",
             )
         limit, dimension = await self._measure(step, run, acting, model, longest)
         collection = run.to_collection
@@ -906,19 +913,27 @@ class VectorStoreReindexing(VectorStoreIngestion):
             database = await self._database_of(repos, store)
             region = store.collection_region or region_of(database)
             database = replace(database, region=region)
-            self._check_fits(store, current, database, model, dimension)
+            self._check_fits(store, current, database, model, dimension, _ways_out(run, wanted, model))
             first = not current.to_collection_attempted
             await repos.reindexes.change(current, {"to_collection_attempted": True})
+            # Before the index is made: it stays if this run is cancelled, and the next one is to make the same.
+            pinned = await _pin_old_index(repos, current, model)
         try:
             async with opened(self._databases, database, deadline=OPERATION_SECONDS) as client:
                 await client.create_collection(
                     collection, dimension=dimension, indexed_keys=[FILE_ID_KEY, GENERATION_KEY]
                 )
         except _PERMANENT_DATABASE_ERRORS:
-            raise _CannotMove(
-                VectorStoreReindexReason.VECTOR_DATABASE,
-                f"The vector database refused an index of {dimension} dimensions.",
-            ) from None
+            refused = f"The vector database refused an index of {dimension} dimensions."
+            if pinned:
+                async with self._tx() as repos:
+                    _held, current = await _led(repos, step)
+                    await _unpin_old_index(repos, current)
+            elif run.rolls_back is not None:
+                # Made with the store, by its first upload or by an earlier return.
+                refused += f" The old index may be for vectors of another size than {model} answers with now."
+                refused += _ways_out(run, wanted, model)
+            raise _CannotMove(VectorStoreReindexReason.VECTOR_DATABASE, refused) from None
         except (AnyVectorError, ValueError, TimeoutError) as exc:
             failure = self._database_failure(exc)
             if first and isinstance(failure, IngestionRefusedError):
@@ -926,6 +941,8 @@ class VectorStoreReindexing(VectorStoreIngestion):
                 async with self._tx() as repos:
                     _held, current = await _led(repos, step)
                     await repos.reindexes.change(current, {"to_collection_attempted": False})
+                    if pinned:
+                        await _unpin_old_index(repos, current)
             raise failure from None
         async with self._tx() as repos:
             held, current = await _led(repos, step)
@@ -943,6 +960,18 @@ class VectorStoreReindexing(VectorStoreIngestion):
                     "to_text_limit": limit,
                 },
             )
+            if current.rolls_back is not None:
+                undone = await repos.reindexes.locked(current.rolls_back)
+                if undone is not None:
+                    # The index is kept if this run is cancelled, and the next one adds to what is in it.
+                    await repos.reindexes.change(
+                        undone,
+                        {
+                            "from_embedding_target": model,
+                            "from_embedding_dimension": dimension,
+                            "from_text_limit": limit,
+                        },
+                    )
         logger.info(
             "Vector store %s is being re-indexed from %s to %s (%d dimensions, %s)",
             step.store_id,
@@ -954,24 +983,30 @@ class VectorStoreReindexing(VectorStoreIngestion):
 
     @staticmethod
     def _check_fits(
-        store: VectorStore, run: VectorStoreReindex, database: ResolvedDatabase, model: str, dimension: int
+        store: VectorStore,
+        run: VectorStoreReindex,
+        database: ResolvedDatabase,
+        model: str,
+        dimension: int,
+        ways_out: str,
     ) -> None:
         if run.to_dimension_requested and dimension != run.to_embedding_dimension:
             raise _CannotMove(
                 VectorStoreReindexReason.EMBEDDING_DIMENSION,
-                f"{run.to_embedding_model} answered with {dimension} dimensions, not {run.to_embedding_dimension}.",
+                f"{run.to_embedding_model} answered with {dimension} dimensions, not {run.to_embedding_dimension}."
+                + ways_out,
             )
         widest = AnyVector.get_provider_metadata(database.provider).max_dimension
         if dimension > widest:
             raise _CannotMove(
                 VectorStoreReindexReason.EMBEDDING_DIMENSION,
                 f"{run.to_embedding_model} answers with {dimension} dimensions; the store's database holds at most "
-                f"{widest}.",
+                f"{widest}." + ways_out,
             )
         if (model, dimension) == (store.embedding_target, store.embedding_dimension):
             raise _CannotMove(
                 VectorStoreReindexReason.NOTHING_TO_CHANGE,
-                "The new embedding model is the one the store already uses, under another name.",
+                "The embedding model to move to is the one the store already uses, under another name.",
             )
 
     async def _still_queued(self, step: _Step) -> None:
@@ -1052,18 +1087,22 @@ class VectorStoreReindexing(VectorStoreIngestion):
                         run.client_country,
                         run.to_embedding_dimension if run.to_dimension_requested else None,
                         before_sending=lambda: self._still_queued(step),
+                        billed=partial(self._billed, step.reindex_id),
                     )
                 )
         except EmbeddingInputTooLongError:
             return None
         except EmbeddingTargetMovedError:
             raise IngestionRetryableError(
-                "The new embedding model's name was pointed elsewhere.", reason=VectorStoreReindexReason.EMBEDDING_MODEL
+                "The name of the embedding model to move to was pointed elsewhere.",
+                reason=VectorStoreReindexReason.EMBEDDING_MODEL,
             ) from None
         except IngestionRefusedError as exc:
             if exc.reason == VectorStoreReindexReason.EMBEDDING_DIMENSION:
                 raise _CannotMove(
-                    exc.reason, f"{run.to_embedding_model} does not take the embedding_dimension asked for."
+                    exc.reason,
+                    f"{run.to_embedding_model} does not take the embedding_dimension asked for."
+                    + _ways_out(run, run.to_embedding_model, model),
                 ) from None
             if exc.reason is None:
                 raise IngestionRefusedError(
@@ -1080,7 +1119,7 @@ class VectorStoreReindexing(VectorStoreIngestion):
             or not all(math.hypot(*vector) for vector in vectors)
         ):
             raise IngestionRetryableError(
-                "The new embedding model answered with unusable vectors.",
+                "The embedding model to move to answered with unusable vectors.",
                 reason=VectorStoreReindexReason.EMBEDDING_MODEL,
             )
         return vectors
@@ -1114,7 +1153,7 @@ class VectorStoreReindexing(VectorStoreIngestion):
             async with opened(self._databases, database, deadline=OPERATION_SECONDS) as client:
                 await client.describe_collection(collection)
         except NotFoundError:
-            raise _index_gone() from None
+            raise _index_gone(run) from None
         except (AnyVectorError, ValueError, TimeoutError) as exc:
             raise self._database_failure(exc) from None
         return timedelta(0) if await self._move(step) else _STEP_EVERY
@@ -1181,6 +1220,8 @@ class VectorStoreReindexing(VectorStoreIngestion):
                 },
             )
             await repos.jobs.forgive_ingestion(store.id)
+            if run.rolls_back is not None:
+                await _undo(repos, store, run.rolls_back, now=now)
             left_out = await _show_left_out(
                 repos, store, run, now=now, late_until=now + late_writes_window(self._config)
             )
@@ -1205,27 +1246,77 @@ class VectorStoreReindexing(VectorStoreIngestion):
             assert run.old_index_kept_until is not None and run.completed_at is not None
             late_until = now + late_writes_window(self._config)
             over = now >= run.old_index_kept_until
-            if over and store.index_version == run.to_index_version:
-                await _show_left_out(repos, store, run, now=now, late_until=late_until, late_too=True)
-            elif store.index_version == run.to_index_version:
+            active = await repos.reindexes.active(store.id)
+            going_back = active is not None and active.to_index_version == run.from_index_version
+            if over and not going_back:
+                await drop_old_index(repos, store, run, now=now, late_until=late_until)
+                return timedelta(0)
+            if store.index_version == run.to_index_version:
                 left = _unfinished(await repos.jobs.reindex_tally(run.id))
                 if left < _MAX_WAITING:
                     await self._queue_missing(repos, store, run, limit=_MAX_WAITING - left, now=now)
                 if store.next_index_version is None:
                     # Not while another run may still bring them to the index after this one.
                     await _show_left_out(repos, store, run, now=now, late_until=late_until)
-            if over:
-                await drop_old_index(repos, store, run, now=now, late_until=late_until)
-                return timedelta(0)
             closely = now - run.completed_at < _CATCH_UP_CLOSELY_FOR
             every = _CATCH_UP_EVERY if closely else _CATCH_UP_LATER_EVERY
-            return min(every, run.old_index_kept_until - now)
+            return every if over else min(every, run.old_index_kept_until - now)
+
+
+def _ways_out(run: VectorStoreReindex, wanted: str, model: str) -> str:
+    """What to do about a return whose model and old index do not fit. Empty for any other run."""
+    if run.rolls_back is None:
+        return ""
+    if wanted == model:
+        return " Re-index the store to the earlier model instead, or delete the old index."
+    return (
+        f" If {wanted} was pointed at another model since, point it back and go back again. You can also re-index the "
+        "store to the earlier model, or delete the old index."
+    )
+
+
+async def _pin_old_index(repos: VectorStoreRepositories, run: VectorStoreReindex, model: str) -> bool:
+    """Record what the old index a return is about to make is made with, for the returns after it: a cancel or a crash
+    can leave the index. False when that was known, or the run is no return.
+
+    An index whose dimension is known exists already, and the model is not checked against it yet. Its model is only
+    recorded once it is, since the two together say that the index can be gone back to as it is.
+    """
+    undone = None if run.rolls_back is None else await repos.reindexes.locked(run.rolls_back)
+    if undone is None or undone.from_embedding_target is not None or undone.from_embedding_dimension is not None:
+        return False
+    await repos.reindexes.change(undone, {"from_embedding_target": model})
+    return True
+
+
+async def _unpin_old_index(repos: VectorStoreRepositories, run: VectorStoreReindex) -> None:
+    """Nothing was made, so the next return may use what the name reaches then. Not called for a run cancelled
+    meanwhile: another return may already count on the record.
+    """
+    undone = None if run.rolls_back is None else await repos.reindexes.locked(run.rolls_back)
+    if undone is not None:
+        await repos.reindexes.change(undone, {"from_embedding_target": None})
+
+
+async def _undo(repos: VectorStoreRepositories, store: VectorStore, reindex_id: str, *, now: datetime) -> None:
+    """The store is back on the index this run left: the run leaves none any more, brings no more files, and the ones
+    it left out are searchable again. The caller locks the store.
+    """
+    undone = await repos.reindexes.locked(reindex_id)
+    if undone is not None:
+        await repos.reindexes.change(undone, {"old_index_kept_until": None})
+        await repos.jobs.cancel_reindex(undone.id, now)
+    await repos.jobs.restore_ingestion(store.id, await repos.files.restore(store.id, store.index_version))
 
 
 async def drop_old_index(
     repos: VectorStoreRepositories, store: VectorStore, run: VectorStoreReindex, *, now: datetime, late_until: datetime
 ) -> None:
-    """Have a worker drop the index a completed run left. The caller locks the store and the run."""
+    """Have a worker drop the index a completed run left. A file still to be brought over from it is left out first.
+    The caller locks the store and the run.
+    """
+    if store.index_version == run.to_index_version:
+        await _show_left_out(repos, store, run, now=now, late_until=late_until, late_too=True)
     await stage_index_removal(
         repos,
         store,
@@ -1320,7 +1411,13 @@ async def _fail(
     return True
 
 
-def _index_gone() -> _CannotMove:
+def _index_gone(run: VectorStoreReindex) -> _CannotMove:
+    if run.rolls_back is not None:
+        return _CannotMove(
+            VectorStoreReindexReason.VECTOR_DATABASE,
+            "The index to go back to was deleted from the vector database by something other than Otari. The store "
+            "keeps the one it uses. Re-index it to the other model instead.",
+        )
     return _CannotMove(
         VectorStoreReindexReason.VECTOR_DATABASE,
         "The new index was deleted from the vector database by something other than Otari. The store still uses its "
@@ -1332,8 +1429,9 @@ class _ModelDownError(IngestionRefusedError):
     """Nothing says whether the file or the model is at fault. ``message`` is the file's own failure."""
 
     def __init__(self, message: str, for_the_run: str) -> None:
-        super().__init__("server_error", message, reason=VectorStoreReindexReason.EMBEDDING_MODEL)
-        self.for_the_run = for_the_run
+        super().__init__(
+            "server_error", message, reason=VectorStoreReindexReason.EMBEDDING_MODEL, for_the_run=for_the_run
+        )
 
 
 def _model_down(claim: _Claim, message: str, compared: str) -> _ModelDownError:

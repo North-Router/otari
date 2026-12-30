@@ -83,7 +83,7 @@ from gateway.models.guardrails import GuardrailConfig
 from gateway.models.mcp import McpServerConfig, ResolvedMcpServer
 from gateway.models.pricing import ModelPricing, PriceSource
 from gateway.models.tools import ResolvedCodeExecutionPolicy, ResolvedWebSearchConfig, WebTool
-from gateway.models.usage import PRICING_REFERENCE_MAX_LENGTH
+from gateway.models.usage import PRICING_REFERENCE_MAX_LENGTH, UsageLog
 from gateway.ports.billing_port import InsufficientFundsError
 from gateway.rate_limit import RateLimitInfo
 from gateway.services._tool_loop import _carry_answered_stream
@@ -5502,3 +5502,163 @@ async def test_an_absorbed_attempt_records_the_code_its_failure_was_classified_u
 
     [row] = settlement.logged
     assert (row["error_code"], row["error_reason"]) == ("rate_limited", None)
+
+
+@pytest.mark.asyncio
+async def test_tool_counts_are_kept_when_the_connection_drops_while_pricing_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # asyncpg's refused and reset connections reach the caller unwrapped.
+    monkeypatch.setattr(pipeline, "price_tool_calls", AsyncMock(side_effect=ConnectionResetError("reset")))
+    monkeypatch.setattr(pipeline, "organization_for_workspace_id", AsyncMock(return_value=None))
+    tally = ToolUsageTally()
+    tally.record_result("search", "ok")
+    usage_log = UsageLog(endpoint="/v1/chat/completions", model="m", provider="p")
+
+    cost, _ = await pipeline_settlement._apply_tool_charges(AsyncMock(), usage_log, tally)
+
+    assert cost is None
+    assert usage_log.billing_meters
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_connection_does_not_stop_a_settlement_from_being_discarded() -> None:
+    db = SimpleNamespace(rollback=AsyncMock(side_effect=ConnectionResetError("reset")))
+
+    await pipeline_settlement._discard_uncommitted(cast(Any, SimpleNamespace(db=db)))
+
+    db.rollback.assert_awaited_once()
+
+
+def _named_anthropic_ctx() -> RequestContext:
+    config = GatewayConfig(providers={"claude-eu": {"provider_type": "anthropic", "api_key": "sk-ant"}})
+    return _ctx(config, db=SimpleNamespace(begin_nested=None), log_writer=object(), reservation=_reservation())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through", ["failure", "exhausted-plan"])
+async def test_a_failure_row_names_the_implementation_of_a_named_instance(
+    monkeypatch: pytest.MonkeyPatch, through: str
+) -> None:
+    """Provider tool calls are priced by implementation, so the row has to carry it."""
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+    ctx = _named_anthropic_ctx()
+
+    if through == "failure":
+        await pipeline._log_failure_and_refund(ctx, chat._ADAPTER, "claude-eu", "claude-sonnet", "boom", 502)
+    else:
+        ctx.plan = CompiledPlan("policy", [Attempt(1, "claude-eu", LLMProvider.ANTHROPIC, "claude-sonnet")])
+        await log_exhausted_plan(ctx, chat._ADAPTER, HTTPException(status_code=502, detail="boom"))
+
+    (logged,) = settlement.logged
+    assert logged["provider_type"] == "anthropic"
+
+
+@pytest.mark.asyncio
+async def test_a_retried_settlement_counts_the_tokens_an_unreported_answer_was_estimated_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+    attempts = 0
+
+    async def first_settlement_fails(db: Any, handle: Any, actual_cost: float, *, actual_tokens: int = 0) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("settlement commit failed")
+        settlement.settled_tokens.append(actual_tokens)
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", first_settlement_fails)
+
+    with pytest.raises(HTTPException):
+        await _run_non_stream(monkeypatch, result=_completion(), reservation=_reservation(), db=_RollbackDb())
+
+    assert settlement.settled_tokens == [_SIZE.prompt_chars // 4 + _SIZE.default_output_tokens]
+
+
+def _three_candidates() -> CompiledPlan:
+    return CompiledPlan(
+        "policy",
+        [
+            Attempt(1, "openai", LLMProvider.OPENAI, "gpt-4", {}),
+            Attempt(2, "together", LLMProvider.TOGETHER, "llama", {}),
+            Attempt(3, "mistral", LLMProvider.MISTRAL, "large", {}),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["after-the-answer", "sandbox-lost", "stream-sandbox-lost", "hosted-elsewhere"])
+async def test_a_failure_row_after_a_walk_names_the_candidate_that_was_sent(
+    monkeypatch: pytest.MonkeyPatch, failed: str
+) -> None:
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+    # A hosted candidate is served under another instance name than the plan's.
+    served_by = "together-eu" if failed == "hosted-elsewhere" else "together"
+
+    async def sent_to_the_second(**kwargs: Any) -> tuple[Attempt, Any]:
+        attempt = dataclasses.replace(kwargs["attempts"][1], instance=served_by)
+        return attempt, await kwargs["run_attempt"](attempt, {}, lambda: None)
+
+    async def dispatched(**_kwargs: Any) -> Any:
+        if failed != "after-the-answer":
+            lost = SandboxNotReachableError("gone")
+            AnsweredRounds(result=_completion(usage=_ANSWERED)).attach(lost)
+            raise lost
+        return _completion(usage=_ANSWERED)
+
+    async def breaks(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("rate lookup failed")
+
+    monkeypatch.setattr(pipeline, "walk_attempts", sent_to_the_second)
+    monkeypatch.setattr(pipeline, "dispatch_non_stream", dispatched)
+    monkeypatch.setattr(pipeline, "open_stream", dispatched)
+    monkeypatch.setattr(pipeline_settlement, "top_up_reservation_for_attempt", AsyncMock())
+    if failed == "after-the-answer":
+        monkeypatch.setattr(pipeline, "bills_per_request", breaks)
+    ctx = _ctx(GatewayConfig(), db=_RollbackDb(), log_writer=object(), reservation=_reservation())
+    ctx.plan = _three_candidates()
+    ctx.request_group_id = "group"
+    run = run_single_attempt_stream if failed == "stream-sandbox-lost" else run_non_stream
+
+    with pytest.raises(HTTPException):
+        await run(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs={},
+            response=Response(),
+            provider="openai",
+            model="gpt-4",
+            base_request_fields={},
+        )
+
+    logged = settlement.logged[-1]
+    assert (logged["provider"], logged["model"]) == (served_by, "llama")
+    assert logged["attribution"].position == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["skipped", "refused-before-dispatch", "dispatched"])
+async def test_only_a_candidate_that_was_sent_counts_as_an_upstream_attempt(
+    monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    _no_pricing(monkeypatch)
+    counted: list[str] = []
+    monkeypatch.setattr(pipeline, "record_attempt", lambda provider, *_args, **_kwargs: counted.append(provider))
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=_FakeLogWriter())
+    ctx.plan = _three_candidates()
+    attempt = ctx.plan.attempts[0]
+    refusal = HTTPException(status_code=429, detail="rate limited")
+
+    if row == "skipped":
+        await log_skipped_attempt(ctx, chat._ADAPTER, attempt, refusal)
+    else:
+        if row == "dispatched":
+            ctx.serving = (attempt.instance, attempt.model, False, "openai")
+        await log_exhausted_plan(ctx, chat._ADAPTER, refusal, attempt)
+
+    assert counted == (["openai"] if row == "dispatched" else [])
