@@ -1,10 +1,10 @@
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Never
 
-from sqlalchemy import ColumnElement, Select, case, exists, func, select, tuple_, update
+from sqlalchemy import ColumnElement, Select, and_, case, exists, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import InstrumentedAttribute, aliased
@@ -13,7 +13,11 @@ from gateway.core.sql import dialect_name
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.models.traces import TraceSpan
 from gateway.repositories.base_repository import BaseRepository
+from gateway.types.trace_activity import StoredCall, StoredToolRun
 from gateway.types.traces import TraceKey
+
+# Few enough that requests this process is serving run between them.
+_CALLS_PER_PART = 1_000
 
 
 def has_span_on_models(
@@ -84,6 +88,119 @@ class SpanRepository(BaseRepository[TraceSpan, Never, Never]):
             .limit(limit)
         )
         return result.scalars().all()
+
+    async def model_calls(
+        self, sessions: Select[uuid.UUID, str], *, limit: int
+    ) -> AsyncIterator[tuple[TraceKey, list[StoredCall]]]:
+        """The model calls of those sessions, one session at a time and newest first, without what they said."""
+        matched = sessions.subquery()
+        result = await self.db.stream(
+            select(
+                TraceSpan.workspace_id,
+                TraceSpan.trace_id,
+                TraceSpan.span_id,
+                TraceSpan.kind,
+                TraceSpan.origin,
+                case((TraceSpan.cancelled.is_(True), "cancelled"), else_=TraceSpan.outcome),
+                TraceSpan.operation,
+                TraceSpan.start_time,
+                TraceSpan.end_time,
+                TraceSpan.model,
+                TraceSpan.provider,
+                TraceSpan.input_tokens,
+                TraceSpan.output_tokens,
+                TraceSpan.cache_read_tokens,
+                TraceSpan.cache_write_tokens,
+                TraceSpan.cost_snapshot,
+                TraceSpan.request_id,
+                TraceSpan.otel_span_id,
+                TraceSpan.recovered,
+            )
+            .join(
+                matched,
+                and_(TraceSpan.workspace_id == matched.c.workspace_id, TraceSpan.trace_id == matched.c.trace_id),
+            )
+            .where(TraceSpan.kind == "llm")
+            .order_by(TraceSpan.workspace_id, TraceSpan.trace_id, TraceSpan.start_time.desc())
+            .limit(limit)
+        )
+        held: TraceKey | None = None
+        calls: list[StoredCall] = []
+        async for rows in result.partitions(_CALLS_PER_PART):
+            for workspace_id, trace_id, *call in rows:
+                if held != (workspace_id, trace_id):
+                    if held is not None:
+                        yield held, calls
+                    held, calls = (workspace_id, trace_id), []
+                calls.append(StoredCall(*call))
+        if held is not None:
+            yield held, calls
+
+    async def tool_runs(
+        self, sessions: Select[uuid.UUID, str], *, start: datetime, end: datetime, limit: int
+    ) -> AsyncIterator[list[StoredToolRun]]:
+        """The tool calls of those sessions from ``start`` to ``end``, newest first, without the blocked ones."""
+        matched = sessions.subquery()
+        asker, reported = aliased(TraceSpan), aliased(TraceSpan)
+        # A tool the provider ran has no times of its own, only those of the call it ran in.
+        asked = (
+            select(asker.end_time)
+            .where(
+                asker.workspace_id == TraceSpan.workspace_id,
+                asker.trace_id == TraceSpan.trace_id,
+                asker.span_id == TraceSpan.parent_span_id,
+            )
+            .scalar_subquery()
+        )
+        at = func.coalesce(TraceSpan.start_time, TraceSpan.end_time, asked)
+        # The gateway stores a call the model asked for, and the agent that ran it can report the same one. The
+        # agent knows whether it ran.
+        is_reported = exists().where(
+            TraceSpan.origin == "gateway",
+            reported.workspace_id == TraceSpan.workspace_id,
+            reported.trace_id == TraceSpan.trace_id,
+            reported.tool_call_id == TraceSpan.tool_call_id,
+            reported.kind == "tool",
+            reported.origin == "otlp",
+        )
+        result = await self.db.stream(
+            select(
+                TraceSpan.workspace_id,
+                TraceSpan.trace_id,
+                TraceSpan.span_id,
+                TraceSpan.tool_name,
+                TraceSpan.attributes["otari.mcp.server"].as_string(),
+                at,
+            )
+            .join(
+                matched,
+                and_(TraceSpan.workspace_id == matched.c.workspace_id, TraceSpan.trace_id == matched.c.trace_id),
+            )
+            .where(TraceSpan.kind == "tool", TraceSpan.outcome != "blocked", at >= start, at < end, ~is_reported)
+            .order_by(at.desc(), TraceSpan.workspace_id, TraceSpan.trace_id, TraceSpan.span_id)
+            .limit(limit)
+        )
+        async for rows in result.partitions(_CALLS_PER_PART):
+            yield [StoredToolRun(*row) for row in rows]
+
+    async def refused_tools(self, sessions: Select[uuid.UUID, str], *, limit: int) -> set[tuple[uuid.UUID, str, str]]:
+        """The newest tool calls an agent said were refused in a span of its own, by workspace, trace and span."""
+        matched = sessions.subquery()
+        result = await self.db.execute(
+            select(TraceSpan.workspace_id, TraceSpan.trace_id, TraceSpan.parent_span_id)
+            .join(
+                matched,
+                and_(TraceSpan.workspace_id == matched.c.workspace_id, TraceSpan.trace_id == matched.c.trace_id),
+            )
+            .where(
+                TraceSpan.kind != "tool",
+                TraceSpan.parent_span_id.is_not(None),
+                TraceSpan.attributes["otari.tool.decision"].as_string() == "reject",
+            )
+            .order_by(func.coalesce(TraceSpan.start_time, TraceSpan.end_time).desc())
+            .limit(limit)
+        )
+        return {(row[0], row[1], str(row[2])) for row in result.all()}
 
     async def session_flags(self, keys: Collection[TraceKey]) -> dict[TraceKey, tuple[bool, int]]:
         if not keys:

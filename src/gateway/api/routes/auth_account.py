@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from gateway.api.deps import (
@@ -10,6 +10,7 @@ from gateway.api.deps import (
     verify_master_key,
 )
 from gateway.core.addresses import MAX_STORED_ADDRESS_LENGTH
+from gateway.exceptions.identity_exceptions import AccountErasureFailedError
 from gateway.services.dashboard_session_service import clear_session_cookie, request_is_https
 from gateway.services.password_service import MAX_PASSWORD_BYTES
 
@@ -64,7 +65,13 @@ async def delete_own_account(
     """
     if identity.hashed_password is None:
         await security.require_recent_authentication(identity, session_token_hash=session_hash)
-    deleted = await accounts.delete(identity, confirm_email=body.confirm_email, current_password=body.current_password)
+    try:
+        deleted = await accounts.delete(
+            identity, confirm_email=body.confirm_email, current_password=body.current_password
+        )
+    except AccountErasureFailedError as exc:
+        # Rendered here so the 500 keeps its message, which would otherwise be blanked for a 5xx.
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     if growth is not None and deleted.email is not None:
         await growth.record_account_deleted(background_tasks=background_tasks, user_id=deleted.id, email=deleted.email)
     clear_session_cookie(response, secure=request_is_https(request))

@@ -157,7 +157,6 @@ _state_dir = state_dir
 _manifest_path = manifest_path
 _pending_path = pending_path
 _write_private = write_private
-_read_state = read_state
 _read_manifest = read_manifest
 _claude_settings = claude_settings_path
 _codex_profile = codex_profile_path
@@ -1906,8 +1905,7 @@ def _current_settings(manifest: dict[str, Any], key: str | None, *, store: KeySt
 
 
 def _moved_start(manifest: dict[str, Any], start: str, chat: picker.Catalog) -> str | None:
-    retired = manifest.get("model") == picker.RETIRED_START and picker.saved_start(manifest) is None
-    if not retired or start == picker.RETIRED_START:
+    if not picker.on_retired_start(manifest) or start == picker.RETIRED_START:
         return None
     back = f" To go back, run otari setup --model {picker.RETIRED_START}." if picker.RETIRED_START in chat else ""
     return (
@@ -2202,7 +2200,7 @@ def pi(arguments: tuple[str, ...]) -> None:
         if receipts_on():
             env.setdefault(RECEIPTS_ENV, RECEIPTS_MANAGED)
         pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or _home() / ".pi" / "agent")
-        login = _read_state(pi_dir / "auth.json")
+        login = read_state(pi_dir / "auth.json")
         if login and login.get("otari"):
             click.echo(
                 "pi has its own saved Otari login, which it uses instead of this machine's key. "
