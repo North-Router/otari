@@ -82,31 +82,36 @@ web/node_modules/.install-stamp: web/pnpm-lock.yaml web/package.json web/pnpm-wo
 # with `make test PYTEST_WORKERS=8` where the server can take it.
 PYTEST_WORKERS ?= 4
 
-# Prefer the serialized, cached unit-test runner when it is installed
+# Prefer the serialized, cached test runner when it is installed
 # (North-Router/otari-test-runner, `otari-test` on PATH): it refuses
-# uncommitted trees, caches pass/fail per commit sha, and holds a
+# uncommitted trees, caches pass/fail per commit sha per tier, and holds a
 # system-wide lock so concurrent agents share one run instead of
-# repeating it. It runs the unit suite only; integration stays here.
-# Force plain pytest with `make test-unit OTARI_TEST=`.
+# repeating it. It runs three tiers (unit, integration, overlay) so
+# `test` is the whole gate; `test-unit` passes --tiers unit for the fast
+# path, and a later full request reuses the cached unit tier and runs only
+# what is missing. Force plain pytest with `make test-unit OTARI_TEST=`.
 OTARI_TEST ?= $(shell command -v otari-test 2>/dev/null)
 
 test:
 ifneq ($(strip $(OTARI_TEST)),)
 	$(OTARI_TEST)
-	uv run pytest -v -n $(PYTEST_WORKERS) tests/integration
 else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit tests/integration
 endif
 
 test-unit:
 ifneq ($(strip $(OTARI_TEST)),)
-	$(OTARI_TEST)
+	$(OTARI_TEST) --tiers unit
 else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit
 endif
 
 test-integration:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST) --tiers integration
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/integration
+endif
 
 # One run per library: they have test files of the same names, and the
 # repository's pytest imports a test module by its file name (the default
