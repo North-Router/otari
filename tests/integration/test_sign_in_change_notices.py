@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from sqlmodel import col
 
 from _mail_support import RecordingTransport, configure_mail, token_in
+from _roster_support import SeedMember
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.models.tenancy import User, WebAuthnCredential
 from gateway.services.mail import MailDeliveryError, MailEnvelope
@@ -59,7 +60,7 @@ def test_each_change_to_how_an_account_signs_in_mails_its_owner(
     authenticator: SoftwareAuthenticator,
     mail_ready: None,
 ) -> None:
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
 
     options = client.post(f"{API_ROOT}/auth/webauthn/register/options")
     created, added = recorded_mail.sent_during(
@@ -122,6 +123,35 @@ def _passkey_count(db_session: Session) -> int:
     return len(db_session.execute(select(WebAuthnCredential)).scalars().all())
 
 
+def _unproven_member_signed_in(
+    client: TestClient,
+    master_key_header: dict[str, str],
+    recorded_mail: RecordingTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    seed_member: SeedMember,
+) -> None:
+    """Sign in as a member whose password came from a link an administrator passed on, leaving the cookie.
+
+    That link reached no mailbox, so the address it verifies stays unproven.
+    """
+    client.cookies.clear()
+    account_id = seed_member(email=EMAIL).user_id
+
+    def refuse(envelope: MailEnvelope) -> None:
+        raise MailDeliveryError("the mail server is down")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(recorded_mail, "deliver", refuse)
+        issued = client.post(f"{API_ROOT}/admin/users/{account_id}/password-link", headers=master_key_header)
+    assert issued.status_code == 201, issued.text
+    assert issued.json()["mail_sent"] is False
+    token = issued.json()["link"].rsplit("token=", 1)[-1]
+    chosen = client.post(f"{API_ROOT}/auth/password/reset/confirm", json={"token": token, "new_password": PASSWORD})
+    assert chosen.status_code == 204, chosen.text
+    signed_in = client.post(f"{API_ROOT}/auth/session", json={"email": EMAIL, "password": PASSWORD})
+    assert signed_in.status_code == 200, signed_in.text
+
+
 @pytest.mark.parametrize("passkey_only", [False, True], ids=["with_password", "passkey_only"])
 def test_a_password_reset_mails_its_owner_after_the_link_that_made_it(
     client: TestClient,
@@ -129,15 +159,18 @@ def test_a_password_reset_mails_its_owner_after_the_link_that_made_it(
     db_session: Session,
     recorded_mail: RecordingTransport,
     authenticator: SoftwareAuthenticator,
+    monkeypatch: pytest.MonkeyPatch,
+    seed_member: SeedMember,
     mail_ready: None,
     passkey_only: bool,
 ) -> None:
     """A passkey-only account that resets is changing how it signs in, not signing up.
 
-    Accepting an invitation does not prove the mailbox, so the reset is the first proof, and the
-    passkey added before it goes. The notice says so rather than leaving the owner to find it gone.
+    A password chosen through a link an administrator passed on does not prove the mailbox, so the
+    reset is the first proof, and the passkey added before it goes. The notice says so rather than
+    leaving the owner to find it gone.
     """
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _unproven_member_signed_in(client, master_key_header, recorded_mail, monkeypatch, seed_member)
     if passkey_only:
         _register(client, authenticator)
         assert client.delete(f"{API_ROOT}/auth/password").status_code == 204
@@ -160,7 +193,7 @@ def test_a_reset_of_a_proven_address_keeps_its_passkeys_and_claims_no_removal(
     authenticator: SoftwareAuthenticator,
     mail_ready: None,
 ) -> None:
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
     _reset(client, recorded_mail)  # The first reset proves the mailbox.
     signed_in = client.post(f"{API_ROOT}/auth/session", json={"email": EMAIL, "password": NEW_PASSWORD})
     assert signed_in.status_code == 200, signed_in.text
@@ -175,20 +208,15 @@ def test_a_reset_of_a_proven_address_keeps_its_passkeys_and_claims_no_removal(
 
 def test_a_reset_of_a_password_an_unverified_address_cannot_sign_in_with_mails_nothing(
     client: TestClient,
-    master_key_header: dict[str, str],
     recorded_mail: RecordingTransport,
+    seed_member: SeedMember,
     mail_ready: None,
 ) -> None:
     """A password on an address nobody verified opens no session, so the reset sets the account up.
 
     The person told "if it wasn't you" would be the one who just used the link.
     """
-    invited = client.post(
-        f"{API_ROOT}/organizations/me/member-invitations",
-        json={"email": EMAIL, "role": "member"},
-        headers=master_key_header,
-    )
-    assert invited.status_code == 201, invited.text
+    seed_member(email=EMAIL)
     assert client.post(f"{API_ROOT}/auth/signup", json={"email": EMAIL, "password": PASSWORD}).status_code == 200
     refused = client.post(f"{API_ROOT}/auth/session", json={"email": EMAIL, "password": PASSWORD})
     assert refused.status_code != 200, refused.text
@@ -221,7 +249,7 @@ def test_a_password_link_an_administrator_passed_on_mails_the_owner_once_redeeme
     Whoever redeems that link need not be the owner, which makes this the reset its owner most
     needs to hear about.
     """
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
     client.cookies.clear()
     account_id = db_session.execute(select(User).where(col(User.email) == EMAIL)).scalar_one().id
 
@@ -255,7 +283,7 @@ def test_a_refused_change_mails_nothing(
     authenticator: SoftwareAuthenticator,
     mail_ready: None,
 ) -> None:
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
     signed_in = len(recorded_mail.sent)
 
     # No passkey yet, so password sign-in is the last way in.
@@ -311,7 +339,7 @@ def test_a_change_stands_when_its_notice_does_not_go_out(
     monkeypatch: pytest.MonkeyPatch,
     mail_ready: None,
 ) -> None:
-    _member_signed_in(client, master_key_header, mail=recorded_mail)
+    _member_signed_in(client, master_key_header)
     passkey = _register(client, authenticator)
 
     def refuse(envelope: MailEnvelope) -> None:
