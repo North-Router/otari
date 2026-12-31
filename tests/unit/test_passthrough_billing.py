@@ -1467,10 +1467,12 @@ async def test_a_job_on_a_config_provider_marked_deployment_paid_is_refused_when
 @pytest.mark.asyncio
 async def test_a_passthrough_settlement_failure_does_not_chain_the_providers_echo(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The shielded refund fails under a provider error whose body echoed the request; the
     settlement failure escapes in the refund's place and must not carry that text through its
-    chain into whatever logs it.
+    chain into whatever logs it. The route's own failure line sits after the guarded settlement,
+    so the guard's log is the only trace of the provider failure left.
     """
     canary = "summarize the secret patent draft verbatim"
     ledger = _Ledger()
@@ -1484,13 +1486,57 @@ async def test_a_passthrough_settlement_failure_does_not_chain_the_providers_ech
     async def failing_provider(_resolved: ResolvedProvider) -> object:
         raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
 
-    with pytest.raises(RuntimeError, match="the refund failed") as escaped:
-        await run_passthrough(**_request_args(failing_provider))
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=gateway_logger.name):
+            with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+                await run_passthrough(**_request_args(failing_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
 
     formatted = "".join(traceback.format_exception(escaped.value))
     assert canary not in formatted
     assert "messages" not in formatted
     assert "the refund failed" in formatted
+    [provider_record] = [r for r in caplog.records if r.getMessage().startswith("Provider failure being handled")]
+    assert canary not in provider_record.getMessage()
+    assert "RuntimeError" in provider_record.getMessage()
+
+
+class _UpstreamRateLimited(Exception):
+    """A provider rejection carrying the status the classifier maps onto a 429."""
+
+    status_code = 429
+
+
+@pytest.mark.asyncio
+async def test_a_mapped_status_failure_logs_one_warning_and_no_error_beside_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A classified 429 is the caller's to fix and its WARNING is the whole record: the ERROR line
+    belongs to the unclassified 502 path only, so a mapped failure must not log it too.
+    """
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+
+    async def rate_limited_provider(_resolved: ResolvedProvider) -> object:
+        raise _UpstreamRateLimited("Rate limit reached for this account")
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            with pytest.raises(HTTPException) as refused:
+                await run_passthrough(**_request_args(rate_limited_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    assert refused.value.status_code == 429
+    records = [r for r in caplog.records if "Provider call failed for" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert ledger.refunded == [_HELD]
 
 
 class _FormattedCapture(logging.Handler):
@@ -1556,10 +1602,12 @@ def _decision_args(call: Any, **overrides: Any) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_a_decision_settlement_failure_does_not_chain_the_providers_echo(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The usage row's write fails under a decision failure whose cause is the provider's echo of
     the request; the settlement failure escapes in the write's place and must not carry that text
-    through its chain.
+    through its chain. The route's own failure line sits after the guarded settlement, so the
+    guard's log is the only trace of the decision failure left.
     """
     canary = "summarize the secret patent draft verbatim"
     ledger = _Ledger()
@@ -1573,14 +1621,51 @@ async def test_a_decision_settlement_failure_does_not_chain_the_providers_echo(
         except ValueError as port_error:
             raise RuntimeError("the usage write failed") from port_error
 
-    with pytest.raises(RuntimeError, match="the usage write failed") as escaped:
-        await run_decision(**_decision_args(_EchoingDecision(canary), log_writer=SimpleNamespace(put=put)))
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=gateway_logger.name):
+            with pytest.raises(RuntimeError, match="the usage write failed") as escaped:
+                await run_decision(**_decision_args(_EchoingDecision(canary), log_writer=SimpleNamespace(put=put)))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
 
     formatted = "".join(traceback.format_exception(escaped.value))
     assert canary not in formatted
     assert "messages" not in formatted
     assert "the usage write failed" in formatted
     assert "the writer port is down" in formatted
+    [provider_record] = [r for r in caplog.records if r.getMessage().startswith("Provider failure being handled")]
+    assert canary not in provider_record.getMessage()
+    assert "the decision provider refused" in provider_record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_an_undo_failure_under_a_provider_error_does_not_chain_the_provider_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dispatch itself fails with the provider's echo and undo()'s refund fails on top of it.
+    The refund's failure escapes through the guard around undo() and must not carry the echo
+    through its chain.
+    """
+    canary = "summarize the secret patent draft verbatim"
+
+    async def failing_refund(_db: object, _handle: ReservationHandle) -> None:
+        raise RuntimeError("the refund failed")
+
+    _patch_scaffold(monkeypatch, failing_refund)
+
+    class _ExplodingDecision(_EchoingDecision):
+        async def dispatch(self) -> Any:
+            raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+        await run_decision(**_decision_args(_ExplodingDecision(canary)))
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "the refund failed" in formatted
 
 
 @pytest.mark.asyncio

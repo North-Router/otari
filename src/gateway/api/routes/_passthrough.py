@@ -1349,16 +1349,6 @@ async def run_passthrough(
             await _end_hold()
             await refund_reservation(db, reservation)
 
-        # The failure is logged before the guarded settlement below: when the settlement raises in
-        # its place, this line is all that is left of the provider failure.
-        _, error_class = classify_local_attempt_error(e)
-        logger.error(
-            "Provider call failed for %s:%s (%s): %s",
-            resolved.provider,
-            resolved.model,
-            error_class,
-            logged_exception_text(e),
-        )
         # Shielded like the cancellation branch: a task cancelled mid-refund must not strand the hold.
         async with settlement_guard(resolved.provider, resolved.model, e):
             await run_to_completion(record_failure_and_refund())
@@ -1389,6 +1379,14 @@ async def run_passthrough(
                 headers=with_retry_hint(e, mapping.status_code, failure.headers),
             ) from e
 
+        _, error_class = classify_local_attempt_error(e)
+        logger.error(
+            "Provider call failed for %s:%s (%s): %s",
+            resolved.provider,
+            resolved.model,
+            error_class,
+            logged_exception_text(e),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure.unclassified_detail(PASSTHROUGH_PROVIDER_ERROR_DETAIL),
@@ -2262,17 +2260,20 @@ async def run_decision(
     try:
         outcome = await call.dispatch()
     except DecisionCallError as exc:
-        # The failure is logged before the guarded settlement below: when the settlement raises in
-        # its place, this line is all that is left of the provider failure.
-        logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
         async with settlement_guard(provider_name, model, exc):
             await log_writer.put(
                 usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
             )
             await undo(exc)
+        # The failure line sits after the guarded settlement so a settlement failure logs its own
+        # redacted trace instead of a second copy of this line.
+        logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
         raise exc.response from exc
     except BaseException as exc:
-        await undo(exc)
+        # undo() awaits the billing port, so a failure in it chains this request's own failure,
+        # whose text can be the provider's echo; the guard cuts that link.
+        async with settlement_guard(provider_name, model, exc):
+            await undo(exc)
         raise
 
     # Set once the writer has the row, so settling again never publishes a second priced one.

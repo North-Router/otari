@@ -107,8 +107,15 @@ def _cut_links_to_provider(settle_err: BaseException, provider_exc: BaseExceptio
     elsewhere in the chain, the settlement failure's own causes, are kept. ``__suppress_context__``
     alone does not hide a chain: a wrapper raised ``from`` a driver error whose own context is the
     provider's text still prints both.
+
+    This mutates the chain exceptions it cuts: a link is cleared on whichever exception holds it,
+    which is not necessarily ``settle_err``. When the settlement error is the provider exception
+    itself there is nothing to cut, and marking it would taint the original failure the guard
+    exists to keep out of the chain.
     """
     if provider_exc is None:
+        return
+    if settle_err is provider_exc:
         return
     seen: set[int] = set()
     pending: list[BaseException] = [settle_err]
@@ -151,8 +158,14 @@ async def settlement_guard(provider: str, model: str, provider_exc: BaseExceptio
             model,
             detail,
         )
+        if provider_exc is not None:
+            # The route's own failure line sits after the guarded settlement, so when the
+            # settlement raises in its place, this redacted line is the only trace left of the
+            # provider failure.
+            logger.error("Provider failure being handled: %s", logged_exception_text(provider_exc))
         _cut_links_to_provider(settle_err, provider_exc)
-        settle_err.__suppress_context__ = True
+        if settle_err is not provider_exc:
+            settle_err.__suppress_context__ = True
         raise
 
 

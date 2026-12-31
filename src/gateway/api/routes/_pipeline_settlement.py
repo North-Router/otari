@@ -1878,7 +1878,9 @@ async def run_single_attempt_stream(
     except SandboxNotReachableError as exc:
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, type(exc).__name__)
         refusal = _sandbox_error(adapter, exc, tool_ctx=served_tools)
-        async with settlement_guard(provider, model, exc.__cause__ or exc):
+        # The sandbox error's own message can embed the inner error's text, so the guard treats
+        # the sandbox error itself, not only its cause, as the link to cut.
+        async with settlement_guard(provider, model, exc):
             await _release_after_failure(
                 ctx,
                 adapter,
@@ -2490,7 +2492,9 @@ async def run_non_stream(
         # when the sandbox container is down.
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, type(e).__name__)
         refusal = _sandbox_error(adapter, e, tool_ctx=served_tools)
-        async with settlement_guard(provider, model, e.__cause__ or e):
+        # The sandbox error's own message can embed the inner error's text, so the guard treats
+        # the sandbox error itself, not only its cause, as the link to cut.
+        async with settlement_guard(provider, model, e):
             await _release_after_failure(
                 ctx,
                 adapter,

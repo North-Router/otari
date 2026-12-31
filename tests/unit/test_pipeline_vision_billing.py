@@ -9,6 +9,7 @@ describe row the writer refuses is charged once, not twice.
 """
 
 import asyncio
+import logging
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
@@ -409,6 +410,50 @@ async def test_a_database_error_billing_the_side_calls_is_logged_without_its_row
     assert "OperationalError" in record.getMessage()
     assert "sk-leaked" not in caplog.text
     assert record.exc_info is None
+
+
+@pytest.mark.asyncio
+async def test_a_billing_failure_under_a_provider_echoing_normalization_failure_logs_no_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The normalization failure's chain can carry the provider's echo of the request, and the
+    billing failure raised under it chains that failure, so the traceback ``logger.exception``
+    prints walks through to the echo. The billing failure's own text stays; the chain past it goes.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=None)
+
+    async def normalize_failing_with_echo(target: NormalizationTarget) -> tuple[int, CompletionUsage | None]:
+        target.vision_spend.add(_VISION_USAGE)
+        try:
+            raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+        except RuntimeError as echo:
+            raise ValueError("the attachment could not be read") from echo
+
+    async def failing_log_usage(**kwargs: Any) -> float:
+        raise RuntimeError("the log pool is exhausted")
+
+    monkeypatch.setattr(pipeline, "log_usage", failing_log_usage)
+
+    formatted: list[str] = []
+
+    class _FormattedCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            formatted.append(self.format(record))
+
+    capture = _FormattedCapture()
+    gateway_logger.addHandler(capture)
+    try:
+        with pytest.raises(HTTPException):
+            await _resolve(_config(), normalize_failing_with_echo)
+    finally:
+        gateway_logger.removeHandler(capture)
+
+    [line] = [text for text in formatted if "Could not bill the vision describe calls" in text]
+    assert canary not in line
+    assert "messages" not in line
+    assert "the log pool is exhausted" in line
 
 
 @pytest.mark.asyncio

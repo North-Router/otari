@@ -3851,6 +3851,57 @@ async def test_a_settlement_failure_over_a_provider_echo_does_not_chain_the_prov
     [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Settlement failed while handling")]
     assert canary not in record.getMessage()
     assert "rate lookup failed" in record.getMessage()
+    # The route's own failure line sits after the guarded settlement, so the guard's log is the
+    # only trace of the provider failure left; it carries the redacted text.
+    [provider_record] = [
+        r for r in gateway_caplog.records if r.getMessage().startswith("Provider failure being handled")
+    ]
+    assert canary not in provider_record.getMessage()
+    assert "RuntimeError" in provider_record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_under_a_sandbox_error_does_not_print_the_sandbox_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox error's own message can carry the inner error's text, as the attachment refusal
+    embeds it. The settlement failure arrives chained from a driver error raised under the sandbox
+    error, so the guard must cut the link to the sandbox error itself; cutting only the link to
+    its cause would still print the sandbox message through the driver error's context.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    try:
+        raise RuntimeError(f"the socket hung up on {canary}")
+    except RuntimeError as inner:
+        sandbox_error: SandboxNotReachableError
+        try:
+            raise SandboxNotReachableError(f"sandbox refused attachment: {inner}") from inner
+        except SandboxNotReachableError as caught:
+            sandbox_error = caught
+    AnsweredRounds(result=_completion(usage=_ANSWERED)).attach(sandbox_error)
+
+    async def chained_record_usage(**_kwargs: Any) -> Any:
+        # Raised under the sandbox error's handler, so its context is the sandbox error, and
+        # chained from the driver error the way a settlement wrapper chains from its driver.
+        try:
+            raise ValueError("the connection pool is exhausted")
+        except ValueError as driver_error:
+            raise RuntimeError("rate lookup failed") from driver_error
+
+    monkeypatch.setattr(pipeline, "record_usage", chained_record_usage)
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await _run_non_stream(monkeypatch, error=sandbox_error, reservation=_reservation())
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "sandbox refused attachment" not in formatted
+    # The settlement failure's own text and its own cause stay.
+    assert "rate lookup failed" in formatted
+    assert "the connection pool is exhausted" in formatted
 
 
 @pytest.mark.asyncio
