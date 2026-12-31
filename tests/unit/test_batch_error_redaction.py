@@ -1,4 +1,5 @@
 import logging
+import traceback
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -147,6 +148,60 @@ async def test_the_batch_retrieve_line_redacts_the_providers_echo_of_the_request
     [record] = [r for r in caplog.records if r.getMessage().startswith("Batch retrieve failed for")]
     assert canary not in record.getMessage()
     assert "RuntimeError" in record.getMessage()
+
+
+def test_a_batch_create_settlement_failure_does_not_chain_the_providers_echo(tmp_path: Path) -> None:
+    """A refund failing under a provider error that echoed the request must not carry that text
+    into the escaping error's chain, or every log of it prints the caller's prompt.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    config = GatewayConfig(
+        database_url=f"sqlite:///{tmp_path / 'batches.db'}",
+        master_key="test-master-key",
+        require_pricing=False,
+        providers={"openai": {"api_key": "test-openai-key"}},
+        import_configured_providers=False,
+    )
+    headers = {"Authorization": "Bearer test-master-key"}
+    user = "batch-create-guard-user"
+
+    class _SupportsBatch:
+        SUPPORTS_BATCH = True
+
+    async def failing_refund(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the refund failed")
+
+    try:
+        with TestClient(create_app(config)) as client:
+            assert client.post(f"{API_ROOT}/users", json={"user_id": user}, headers=headers).status_code == 200
+            with (
+                patch(
+                    "gateway.api.routes.batches.acreate_batch",
+                    new_callable=AsyncMock,
+                    side_effect=RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]'),
+                ),
+                patch("gateway.api.routes.batches.refund_reservation", new=failing_refund),
+                patch("gateway.api.routes.batches.AnyLLM.get_provider_class", return_value=_SupportsBatch),
+            ):
+                with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+                    client.post(
+                        f"{API_ROOT}/batches",
+                        json={
+                            "model": "openai:gpt-4o-mini",
+                            "user": user,
+                            "requests": [
+                                {"custom_id": "req-1", "body": {"messages": [{"role": "user", "content": "Hi"}]}}
+                            ],
+                        },
+                        headers=headers,
+                    )
+            formatted = "".join(traceback.format_exception(escaped.value))
+            assert canary not in formatted
+            assert "messages" not in formatted
+            assert "the refund failed" in formatted
+    finally:
+        reset_config()
+        reset_db()
 
 
 def test_a_numeric_error_code_is_classified_as_its_http_status() -> None:

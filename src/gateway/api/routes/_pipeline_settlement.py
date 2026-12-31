@@ -1859,34 +1859,38 @@ async def run_single_attempt_stream(
             native_capture.finish()
         raise
     except HTTPException as exc:
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            exc,
-            error=str(exc.detail),
-            status_code=exc.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=exhausted_logged,
-            native_capture=native_capture,
-        )
+        # A failover terminal is raised `from` the provider's exception, so a refund failing here
+        # would chain that text into every log of the escaping error.
+        async with settlement_guard(provider, model, exc.__cause__ or exc):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                exc,
+                error=str(exc.detail),
+                status_code=exc.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=exhausted_logged,
+                native_capture=native_capture,
+            )
         raise
     except SandboxNotReachableError as exc:
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, type(exc).__name__)
         refusal = _sandbox_error(adapter, exc, tool_ctx=served_tools)
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            exc,
-            error=str(refusal.detail),
-            status_code=refusal.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=False,
-            native_capture=native_capture,
-        )
+        async with settlement_guard(provider, model, exc.__cause__ or exc):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                exc,
+                error=str(refusal.detail),
+                status_code=refusal.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=False,
+                native_capture=native_capture,
+            )
         if isinstance(exc, SandboxSessionGoneError):
             await served_tools.forget_container()
         raise refusal from exc
@@ -1895,7 +1899,9 @@ async def run_single_attempt_stream(
             exc, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(exc)
-        async with settlement_guard(provider, model):
+        # codeql[py/clear-text-logging-sensitive-data]
+        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, logged_exception_text(exc))
+        async with settlement_guard(provider, model, exc):
             await _log_failure_and_refund(
                 ctx,
                 adapter,
@@ -1911,8 +1917,6 @@ async def run_single_attempt_stream(
                 ),
                 native_capture=native_capture,
             )
-        # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, logged_exception_text(exc))
         raise with_provider_failure(
             adapter.provider_error(exc, _model_as_named(provider, model, display_model)), exc, provider
         ) from exc
@@ -2448,18 +2452,21 @@ async def run_non_stream(
     except AnswerRefused:
         raise
     except HTTPException as e:
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            e,
-            error=str(e.detail),
-            status_code=e.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=exhausted_logged,
-            native_capture=native_capture,
-        )
+        # A failover terminal is raised `from` the provider's exception, so a refund failing here
+        # would chain that text into every log of the escaping error.
+        async with settlement_guard(provider, model, e.__cause__ or e):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                e,
+                error=str(e.detail),
+                status_code=e.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=exhausted_logged,
+                native_capture=native_capture,
+            )
         raise
     except MaxToolIterationsExceeded as e:
         # A gateway-owned cap, not a provider failure; 422 lets callers tell a runaway tool loop
@@ -2483,18 +2490,19 @@ async def run_non_stream(
         # when the sandbox container is down.
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, type(e).__name__)
         refusal = _sandbox_error(adapter, e, tool_ctx=served_tools)
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            e,
-            error=str(refusal.detail),
-            status_code=refusal.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=False,
-            native_capture=native_capture,
-        )
+        async with settlement_guard(provider, model, e.__cause__ or e):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                e,
+                error=str(refusal.detail),
+                status_code=refusal.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=False,
+                native_capture=native_capture,
+            )
         if isinstance(e, SandboxSessionGoneError):
             await served_tools.forget_container()
         raise refusal from e
@@ -2503,7 +2511,9 @@ async def run_non_stream(
             e, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(e)
-        async with settlement_guard(provider, model):
+        # codeql[py/clear-text-logging-sensitive-data]
+        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, logged_exception_text(e))
+        async with settlement_guard(provider, model, e):
             usage = _facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
                 adapter, e
             )
@@ -2532,8 +2542,6 @@ async def run_non_stream(
                     charge_key=answer_key,
                     native_capture=native_capture,
                 )
-        # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, logged_exception_text(e))
         raise with_provider_failure(
             adapter.provider_error(e, _model_as_named(provider, model, display_model)), e, provider
         ) from e

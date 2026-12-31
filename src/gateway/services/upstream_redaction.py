@@ -6,6 +6,9 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from rich.markup import escape
+
+from gateway.core.database import DATABASE_ERRORS, describe_database_error
 from gateway.core.error_details import ProviderDetail
 from gateway.log_config import _LOG_PLACEHOLDER, logger
 from gateway.secret_shapes import CREDENTIAL_SHAPES, REDACTION_PLACEHOLDER
@@ -79,6 +82,11 @@ def logged_exception_text(exc: BaseException) -> str:
     """Providers occasionally echo the offending request back in the error body, so the exception
     text is redacted before a log line exactly as it is before the usage row. The class name is the
     floor, so a message redacted whole still leaves a debuggable line.
+
+    Rich markup is escaped here because Rich renders log messages as markup and an unbalanced tag
+    like ``[/INST]`` in provider text would raise a MarkupError inside the handler, replacing the
+    log call it came from. Other log lines that interpolate raw exception text share this weakness
+    historically; every line that goes through this helper is covered.
     """
     text = str(exc)
     if len(text) > _MAX_EXCEPTION_TEXT_CHARS:
@@ -88,25 +96,62 @@ def logged_exception_text(exc: BaseException) -> str:
     if not any(char.isalpha() for char in explanatory):
         return _class_floor(exc)
     # Rich renders log messages as markup, which would read "[redacted]" as a style tag and
-    # print nothing; the placeholder that shows is the one log_config masks with.
-    return redacted.replace(REDACTION_PLACEHOLDER, _LOG_PLACEHOLDER)
+    # print nothing; the placeholder that shows is the one log_config masks with. escape() leaves
+    # the angle-bracket marker alone and renders any square brackets the text keeps literally.
+    return escape(redacted.replace(REDACTION_PLACEHOLDER, _LOG_PLACEHOLDER))
+
+
+def _cut_links_to_provider(settle_err: BaseException, provider_exc: BaseException | None) -> None:
+    """Cuts every ``__cause__``/``__context__`` link of the chain that points at the provider
+    exception, so the traceback printer cannot print the provider's text through it. The links
+    elsewhere in the chain, the settlement failure's own causes, are kept. ``__suppress_context__``
+    alone does not hide a chain: a wrapper raised ``from`` a driver error whose own context is the
+    provider's text still prints both.
+    """
+    if provider_exc is None:
+        return
+    seen: set[int] = set()
+    pending: list[BaseException] = [settle_err]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        for attribute in ("__cause__", "__context__"):
+            link = getattr(node, attribute)
+            if link is None:
+                continue
+            if link is provider_exc:
+                setattr(node, attribute, None)
+            else:
+                pending.append(link)
 
 
 @asynccontextmanager
-async def settlement_guard(provider: str, model: str) -> AsyncIterator[None]:
+async def settlement_guard(provider: str, model: str, provider_exc: BaseException | None = None) -> AsyncIterator[None]:
     """Guards the settlement awaits of a request the provider already failed. One of them raising
-    chains the provider's raw text through ``__context__`` into every log of the escaping error,
-    so the failure is logged here redacted and the chain is broken before it escapes.
+    chains the provider's raw text into every log of the escaping error, so the failure is logged
+    here redacted and the chain is broken before it escapes.
+
+    ``provider_exc`` is the live provider exception whose text the chain must not carry; the links
+    of the settlement error that point at it are cut and the outermost context is suppressed.
     """
     try:
         yield
     except Exception as settle_err:
+        # A database error's message carries bound row values, so it is described, not quoted.
+        detail = (
+            describe_database_error(settle_err)
+            if isinstance(settle_err, DATABASE_ERRORS)
+            else logged_exception_text(settle_err)
+        )
         logger.error(
             "Settlement failed while handling a provider error for %s:%s: %s",
             provider,
             model,
-            logged_exception_text(settle_err),
+            detail,
         )
+        _cut_links_to_provider(settle_err, provider_exc)
         settle_err.__suppress_context__ = True
         raise
 
@@ -125,4 +170,8 @@ def stored_error_message(error: str | None) -> str | None:
     """
     if error is None:
         return None
+    # The same size guard logged_exception_text carries: past it the shape regexes would run over
+    # a whole echoed request body only to reject it.
+    if len(error) > _MAX_EXCEPTION_TEXT_CHARS:
+        return ProviderDetail.ERROR
     return redacted_upstream_detail(error, ProviderDetail.ERROR)

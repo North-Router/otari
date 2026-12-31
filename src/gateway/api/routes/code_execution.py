@@ -257,8 +257,9 @@ async def execute_code(
             return
         try:
             await containers.release(claimed)
-        except Exception:  # noqa: BLE001 - the claim expires on its own either way
-            logger.warning("could not release container claim %s", claimed.container_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the claim expires on its own either way
+            # The class name, not the traceback: the sandbox's own text can carry the request.
+            logger.warning("could not release container claim %s (%s)", claimed.container_id, type(exc).__name__)
 
     try:
         organization_id = await organization_for_key_id(db, api_key_id)
@@ -394,8 +395,9 @@ async def execute_code(
         if isinstance(exc, SandboxSessionGoneError) and claimed is not None and containers is not None:
             try:
                 await containers.forget(claimed.container_id)
-            except Exception:  # noqa: BLE001 - the next resume refuses it anyway
-                logger.warning("could not drop gone container %s", claimed.container_id, exc_info=True)
+            except Exception as drop_error:  # noqa: BLE001 - the next resume refuses it anyway
+                # The class name, not the traceback: the sandbox's own text can carry the request.
+                logger.warning("could not drop gone container %s (%s)", claimed.container_id, type(drop_error).__name__)
         else:
             # A session that never opened never reached the backend's exit, which is what gives a claim back.
             await give_back_claim()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import timedelta
@@ -27,7 +28,13 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 
 from gateway.api.routes import _passthrough as _passthrough_module
-from gateway.api.routes._passthrough import PassthroughOutcome, run_passthrough
+from gateway.api.routes._passthrough import (
+    DecisionCallError,
+    DecisionQuote,
+    PassthroughOutcome,
+    run_decision,
+    run_passthrough,
+)
 from gateway.core.config import GatewayConfig
 from gateway.models.usage import UsageLog
 from gateway.services.budgets import ZERO, ReservationHandle
@@ -1455,3 +1462,162 @@ async def test_a_job_on_a_config_provider_marked_deployment_paid_is_refused_when
     assert port.calls == []
     assert called == []
     assert ledger.refunded == [_HELD]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_settlement_failure_does_not_chain_the_providers_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shielded refund fails under a provider error whose body echoed the request; the
+    settlement failure escapes in the refund's place and must not carry that text through its
+    chain into whatever logs it.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+
+    async def failing_refund(_db: object, _handle: ReservationHandle) -> None:
+        raise RuntimeError("the refund failed")
+
+    _patch_scaffold(monkeypatch, failing_refund)
+    monkeypatch.setattr(f"{_SCAFFOLD}.reconcile_reservation", ledger.settle)
+
+    async def failing_provider(_resolved: ResolvedProvider) -> object:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+        await run_passthrough(**_request_args(failing_provider))
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "the refund failed" in formatted
+
+
+class _FormattedCapture(logging.Handler):
+    """Formats each record as it is emitted, so a log line's traceback is judged as printed
+    rather than after the settlement guard has cut the chain it showed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.formatted: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.formatted.append(self.format(record))
+
+
+class _EchoingDecision:
+    """A decision call that resolves to a price and whose provider refuses with the caller's
+    prompt echoed back in the error body.
+    """
+
+    def __init__(self, canary: str) -> None:
+        self._canary = canary
+
+    def resolve(self) -> DecisionQuote:
+        return DecisionQuote(provider="openai", model="gpt-4o-mini", charge=_HELD)
+
+    async def dispatch(self) -> Any:
+        echo = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{self._canary}"}}]')
+        raise DecisionCallError(
+            "the decision provider refused",
+            logged_status=502,
+            response=HTTPException(status_code=502, detail="the decision failed"),
+        ) from echo
+
+
+def _decision_args(call: Any, **overrides: Any) -> dict[str, Any]:
+    api_key = SimpleNamespace(
+        id="key-1",
+        user_id="user-1",
+        exclude_from_budget=False,
+        reject_user_mismatch=None,
+        is_service_key=False,
+    )
+    args: dict[str, Any] = {
+        "raw_request": _request(),
+        "response": Response(),
+        "auth_result": (api_key, False),
+        "db": _StubDb(),
+        "config": GatewayConfig(),
+        "log_writer": SimpleNamespace(put=_nothing),
+        "billing": SimpleNamespace(hold=_nothing, release_hold=_nothing),
+        "budgets": SimpleNamespace(),
+        "selector": "openai/gpt-4o-mini",
+        "user": None,
+        "prompt_chars": 0,
+        "default_output_tokens": 0,
+        "call": call,
+    }
+    args.update(overrides)
+    return args
+
+
+@pytest.mark.asyncio
+async def test_a_decision_settlement_failure_does_not_chain_the_providers_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The usage row's write fails under a decision failure whose cause is the provider's echo of
+    the request; the settlement failure escapes in the write's place and must not carry that text
+    through its chain.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_scaffold(monkeypatch, ledger.refund)
+
+    async def put(_row: object) -> None:
+        # Chained from an error raised under the decision failure, so the escaping error's
+        # context walk reaches the echo the way a real wrapper's does.
+        try:
+            raise ValueError("the writer port is down")
+        except ValueError as port_error:
+            raise RuntimeError("the usage write failed") from port_error
+
+    with pytest.raises(RuntimeError, match="the usage write failed") as escaped:
+        await run_decision(**_decision_args(_EchoingDecision(canary), log_writer=SimpleNamespace(put=put)))
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "the usage write failed" in formatted
+    assert "the writer port is down" in formatted
+
+
+@pytest.mark.asyncio
+async def test_undo_keeps_the_providers_echo_out_of_its_hold_failure_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """undo() runs under the decision failure, whose cause is the provider's echo. Its hold
+    failure is chained from an error raised under that failure, so the traceback it logs walks
+    through the decision failure to the echo; the log must print neither the chain through to
+    the echo nor lose the hold failure's own cause.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_scaffold(monkeypatch, ledger.refund)
+
+    async def release_fail(**_kwargs: object) -> None:
+        try:
+            raise ValueError("the hold port is down")
+        except ValueError as port_error:
+            raise RuntimeError("the hold release failed") from port_error
+
+    capture = _FormattedCapture()
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(capture)
+    try:
+        with pytest.raises(RuntimeError, match="the hold release failed"):
+            await run_decision(
+                **_decision_args(
+                    _EchoingDecision(canary),
+                    billing=SimpleNamespace(hold=_nothing, release_hold=release_fail),
+                )
+            )
+    finally:
+        gateway_logger.removeHandler(capture)
+
+    [line] = [text for text in capture.formatted if "The hold of" in text]
+    assert canary not in line
+    assert "messages" not in line
+    assert "the hold release failed" in line
+    assert "the hold port is down" in line

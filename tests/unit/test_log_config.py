@@ -153,6 +153,21 @@ def test_a_redacted_exception_line_shows_its_marker_through_the_rich_handler(
     assert "[redacted]" not in output
 
 
+def test_an_unbalanced_tag_in_a_redacted_message_renders_literally(
+    configured_logger: io.StringIO,
+) -> None:
+    """Rich raises a MarkupError on an unbalanced closing tag like [/INST], which provider text
+    can carry; the helper escapes markup so the line renders literally instead of the handler
+    failing on it.
+    """
+    exc = RuntimeError("provider refused [/INST] inside the echoed body")
+
+    log_config.logger.error("Provider call failed: %s", logged_exception_text(exc))
+
+    output = configured_logger.getvalue()
+    assert "[/INST]" in output
+
+
 def test_prose_and_ids_that_look_like_keys_are_kept(configured_logger: io.StringIO) -> None:
     line = (
         "Scheduled key-rotation-schedule for 3f2c9a1b-7e8d-4c6f-9a1b-7e8d4c6f9a1b and 9F8E7D6C5B4A39281706F5E4D3C2B1A0"

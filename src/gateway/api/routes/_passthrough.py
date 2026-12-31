@@ -175,6 +175,7 @@ from gateway.services.providers import (
 from gateway.services.sovereignty import SovereigntyMap, SovereigntyService
 from gateway.services.upstream_redaction import (
     PASSTHROUGH_PROVIDER_ERROR_DETAIL,
+    _cut_links_to_provider,
     logged_exception_text,
     settlement_guard,
     stored_error_message,
@@ -1348,8 +1349,18 @@ async def run_passthrough(
             await _end_hold()
             await refund_reservation(db, reservation)
 
+        # The failure is logged before the guarded settlement below: when the settlement raises in
+        # its place, this line is all that is left of the provider failure.
+        _, error_class = classify_local_attempt_error(e)
+        logger.error(
+            "Provider call failed for %s:%s (%s): %s",
+            resolved.provider,
+            resolved.model,
+            error_class,
+            logged_exception_text(e),
+        )
         # Shielded like the cancellation branch: a task cancelled mid-refund must not strand the hold.
-        async with settlement_guard(resolved.provider, resolved.model):
+        async with settlement_guard(resolved.provider, resolved.model, e):
             await run_to_completion(record_failure_and_refund())
 
         missing = missing_credential(e)
@@ -1378,14 +1389,6 @@ async def run_passthrough(
                 headers=with_retry_hint(e, mapping.status_code, failure.headers),
             ) from e
 
-        _, error_class = classify_local_attempt_error(e)
-        logger.error(
-            "Provider call failed for %s:%s (%s): %s",
-            resolved.provider,
-            resolved.model,
-            error_class,
-            logged_exception_text(e),
-        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure.unclassified_detail(PASSTHROUGH_PROVIDER_ERROR_DETAIL),
@@ -2182,9 +2185,10 @@ async def run_decision(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FUNDS_CHECK_UNAVAILABLE_DETAIL
             ) from exc
 
-    async def undo() -> None:
+    async def undo(provider_exc: BaseException | None = None) -> None:
         """The port commits nothing, so the session is rolled back first and the release lands in
-        the refund's commit; one already released lands nothing.
+        the refund's commit; one already released lands nothing. ``provider_exc`` is the request's
+        own failure this runs under, when that failure can carry the provider's echo.
         """
         await db.rollback()
         try:
@@ -2196,6 +2200,8 @@ async def run_decision(
                 except BaseException as hold_error:
                     # undo() runs under the request's own failure, whose text can be the
                     # provider's echo of it; the chain would print that through this line.
+                    # A chained raise prints its cause's context too, so cut those links.
+                    _cut_links_to_provider(hold_error, provider_exc)
                     hold_error.__suppress_context__ = True
                     logger.exception(
                         "The hold of %s on organization %s is still claimed; release it by hand",
@@ -2256,15 +2262,17 @@ async def run_decision(
     try:
         outcome = await call.dispatch()
     except DecisionCallError as exc:
-        async with settlement_guard(provider_name, model):
+        # The failure is logged before the guarded settlement below: when the settlement raises in
+        # its place, this line is all that is left of the provider failure.
+        logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
+        async with settlement_guard(provider_name, model, exc):
             await log_writer.put(
                 usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
             )
-            await undo()
-        logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
+            await undo(exc)
         raise exc.response from exc
-    except BaseException:
-        await undo()
+    except BaseException as exc:
+        await undo(exc)
         raise
 
     # Set once the writer has the row, so settling again never publishes a second priced one.

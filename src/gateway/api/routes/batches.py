@@ -638,7 +638,10 @@ async def create_batch(
         await refund_reservation(db, reservation)
         raise
     except Exception as e:
-        async with settlement_guard(provider, model):
+        # The failure is logged before the guarded settlement below: when the settlement raises in
+        # its place, this line is all that is left of the provider failure.
+        logger.error("Batch create failed for %s: %s", provider, logged_exception_text(e))
+        async with settlement_guard(provider, model, e):
             await end_hold()
             await log_writer.put(
                 await log_batch_usage(
@@ -656,7 +659,6 @@ async def create_batch(
                 )
             )
             await refund_reservation(db, reservation)
-        logger.error("Batch create failed for %s: %s", provider, logged_exception_text(e))
         raise provider_call_failure(e) from e
     finally:
         try:

@@ -7,6 +7,8 @@ account, a 5xx) keeps a fixed string and never echoes upstream text.
 
 import asyncio
 import json
+import logging
+import traceback
 from typing import Any
 
 import anthropic
@@ -29,7 +31,7 @@ from fastapi import HTTPException
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR
 from openai import APITimeoutError as OpenAIAPITimeoutError
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from gateway.api.routes._attempts import get_shared_rejection, provider_failure_http_exc
 from gateway.api.routes._helpers import SHOULD_RETRY_HEADER, with_retry_hint
@@ -55,6 +57,8 @@ from gateway.services.upstream_redaction import (
     logged_exception_text,
     redact_upstream_message,
     redacted_upstream_detail,
+    settlement_guard,
+    stored_error_message,
 )
 from gateway.streaming import OPENAI_STREAM_FORMAT, IncompleteStreamError, openai_error_event
 
@@ -924,6 +928,158 @@ def test_logged_exception_text_does_not_append_the_status_when_the_message_survi
     exc = _ParamError(400, None, "max_tokens must be less than or equal to 8192")
 
     assert logged_exception_text(exc) == "max_tokens must be less than or equal to 8192"
+
+
+def _provider_echo(canary: str) -> RuntimeError:
+    return RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+
+@pytest.mark.asyncio
+async def test_settlement_guard_cuts_a_cause_chain_that_reaches_the_provider_exception() -> None:
+    """SQLAlchemy raises its wrapper ``from`` the driver error, and the driver error was raised
+    while the provider error was being handled, so the wrapper's ``__cause__`` leads to a node
+    whose ``__context__`` is the provider's text. ``__suppress_context__`` on the outermost
+    exception hides neither, so the link to the provider must be cut while the settlement's own
+    cause stays in the traceback.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    provider_exc = _provider_echo(canary)
+    driver_error: RuntimeError
+    try:
+        try:
+            raise provider_exc
+        except RuntimeError:
+            try:
+                raise RuntimeError("driver failed")
+            except RuntimeError as caught:
+                driver_error = caught
+    except RuntimeError:
+        pass
+    settle_err: RuntimeError
+    try:
+        try:
+            raise RuntimeError("the settlement wrapper failed") from driver_error
+        except RuntimeError as caught:
+            settle_err = caught
+    except RuntimeError:
+        pass
+
+    with pytest.raises(RuntimeError, match="the settlement wrapper failed") as escaped:
+        async with settlement_guard("openai", "gpt-4", provider_exc):
+            raise settle_err
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    # The settlement error's own text and its own cause survive; only the link pointing at the
+    # provider exception is cut.
+    assert "the settlement wrapper failed" in formatted
+    assert "driver failed" in formatted
+
+
+@pytest.mark.asyncio
+async def test_settlement_guard_cuts_a_four_deep_chain_that_reaches_the_provider_exception() -> None:
+    """The chain a killed connection produces under a provider error: wrapper upon wrapper raised
+    from the one below, the innermost raised while the provider error was being handled. Every
+    wrapper belongs to the settlement failure and stays printed; only the link pointing at the
+    provider exception is cut.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    provider_exc = _provider_echo(canary)
+    settle_err: RuntimeError
+    try:
+        raise provider_exc
+    except RuntimeError:
+        try:
+            raise RuntimeError("the connection was reset")
+        except RuntimeError as inner:
+            try:
+                raise RuntimeError("the driver gave up") from inner
+            except RuntimeError as middle:
+                try:
+                    raise RuntimeError("settlement failed") from middle
+                except RuntimeError as caught:
+                    settle_err = caught
+
+    with pytest.raises(RuntimeError, match="settlement failed") as escaped:
+        async with settlement_guard("openai", "gpt-4", provider_exc):
+            raise settle_err
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "settlement failed" in formatted
+    assert "the driver gave up" in formatted
+    assert "the connection was reset" in formatted
+
+
+@pytest.mark.asyncio
+async def test_settlement_guard_keeps_a_chain_that_cannot_reach_the_provider_exception() -> None:
+    """Settlement's own failure to settlement is genuine history: cutting it would erase the
+    settlement failure's own record, so only links that reach the provider exception are cut.
+    """
+    provider_exc = RuntimeError("the provider failed")
+    earlier: BaseException
+    try:
+        raise ValueError("an earlier settlement step failed")
+    except ValueError as caught:
+        earlier = caught
+    settle_err: RuntimeError
+    try:
+        try:
+            raise RuntimeError("the refund failed") from earlier
+        except RuntimeError as caught:
+            settle_err = caught
+    except RuntimeError:
+        pass
+
+    with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+        async with settlement_guard("openai", "gpt-4", provider_exc):
+            raise settle_err
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert "an earlier settlement step failed" in formatted
+    assert "the provider failed" not in formatted
+
+
+@pytest.mark.asyncio
+async def test_settlement_guard_describes_a_database_error_without_quoting_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A PostgreSQL DETAIL line carries the row's bound values, so a database settlement failure
+    is described by class and driver, not quoted.
+    """
+    err = IntegrityError(
+        "INSERT INTO usage_logs (user_id) VALUES ($1)",
+        None,
+        Exception("DETAIL: Key (user_id)=(alice@example.com) already exists."),
+    )
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=gateway_logger.name):
+            with pytest.raises(IntegrityError):
+                async with settlement_guard("openai", "gpt-4"):
+                    raise err
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Settlement failed while handling")]
+    assert "alice@example.com" not in record.getMessage()
+    assert "IntegrityError" in record.getMessage()
+
+
+def test_stored_error_message_returns_the_fallback_past_the_size_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The usage row runs the same shape regexes the log line does; past the size cap the
+    fallback comes back without them running over a whole echoed request body.
+    """
+
+    def _no_redaction(_message: str) -> str:
+        raise AssertionError("the size guard must reject before redaction runs")
+
+    monkeypatch.setattr("gateway.services.upstream_redaction.redact_upstream_message", _no_redaction)
+
+    assert stored_error_message("word " * 4000) == ProviderDetail.ERROR
 
 
 # The exact upstream Anthropic message for an out-of-credit account. Anthropic
