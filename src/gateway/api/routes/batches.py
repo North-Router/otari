@@ -58,6 +58,7 @@ from gateway.core.usage import cache_read_tokens_of
 from gateway.log_config import logger
 from gateway.models.api_keys import APIKey
 from gateway.models.inference import BatchRecord
+from gateway.models.money import MAX_USD_COST
 from gateway.models.pricing import ModelPricing
 from gateway.models.usage import UsageLog
 from gateway.ports.billing_port import FUNDS_CHECK_UNAVAILABLE_DETAIL, BillingPort, InsufficientFundsError
@@ -76,6 +77,7 @@ from gateway.services.batch_service import (
 from gateway.services.budgets import (
     BudgetScopeRequest,
     ReservationHandle,
+    clamp_output_tokens,
     estimate_cost,
     reconcile_reservation,
     refund_reservation,
@@ -177,6 +179,17 @@ BATCH_HOLD = timedelta(hours=50)
 
 _BATCH_UNBILLED_FIELDS = frozenset({"model", "max_tokens", "max_completion_tokens", "max_output_tokens", "metadata"})
 
+# A caller names the cap and the choices, so their product needs a bound that keeps the price computable.
+_MAX_LINE_OUTPUT_TOKENS = 2**31 - 1
+
+
+def _batch_choices(body: dict[str, Any]) -> int:
+    """``n`` choices share the cap, so the line may write that many times the tokens one allows."""
+    choices = body.get("n")
+    if isinstance(choices, bool) or not isinstance(choices, int):
+        return 1
+    return max(choices, 1)
+
 
 def batch_estimate(
     pricing: ModelPricing | None,
@@ -191,16 +204,19 @@ def batch_estimate(
         body = item.body
         billed = {name: value for name, value in body.items() if name not in _BATCH_UNBILLED_FIELDS}
         caps = (body.get(name) for name in ("max_completion_tokens", "max_tokens", "max_output_tokens"))
-        declared = next((cap for cap in caps if cap is not None), None)
+        declared: object = next((cap for cap in caps if cap is not None), None)
+        per_choice: int = (
+            declared if isinstance(declared, int) and not isinstance(declared, bool) and declared >= 0 else unset
+        )
+        output_tokens = clamp_output_tokens(per_choice, model_output_limit) * _batch_choices(body)
         total += estimate_cost(
             pricing,
             prompt_chars=len(json.dumps(billed, default=str)),
-            max_output_tokens=declared if isinstance(declared, int) and declared >= 0 else unset,
+            max_output_tokens=min(output_tokens, _MAX_LINE_OUTPUT_TOKENS),
             default_output_tokens=default_output_tokens,
             facts=PriceFacts(batch=True),
-            output_token_limit=model_output_limit,
         )
-    return total
+    return min(total, MAX_USD_COST)
 
 
 _BATCH_BILLS = "each line's tokens: price it per million input and output tokens"
@@ -220,6 +236,17 @@ def _batch_pricing_refusal(
 
 def _served_location(resolved: ResolvedProvider) -> str | None:
     return HostedRegionIndex.data_location_of(resolved.instance) if resolved.deployment_paid else None
+
+
+def _holding_provider(record: BatchRecord | None, provider: str) -> str:
+    """A hosted provider's own name may no longer resolve to the region that holds the batch."""
+    if (
+        record is not None
+        and HostedRegionIndex.parent_of(record.provider) == provider
+        and HostedRegionIndex.served(record.provider)
+    ):
+        return record.provider
+    return provider
 
 
 async def log_batch_usage(
@@ -341,9 +368,9 @@ async def create_batch(
     """Create a batch of LLM requests for asynchronous processing.
 
     Authentication modes:
-    - Master key + user field: Use specified user (must exist)
-    - API key + user field: Use specified user (must exist)
-    - API key without user field: Use the shared "default" user
+    - Master key: the ``user`` field is required and may name any existing user.
+    - API key: usage and spend bind to the key's own user; a ``user`` naming a
+      different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
     """
     api_key, is_master_key = auth_result
     api_key_id = api_key.id if api_key else None
@@ -795,13 +822,14 @@ async def retrieve_batch(
     organization_id = await organization_for_workspace_id(db, workspace_id)
     provider_enum, provider_kwargs, _ = await resolve_provider_by_name(
         config,
-        provider,
+        _holding_provider(record, provider),
         port=model_provider_port_on(raw_request, db),
         country_gate=await country_gate_for(
             config, raw_request, db, organization_id, api_key=api_key, accepted_work=True
         ),
         organization_id=organization_id,
         workspace_id=workspace_id,
+        accepted_work=True,
     )
 
     batch = await _retrieve_batch_or_502(provider_enum, batch_id, provider, provider_kwargs)
@@ -831,13 +859,14 @@ async def cancel_batch(
     organization_id = await organization_for_workspace_id(db, workspace_id)
     provider_enum, provider_kwargs, _ = await resolve_provider_by_name(
         config,
-        provider,
+        _holding_provider(record, provider),
         port=model_provider_port_on(raw_request, db),
         country_gate=await country_gate_for(
             config, raw_request, db, organization_id, api_key=api_key, accepted_work=True
         ),
         organization_id=organization_id,
         workspace_id=workspace_id,
+        accepted_work=True,
     )
 
     existing = await _retrieve_batch_or_502(provider_enum, batch_id, provider, provider_kwargs)
@@ -904,6 +933,7 @@ async def list_batches(
         ),
         organization_id=organization_id,
         workspace_id=workspace_id,
+        accepted_work=True,
     )
 
     def _visible(batch: Batch, records: dict[str, BatchRecord]) -> bool:
@@ -996,13 +1026,14 @@ async def retrieve_batch_results(
     origin_organization_id = await organization_for_workspace_id(db, origin_workspace_id)
     provider_enum, provider_kwargs, deployment_paid = await resolve_provider_by_name(
         config,
-        provider,
+        _holding_provider(record, provider),
         port=model_provider_port_on(raw_request, db),
         country_gate=await country_gate_for(
             config, raw_request, db, origin_organization_id, api_key=api_key, accepted_work=True
         ),
         organization_id=origin_organization_id,
         workspace_id=origin_workspace_id,
+        accepted_work=True,
     )
 
     deployment_paid = funded_by_deployment(record, current=deployment_paid)

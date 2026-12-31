@@ -23,6 +23,7 @@ from gateway.exceptions.providers_exceptions import (
     HostedModelNotFoundError,
     HostedProviderAlreadyExistsError,
     HostedProviderApiKeyMissingError,
+    HostedProviderClientArgsRequiredError,
     HostedProviderClientArgsUnreadableError,
     HostedProviderKeyRequiredError,
     HostedProviderNotFoundError,
@@ -39,7 +40,12 @@ from gateway.models.providers import (
     HostedProvider,
     HostedProviderModel,
 )
-from gateway.models.secret_fields import carries_redaction, restore_redacted_values
+from gateway.models.secret_fields import (
+    carries_redaction,
+    restore_redacted_values,
+    stored_secrets_survive,
+    without_secrets,
+)
 from gateway.repositories.providers import (
     HostedModelConflict,
     HostedProviderConflict,
@@ -92,7 +98,12 @@ from gateway.services.pricing import DeploymentPricingService
 from gateway.services.provider_kwargs import configured_instances
 from gateway.services.providers._configured_provider_import import plan_import
 from gateway.services.providers._deployment_provider_move import PlannedMove, plan_move
-from gateway.services.providers._hosted_catalog_sweep import UNDECRYPTABLE, HostedCatalogSweep, LiveByoPairs
+from gateway.services.providers._hosted_catalog_sweep import (
+    CONNECTION_CHANGED,
+    UNDECRYPTABLE,
+    HostedCatalogSweep,
+    LiveByoPairs,
+)
 from gateway.services.providers._hosted_credentials import (
     ResolvedHostedProvider,
     client_args_of,
@@ -293,11 +304,21 @@ class HostedProviderService:
         async with self.uow:
             row, source = await self._stored_or_raise(provider)
             moved = False
+            new_origin = None
             if request.api_base is not None:
                 if api_base is not None:
                     api_base = unmask_api_base(api_base, row.api_base)
                 new_origin = safe_origin(api_base)
                 moved = new_origin != safe_origin(row.api_base)
+            sent_args = "client_args" in request.model_fields_set
+            stored_args = client_args_of(row)
+            unreadable_args = row.encrypted_client_args is not None and stored_args is None
+            if sent_args and stored_args is None and carries_redaction(request.client_args):
+                # Taken literally, the mask would be stored as the value.
+                raise HostedProviderClientArgsUnreadableError
+            if moved and new_origin is not None and unreadable_args and not sent_args:
+                raise HostedProviderClientArgsUnreadableError
+            if request.api_base is not None:
                 if (
                     moved
                     and new_origin is not None
@@ -315,14 +336,19 @@ class HostedProviderService:
             elif removes_key:
                 row.encrypted_api_key = None
                 row.api_key_last4 = None
+            if (
+                moved
+                and new_origin is not None
+                and stored_secrets_survive(stored_args, request.client_args, sent=sent_args)
+            ):
+                # As the stored key would, the stored extras would reach the new endpoint unasked.
+                raise HostedProviderClientArgsRequiredError
             if row.encrypted_api_key is None and not hosted_key_optional(row.provider, row.api_base):
                 raise HostedProviderApiKeyMissingError(row.provider)
-            if "client_args" in request.model_fields_set:
-                stored = client_args_of(row)
-                if stored is None and carries_redaction(request.client_args):
-                    # Taken literally, the mask would be stored as the value.
-                    raise HostedProviderClientArgsUnreadableError
-                row.encrypted_client_args = encrypt_client_args(restore_redacted_values(request.client_args, stored))
+            if sent_args:
+                row.encrypted_client_args = encrypt_client_args(
+                    restore_redacted_values(request.client_args, stored_args)
+                )
             if request.enabled is not None:
                 row.enabled = request.enabled
             if request.serves_unlisted_models is not None:
@@ -347,10 +373,17 @@ class HostedProviderService:
             await self.providers.save(row)
             public = self._public(source)
         remember_hosted_zero_data_retention(row.name, row.zero_data_retention)
-        if "data_location" in request.model_fields_set:
-            await refresh_hosted_name_index(self.uow, self.config)
         # The cached listing was made on what this request may just have changed.
         get_model_cache().clear(row.name)
+        if "data_location" in request.model_fields_set:
+            # The save is committed, so a failed refresh is left to the periodic one.
+            try:
+                await refresh_hosted_name_index(self.uow, self.config)
+            except Exception:
+                logger.warning(
+                    "Hosted provider name refresh after an update failed; the next refresh will retry",
+                    exc_info=True,
+                )
         return public
 
     async def add_region(self, provider: str, request: HostedProviderRegionCreateRequest) -> HostedProviderPublic:
@@ -376,6 +409,9 @@ class HostedProviderService:
         async with self.uow:
             row, source = await self._stored_or_raise(provider)
             name = row.name
+            # First, as a refresh takes it before the model rows; the other order deadlocks.
+            if not await self.providers.lock(row.id):
+                raise HostedProviderNotFoundError(name)
             if not source.shadows_config:
                 await self.models.delete_for_provider(name)
                 await self.vendors.delete_for_provider(name)
@@ -613,7 +649,7 @@ class HostedProviderService:
         defaults = {} if priced else await self.offers.defaults_for(provider, [name], implementation=implementation)
 
         async with self.uow:
-            await self._provider_or_raise(provider)
+            source = await self._reread_or_raise(provider)
             if priced:
                 try:
                     [model] = await self.models.create_many(provider, [name])
@@ -739,23 +775,31 @@ class HostedProviderService:
         defaults = await self.offers.defaults_for(provider, [*added, *offered], implementation=source.implementation)
 
         async with self.uow:
-            current = await self._provider_or_raise(provider)
+            current = await self._reread_or_raise(provider)
             # A provider replaced, repointed or set to serve unlisted models during the dial is not
             # held to a listing that is no longer its own.
-            counts = (
-                current.identity == dialed
-                and current.credential(quiet=True) == credential
-                and listing_counts(discovery, serves_unlisted=current.serves_unlisted_models)
+            current_credential = current.credential(quiet=True)
+            if (
+                current.identity != dialed
+                or current_credential is None
+                or current_credential.connection != credential.connection
+            ):
+                return HostedModelsRefreshPublic(added=[], repriced=[], count=len(offered), error=CONNECTION_CHANGED)
+            held = await self.models.names_for_provider(provider)
+            added = [model for model in added if model not in held]
+            delisted = (
+                await self.offers.record_listing(provider, listed)
+                if listing_counts(discovery, serves_unlisted=current.serves_unlisted_models)
+                else NOT_DELISTED
             )
-            delisted = await self.offers.record_listing(provider, listed) if counts else NOT_DELISTED
-            repriced = await self.offers.reseed(provider, defaults, serves_unlisted=source.serves_unlisted_models)
-            await self.offers.offer(provider, added, defaults, serves_unlisted=source.serves_unlisted_models)
+            repriced = await self.offers.reseed(provider, defaults, serves_unlisted=current.serves_unlisted_models)
+            await self.offers.offer(provider, added, defaults, serves_unlisted=current.serves_unlisted_models)
         return HostedModelsRefreshPublic(
             added=added,
             repriced=repriced,
             delisted=delisted.missing,
             switched_off=delisted.switched_off,
-            count=len(offered) + len(added),
+            count=len(held) + len(added),
         )
 
     async def available_models(self, provider: str) -> HostedAvailableModelsPublic:
@@ -792,13 +836,17 @@ class HostedProviderService:
             elif "api_base" not in request.model_fields_set:
                 api_base = stored.api_base
             stored_credential = credential_of(stored, quiet=True)
+            elsewhere = safe_origin(api_base) != safe_origin(stored.api_base)
             if api_key is None:
-                if safe_origin(api_base) != safe_origin(stored.api_base) and stored.encrypted_api_key is not None:
+                if elsewhere and stored.encrypted_api_key is not None:
                     raise HostedProviderKeyRequiredError
                 api_key = stored_credential.api_key if stored_credential is not None else None
             stored_args = stored_credential.client_args if stored_credential is not None else None
             if "client_args" not in request.model_fields_set:
-                client_args = stored_args
+                # Stored extras that hold a secret are meant for the stored endpoint alone.
+                client_args = without_secrets(stored_args) if elsewhere else stored_args
+            elif elsewhere and carries_redaction(client_args):
+                raise HostedProviderClientArgsRequiredError
             elif stored_args is None and carries_redaction(client_args):
                 raise HostedProviderClientArgsUnreadableError
             else:
@@ -1118,6 +1166,12 @@ class HostedProviderService:
 
     async def _provider_or_raise(self, provider: str) -> HostedSource:
         source = await self.sources.get(provider)
+        if source is None:
+            raise HostedProviderNotFoundError(provider)
+        return source
+
+    async def _reread_or_raise(self, provider: str) -> HostedSource:
+        source = await self.sources.reread(provider)
         if source is None:
             raise HostedProviderNotFoundError(provider)
         return source
