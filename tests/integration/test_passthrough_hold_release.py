@@ -32,6 +32,7 @@ from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig
 from gateway.models.budgets import RESERVATION_ACTIVE, BudgetReservation, ScopedBudget
 from gateway.models.tenancy import Organization
 from gateway.models.users import User
+from gateway.services import pricing_service
 from gateway.services.budgets import _ledger as ledger
 from gateway.services.budgets import increase_reservation, refund_reservation, reserve_budget
 
@@ -181,6 +182,8 @@ def gateway(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.
     (tmp_path / f"{MODULE}.py").write_text(HOLDING_BOOTSTRAP)
     monkeypatch.syspath_prepend(str(tmp_path))
     sys.modules.pop(MODULE, None)
+    # A test counts one request's database calls against the next one's, and can outlast the cache between them.
+    monkeypatch.setattr(pricing_service, "PRICING_CACHE_TTL_SECONDS", 3600.0)
     on_sqlite = request.param == "sqlite"
     if on_sqlite:
         url = f"sqlite:///{tmp_path / 'gateway.db'}"
@@ -479,11 +482,11 @@ def test_a_funding_hold_that_fails_is_answered_though_its_rollback_fails_too(gat
     assert gateway.answered == answered
 
 
-def _calls_left_holding(how: str, *, ledgered: bool = False) -> list[str]:
-    """The commit of a release may have landed though it reported failure. Without a ledger row to tell, it is not
-    repeated, since a second release would take what another request holds.
+def _calls_left_holding(how: str) -> list[str]:
+    """A refused reservation gives back what it took in a commit that may have landed though it reported failure. No
+    ledger row or claim names that hold, so it is not repeated: a second release would take what another request holds.
     """
-    return ["commit"] if how == "failure" and not ledgered else []
+    return ["commit"] if how == "failure" else []
 
 
 @pytest.mark.parametrize("ledgered", [True, False], ids=["ledgered", "unledgered"])
@@ -559,7 +562,7 @@ def _refused_after_reserving() -> Iterator[Callable[[Gateway], Any]]:
 @pytest.mark.parametrize("how", ["before", "during", "after", "failure"])
 @pytest.mark.parametrize("ledgered", [True, False], ids=["ledgered", "unledgered"])
 def test_a_refused_request_releases_its_hold_exactly_once(gateway: Gateway, ledgered: bool, how: str) -> None:
-    """Without a ledger row a second release would take what another request holds."""
+    """A second release would take what another request holds."""
     if not ledgered:
         _hold_on_ceilings_alone(gateway)
     with gateway.engine.begin() as conn:
@@ -573,9 +576,8 @@ def test_a_refused_request_releases_its_hold_exactly_once(gateway: Gateway, ledg
         assert send(gateway).status_code == 403
         left = _held_after_each(gateway, lambda: send(gateway), how)
 
-    assert [call for call, _ in left] == _calls_left_holding(how, ledgered=ledgered)
-    if not left:
-        assert gateway.held() == {"api_token": others, "organization": others}
+    assert left == []
+    assert gateway.held() == {"api_token": others, "organization": others}
     assert gateway.answered == 0
 
 
@@ -677,9 +679,7 @@ def test_the_organizations_hold_is_released_though_the_first_commit_of_its_relea
             committing.stop()
 
     assert failed == 1
-    assert "funds" not in gateway.held()
-    # Whether that commit landed is unknown to the request, and only a ledger row makes a second release safe.
-    assert ("api_token" in gateway.held()) is not ledgered
+    assert gateway.held() == {}
     assert gateway.answered == 0
 
 

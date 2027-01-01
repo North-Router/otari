@@ -227,6 +227,9 @@ function rowLabel(obs: Observation) {
     obs.recoveredLabel,
     obs.fellBack ? "Fallback" : obs.routing?.move,
     obs.noPrice ? "no price" : null,
+    !obs.noPrice && !obs.cost && obs.estimate?.total
+      ? `estimated ${formatMoney(obs.estimate.total)}`
+      : null,
   ]
     .filter(Boolean)
     .join(", ")
@@ -410,6 +413,7 @@ function SearchRow({
             durationMs={observationDurationMs(obs)}
             cost={obs.cost ?? 0}
             tokens={(obs.promptTokens ?? 0) + (obs.completionTokens ?? 0)}
+            estimate={obs.estimate?.total}
             searchCharge={obs.searchCharge?.amount}
             {...routingMetrics(obs)}
           />

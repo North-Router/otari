@@ -1150,14 +1150,15 @@ async def test_stream_passes_text_events_through_and_terminates(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_stream_refuses_a_tool_use_whose_input_is_cut_off(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("raw", ['{"u":', "[" * 100_000], ids=["cut_off", "nested"])
+async def test_stream_refuses_a_tool_use_whose_input_does_not_parse(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
     captured: list[list[dict[str, Any]]] = []
     iter_streams = iter(
         [
             _async_iter(
                 _msg_start_event(),
                 _tool_use_block_start(0, "tu_1", "fetch_url"),
-                _input_json_delta(0, '{"u":'),
+                _input_json_delta(0, raw),
                 _content_block_stop(0),
                 _msg_delta_event("tool_use"),
                 _msg_stop_event(),
@@ -3271,7 +3272,7 @@ async def test_native_max_uses_is_not_spent_by_a_failed_search(
 async def test_native_max_uses_leaves_no_state_on_the_shared_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An uncapped request keeps reusing the module-level strategy, which holds no count.
+    """The module-level strategy holds no count, after an uncapped request or a capped one.
 
     A per-request counter on the shared instance would accumulate across every
     request the process ever serves, and a later capped request reaching it would
@@ -3295,6 +3296,22 @@ async def test_native_max_uses_leaves_no_state_on_the_shared_strategy(
     )
 
     assert pool.calls == [("web_search", {"query": "first"})]
+
+    for query in ("second", "third"):
+        responses.extend(
+            [
+                _message_response(stop_reason="tool_use", content=[_search_use(f"tu_{query}", query)]),
+                _message_response(stop_reason="end_turn", content=[_text_block("done")]),
+            ]
+        )
+        await anthropic_tool_loop(
+            completion_kwargs={"model": "fake", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+            pool=cast(Any, pool),
+            max_iterations=5,
+            use_budget=_use_budget(1),
+        )
+
+    assert [call[1]["query"] for call in pool.calls] == ["first", "second", "third"]
     assert messages_loop_module._MESSAGES_STRATEGY._budget is None
 
 

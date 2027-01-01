@@ -53,6 +53,7 @@ from gateway.models.users import User as BillingUser
 from gateway.services import playground_service
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME, hash_session_token
 from gateway.services.file_extractors import ExtractionResult
+from gateway.services.guardrails import GuardrailResult
 from gateway.services.inference import upstream_user_identifier
 from gateway.services.secret_box import encrypt_secret, generate_secret_key
 
@@ -212,6 +213,16 @@ def _request(
         return response.status_code, body
     finally:
         client.cookies.clear()
+
+
+def _join(session_factory: Callable[[], Session], world: _World, who: str, workspace: str) -> None:
+    with session_factory() as session:
+        session.add(
+            WorkspaceMember(
+                workspace_id=world.workspaces[workspace], user_id=world.users[who], role="member", status="active"
+            )
+        )
+        session.commit()
 
 
 def _ws(world: _World, name: str = "alpha_one") -> dict[str, Any]:
@@ -620,9 +631,12 @@ def test_duplicates_collapse_to_first_occurrence(client: TestClient, world: _Wor
     assert body["model_keys"] == ["a", "b"]
 
 
-def test_pins_are_per_workspace_and_per_identity(client: TestClient, world: _World) -> None:
+def test_pins_are_per_workspace_and_per_identity(
+    client: TestClient, world: _World, db_session_factory: Callable[[], Session]
+) -> None:
     """A pin belongs to one person looking at one workspace's catalog."""
-    _request(
+    _join(db_session_factory, world, "member", "alpha_two")
+    saved, _ = _request(
         client,
         world,
         "member",
@@ -631,10 +645,12 @@ def test_pins_are_per_workspace_and_per_identity(client: TestClient, world: _Wor
         json={"model_keys": ["a"]},
         params=_ws(world),
     )
+    assert saved == status.HTTP_200_OK
 
-    code, body = _request(client, world, "colleague", "GET", f"{_PREFIX}/favorite-models", params=_ws(world))
-    assert code == status.HTTP_200_OK
-    assert body["model_keys"] == []
+    for who, workspace in (("colleague", "alpha_one"), ("member", "alpha_two")):
+        code, body = _request(client, world, who, "GET", f"{_PREFIX}/favorite-models", params=_ws(world, workspace))
+        assert code == status.HTTP_200_OK
+        assert body["model_keys"] == [], (who, workspace)
 
 
 def test_too_many_pins_are_refused(client: TestClient, world: _World) -> None:
@@ -1040,6 +1056,38 @@ def test_a_completion_is_billed_to_the_caller_with_no_api_key(
     assert row.source == SERVED_HERE_SLUG
 
 
+def test_a_prompt_a_guardrail_refuses_is_recorded_in_the_callers_workspace(
+    client: TestClient,
+    world: _World,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTARI_GUARDRAILS_URL", "http://guardrails.example")
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> GuardrailResult:
+        return GuardrailResult(profile="prompt-injection", mode="block", valid=False)
+
+    monkeypatch.setattr("gateway.services.guardrails._validate_one", refuse)
+    code, body = _request(
+        client,
+        world,
+        "outsider",
+        "POST",
+        f"{API_ROOT}/organizations/me/guardrails",
+        json={"profile": "prompt-injection", "mode": "block", "workspace_ids": [str(world.workspaces["beta_one"])]},
+    )
+    assert code == status.HTTP_201_CREATED, body
+
+    code, body = _chat(client, world, "outsider", workspace="beta_one")
+
+    assert code == status.HTTP_403_FORBIDDEN, body
+    row = db_session.query(UsageLog).one()
+    assert row.error_code == "guardrail_violation"
+    assert row.workspace_id == world.workspaces["beta_one"]
+    assert row.user_id == str(world.users["outsider"])
+    assert row.safety_identifier is not None
+
+
 def test_a_viewer_cannot_run_a_completion(
     client: TestClient,
     world: _World,
@@ -1356,7 +1404,7 @@ def test_the_tools_read_reports_that_files_can_be_attached(client: TestClient, w
 
 
 def test_an_upload_lists_for_its_owner_in_its_workspace_only(
-    client: TestClient, world: _World, _file_store: None
+    client: TestClient, world: _World, _file_store: None, db_session_factory: Callable[[], Session]
 ) -> None:
     """The owner predicate and the workspace predicate both bind, as on every other Playground row."""
     code, uploaded = _upload(client, world, "member")
@@ -1372,6 +1420,11 @@ def test_an_upload_lists_for_its_owner_in_its_workspace_only(
     code, theirs = _request(client, world, "colleague", "GET", f"{_PREFIX}/files", params=_ws(world))
     assert code == status.HTTP_200_OK
     assert theirs["data"] == []
+
+    _join(db_session_factory, world, "member", "alpha_two")
+    code, elsewhere = _request(client, world, "member", "GET", f"{_PREFIX}/files", params=_ws(world, "alpha_two"))
+    assert code == status.HTTP_200_OK
+    assert elsewhere["data"] == []
 
 
 def test_a_viewer_cannot_upload(client: TestClient, world: _World, _file_store: None) -> None:

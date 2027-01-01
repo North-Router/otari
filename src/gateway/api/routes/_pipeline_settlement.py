@@ -717,14 +717,7 @@ async def release_reservation(ctx: RequestContext) -> None:
     else:
         # The refund commits what is written before it, so the claim goes back with the hold.
         await _hand_back_sponsorship(ctx)
-        try:
-            await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(
-                ctx.db, ctx.reservation
-            )
-        except BaseException:
-            # A hold with no ledger row is not released again once a commit may have landed it.
-            ctx.reservation_released = ctx.reservation.reservation_id is None and ctx.reservation.release_sent
-            raise
+        await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(ctx.db, ctx.reservation)
     ctx.reservation_released = True
 
 
@@ -759,6 +752,7 @@ async def log_gateway_rejection(
     error_code: str | None = None,
     error_reason: str | None = None,
     key_without_user: bool = False,
+    workspace_id: uuid.UUID | None = None,
 ) -> None:
     """counts_toward_budget stays True: the dashboard treats False rows as imported usage and offers
     them for bulk delete and set-price.
@@ -774,6 +768,7 @@ async def log_gateway_rejection(
             provider=provider,
             endpoint=endpoint,
             user_id=user_id,
+            workspace_id=workspace_id,
             error=detail,
             status_code=status_code,
             error_code=error_code,
