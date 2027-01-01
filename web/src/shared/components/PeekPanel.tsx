@@ -89,6 +89,7 @@ export function ResizeHandle({
       onPointerUp={() => setDragging(false)}
       onPointerCancel={() => setDragging(false)}
       onKeyDown={(event) => {
+        if (event.metaKey || event.ctrlKey || event.altKey) return
         if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault()
           onStep(event.key === "ArrowLeft" ? -1 : 1)
@@ -158,8 +159,13 @@ export function PeekPanel({
   const shownKey = useRef(recordKey)
   useLayoutEffect(() => {
     shownKey.current = recordKey
-  })
+    clearTimeout(exitTimer.current)
+  }, [recordKey])
   const leaving = leavingKey === recordKey
+
+  // Showing another record ends the exit, or coming back to the first one would
+  // find the panel still off-screen.
+  if (leavingKey !== null && leavingKey !== recordKey) setLeavingKey(null)
 
   // setTimeout rather than requestAnimationFrame: a hidden tab never fires rAF.
   useEffect(() => {

@@ -1232,8 +1232,10 @@ def test_pretooluse_submits_a_posix_relative_path(monkeypatch: pytest.MonkeyPatc
     assert "\\" not in submitted[0]
 
 
-def test_stop_event_parses_a_rename_as_its_new_path(monkeypatch: pytest.MonkeyPatch, repo: Path) -> None:
-    """-z reports a rename/copy as two consecutive tokens: new path, then old path."""
+def test_stop_event_parses_a_rename_as_both_paths(monkeypatch: pytest.MonkeyPatch, repo: Path) -> None:
+    """-z reports a rename/copy as two consecutive tokens, new path then old path; leaving the
+    tree removes the file at the old path too, so a path gate has to see it.
+    """
     captured: dict[str, Any] = {}
 
     def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1247,7 +1249,25 @@ def test_stop_event_parses_a_rename_as_its_new_path(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(hook_cli, "check_policy", fake_check)
     result = _invoke({"hook_event_name": "Stop", "cwd": str(repo)})
     assert result.exit_code == 0, result.output
-    assert captured["paths"] == ["renamed.txt"]
+    assert captured["paths"] == ["renamed.txt", "original.txt"]
+
+
+def test_stop_event_does_not_treat_a_copy_source_as_a_change(monkeypatch: pytest.MonkeyPatch, repo: Path) -> None:
+    """A copy leaves the original in place, so only its new path changed."""
+    captured: dict[str, Any] = {}
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="C  copy.txt\0source.txt\0", stderr="")
+
+    def fake_check(spec: PolicySpec, **kwargs: Any) -> PolicyCheckResult:
+        captured.update(kwargs)
+        return _verdict({"blocked": False, "results": []})
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(hook_cli, "check_policy", fake_check)
+    result = _invoke({"hook_event_name": "Stop", "cwd": str(repo)})
+    assert result.exit_code == 0, result.output
+    assert captured["paths"] == ["copy.txt"]
 
 
 def test_stop_event_does_not_misparse_a_filename_containing_an_arrow(
@@ -1595,8 +1615,21 @@ def test_judge_model_is_overridable_via_flag(monkeypatch: pytest.MonkeyPatch, ju
     assert result.exit_code == 0, result.output
 
 
+def test_an_unreadable_judge_dry_run_setting_does_not_block(monkeypatch: pytest.MonkeyPatch, judge_repo: Path) -> None:
+    monkeypatch.setenv("OTARI_HOOK_JUDGE_DRY_RUN", "yess")
+    monkeypatch.setattr(subprocess, "run", _git_status_and_diff_run(git_diff_stdout="+ changed line\n"))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(hook_cli, "check_policy", lambda *a, **k: _verdict({"blocked": False, "results": []}))
+
+    result = _invoke({"hook_event_name": "Stop", "cwd": str(judge_repo)})
+
+    assert result.exit_code == 0, result.output
+    assert "OTARI_HOOK_JUDGE_DRY_RUN" in json.loads(result.stdout)["systemMessage"]
+
+
+@pytest.mark.parametrize("asked_by", ["flag", "environment"])
 def test_judge_dry_run_never_calls_claude_but_still_counts_and_logs(
-    monkeypatch: pytest.MonkeyPatch, judge_repo: Path
+    monkeypatch: pytest.MonkeyPatch, judge_repo: Path, asked_by: str
 ) -> None:
     """--judge-dry-run runs the whole applicability/diff/transcript pipeline for real,
 
@@ -1630,7 +1663,9 @@ def test_judge_dry_run_never_calls_claude_but_still_counts_and_logs(
         return _verdict({"blocked": False, "results": []})
 
     monkeypatch.setattr(hook_cli, "check_policy", fake_check)
-    args = ["--judge-dry-run"]
+    args = ["--judge-dry-run"] if asked_by == "flag" else []
+    if asked_by == "environment":
+        monkeypatch.setenv("OTARI_HOOK_JUDGE_DRY_RUN", "yes")
     result = CliRunner().invoke(
         hook_cli.hook, args, input=json.dumps({"hook_event_name": "Stop", "cwd": str(judge_repo)})
     )
@@ -2466,6 +2501,40 @@ def test_a_bad_judge_gate_cap_runs_the_default_and_says_so_without_blocking(
     message = _system_message(stop)
     assert f"ignored the judge gate cap {value!r}" in message
     assert len(judged) == hook_cli._HOOK_JUDGE_DEFAULT_MAX_GATES
+    assert pre_tool_use.exit_code == 0, pre_tool_use.output
+
+
+@pytest.mark.parametrize("value", ["claud", "claude, codexx"])
+def test_a_mistyped_judge_cli_setting_runs_the_default_and_says_so_without_blocking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    """Both harnesses read exit 2 as a block, so a mistyped backend name must not stop every tool call."""
+    (tmp_path / ".git").mkdir()
+    _guardrail_path(tmp_path).write_text(
+        "schema_version: '1.0'\npolicy:\n  id: test\ngates:\n"
+        "  - id: judge-one\n    type: judge\n    runs: [stop.session]\n    enforcement: advisory\n"
+        "    rubric: r\n    message: m\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hook_cli, "_hook_collect_diff", lambda *args, **kwargs: "")
+    monkeypatch.setattr(hook_cli, "_hook_collect_changed_paths", lambda root: [])
+    seen: list[tuple[str, ...]] = []
+
+    def fake_run_judge(rubric: str, *args: object, **kwargs: object) -> tuple[str, str]:
+        seen.append(kwargs["judge_cli"])  # type: ignore[arg-type]
+        return "pass", "ok"
+
+    monkeypatch.setattr(hook_cli, "_hook_run_judge", fake_run_judge)
+    monkeypatch.setenv("OTARI_HOOK_JUDGE_CLI", value)
+
+    stop = _invoke({"hook_event_name": "Stop", "cwd": str(tmp_path)})
+    pre_tool_use = _invoke(
+        {"hook_event_name": "PreToolUse", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    )
+
+    assert stop.exit_code == 0, stop.output
+    assert f"ignored the judge CLI list {value!r}" in _system_message(stop)
+    assert seen == [("claude",)]
     assert pre_tool_use.exit_code == 0, pre_tool_use.output
 
 

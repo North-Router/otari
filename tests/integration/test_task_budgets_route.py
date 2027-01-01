@@ -32,6 +32,7 @@ from gateway.repositories.usage_and_telemetry import (
 )
 from gateway.services.dashboard_session_service import SESSION_COOKIE_NAME
 from gateway.services.usage_and_telemetry import UsageService
+from gateway.services.usage_and_telemetry import _service as usage_service_module
 
 from .conftest import ALL_KEY_SCOPES
 from .test_account_deletion import PASSWORD, _add_account, _delete, tmp_file_store  # noqa: F401
@@ -437,8 +438,6 @@ def test_the_list_adds_only_the_callers_own_budget_to_the_branches_they_worked_o
         _spend(db, one, owner, "mine", "3")
         _spend(db, one, admin, "mine", "10")
         _spend(db, one, admin, "theirs", "20")
-        # A branch only the owner set a budget for, with no spend in the list's window.
-        _spend(db, one, owner, "planned", "0", minutes_ago=60 * 24 * 40)
         _history(db, one, owner, ["1", "2", "3", "4", "5"])
     assert _put_own(client, world, "alpha_owner", 6, branch="mine").status_code == 200
     # The admin's own budget on the same branch is nobody else's to read.
@@ -465,6 +464,30 @@ def test_the_list_adds_only_the_callers_own_budget_to_the_branches_they_worked_o
     assert all(item["budget"] is None for item in plain.json()["items"])
 
 
+def test_the_list_reads_a_cheap_branchs_spend_past_the_history_cap(
+    client: TestClient,
+    world: _World,  # noqa: F811
+    db_session_factory: Callable[[], Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(usage_service_module, "_HISTORY_MAX_TASKS", 1)
+    one = world.workspaces["alpha_one"]
+    with db_session_factory() as db:
+        owner = _gateway_user(db, world, "alpha_owner")
+        _spend(db, one, owner, "dear", "9")
+        _spend(db, one, owner, "cheap", "2")
+        _spend(db, one, owner, "unbudgeted", "1")
+    assert _put_own(client, world, "alpha_owner", 6, branch="cheap").status_code == 200
+
+    response = _dashboard(client, world, "alpha_owner", "GET", f"{_RECEIPTS}?with_budget=true")
+
+    assert response.status_code == 200, response.text
+    budgets = {item["branch"]: item["budget"] for item in response.json()["items"]}
+    assert budgets["cheap"]["spent_usd"] == pytest.approx(2.0)
+    assert budgets["unbudgeted"] is not None
+    assert budgets["unbudgeted"]["spent_usd"] == pytest.approx(1.0)
+
+
 def test_a_budget_alone_does_not_put_a_branch_in_another_callers_list(
     client: TestClient,
     world: _World,  # noqa: F811
@@ -475,12 +498,13 @@ def test_a_budget_alone_does_not_put_a_branch_in_another_callers_list(
         owner = _gateway_user(db, world, "alpha_owner")
         admin = _gateway_user(db, world, "alpha_admin")
         _spend(db, one, admin, "shared", "4")
-        _spend(db, one, owner, "shared", "1")
-    _put_own(client, world, "alpha_owner", 2, branch="shared")
+        _spend(db, one, owner, "planned", "1", minutes_ago=60 * 24 * 40)
+    assert _put_own(client, world, "alpha_owner", 2, branch="planned").status_code == 200
 
     response = _dashboard(client, world, "alpha_admin", "GET", f"{_RECEIPTS}?with_budget=true")
 
     [item] = response.json()["items"]
+    assert item["branch"] == "shared"
     assert item["budget"]["limit_usd"] is None
     assert item["budget"]["spent_usd"] == pytest.approx(4.0)
 

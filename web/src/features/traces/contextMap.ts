@@ -144,10 +144,7 @@ export function scaleToTotal(
 
 /** `14.8k`, `1.2M`, or a plain integer under a thousand. */
 export function formatBlockTokens(value: number): string {
-  const rounded = Math.round(value)
-  // Rounding a count just under a million to one decimal must not read "1000.0k".
-  if (rounded >= 999_950) return formatTokens(Math.max(rounded, 1_000_000))
-  return formatTokens(rounded)
+  return formatTokens(Math.round(value))
 }
 
 /** A window as the header names it: `200k`, `1M`, no trailing `.0`. */
@@ -505,7 +502,7 @@ const MOVE_EASE = "cubic-bezier(0.77, 0, 0.175, 1)"
 const ENTER_EASE = "cubic-bezier(0.32, 0.72, 0, 1)"
 const STAGGER_MS = 30
 /** The most blocks that wait their turn to enter, so the last one settles within 300ms. */
-export const MAX_STAGGER = 4
+const MAX_STAGGER = 4
 
 interface Motion {
   property: string

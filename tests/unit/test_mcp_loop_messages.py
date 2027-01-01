@@ -43,6 +43,7 @@ from gateway.core.usage import (
     cache_write_1h_tokens_of,
     cache_write_tokens_of,
     provider_code_executions_of,
+    reported_cache_read_tokens_of,
 )
 from gateway.log_config import logger
 from gateway.services import mcp_loop_messages as messages_loop_module
@@ -536,6 +537,23 @@ async def test_loop_bills_a_round_without_iterations_beside_a_compacting_one(mon
 
     assert billed.prompt_tokens == 10 + compacting + compacted
     assert billed.completion_tokens == 4 + 20 + 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_read", [None, 0, 7])
+@pytest.mark.parametrize("one_hour", [False, True])
+async def test_loop_preserves_reported_cache_reads(
+    monkeypatch: pytest.MonkeyPatch, cache_read: int | None, one_hour: bool
+) -> None:
+    first = _message_response(
+        stop_reason="tool_use",
+        content=[_tool_use("tu_1", "fetch_url", {})],
+        cache_creation=CacheCreation(ephemeral_5m_input_tokens=0, ephemeral_1h_input_tokens=5) if one_hour else None,
+    )
+    first.usage.cache_read_input_tokens = cache_read
+    final = _message_response(stop_reason="end_turn", content=[_text_block("done")])
+    billed = await _two_rounds_billed(monkeypatch, first, final)
+    assert reported_cache_read_tokens_of(billed) == cache_read
 
 
 @pytest.mark.asyncio
@@ -1132,14 +1150,15 @@ async def test_stream_passes_text_events_through_and_terminates(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_stream_refuses_a_tool_use_whose_input_is_cut_off(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("raw", ['{"u":', "[" * 100_000], ids=["cut_off", "nested"])
+async def test_stream_refuses_a_tool_use_whose_input_does_not_parse(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
     captured: list[list[dict[str, Any]]] = []
     iter_streams = iter(
         [
             _async_iter(
                 _msg_start_event(),
                 _tool_use_block_start(0, "tu_1", "fetch_url"),
-                _input_json_delta(0, '{"u":'),
+                _input_json_delta(0, raw),
                 _content_block_stop(0),
                 _msg_delta_event("tool_use"),
                 _msg_stop_event(),
@@ -1664,14 +1683,14 @@ def _settled_stream_usage(events: list[MessageStreamEvent]) -> CompletionUsage:
 
 
 def _round_start(
-    input_tokens: int, cache_read: int, cache_write: int, cache_write_1h: int | None = None
+    input_tokens: int, cache_read: int | None, cache_write: int, cache_write_1h: int | None = None
 ) -> MessageStartEvent:
     message = _message_response(stop_reason="end_turn", content=[], input_tokens=input_tokens, output_tokens=0)
     return _start_of(message, cache_read, cache_write, cache_write_1h)
 
 
 def _start_of(
-    message: MessageResponse, cache_read: int, cache_write: int, cache_write_1h: int | None
+    message: MessageResponse, cache_read: int | None, cache_write: int, cache_write_1h: int | None
 ) -> MessageStartEvent:
     """A ``message_start`` for ``message``, with its round's cache figures and optional one-hour split."""
     assert message.usage is not None
@@ -1844,6 +1863,21 @@ def _folded_cache_write_1h(event: MessageStreamEvent) -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cache_read", [None, 0, 7])
+@pytest.mark.parametrize("one_hour", [0, 5])
+async def test_streamed_loop_preserves_reported_cache_reads(
+    monkeypatch: pytest.MonkeyPatch, cache_read: int | None, one_hour: int
+) -> None:
+    events = await _stream_two_fetch_rounds(
+        monkeypatch,
+        _round_start(100, cache_read=None, cache_write=10, cache_write_1h=one_hour),
+        _round_start(200, cache_read=cache_read, cache_write=0),
+        _msg_delta_event("end_turn", output_tokens=25),
+    )
+    assert reported_cache_read_tokens_of(_settled_stream_usage(events)) == cache_read
+
+
+@pytest.mark.asyncio
 async def test_streamed_tool_rounds_settle_every_rounds_1h_cache_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     """A round writing one-hour cache is billed at that rate, which is dearer than five minutes.
 
@@ -1970,10 +2004,13 @@ async def test_streamed_tool_round_settles_its_latest_delta(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
-async def test_streamed_tool_round_keeps_a_figure_its_latest_delta_leaves_out(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("cache_read", [0, 30])
+async def test_streamed_tool_round_keeps_a_figure_its_latest_delta_leaves_out(
+    monkeypatch: pytest.MonkeyPatch, cache_read: int
+) -> None:
     """A later delta that omits a figure keeps what an earlier delta of the round reported."""
-    start = _round_start(100, cache_read=0, cache_write=0)
-    first = _delta_with_input("end_turn", output_tokens=10, input_tokens=180, cache_read=30, cache_write=0)
+    start = _round_start(100, cache_read=None, cache_write=0)
+    first = _delta_with_input("end_turn", output_tokens=10, input_tokens=180, cache_read=cache_read, cache_write=0)
     last = _msg_delta_event("end_turn", output_tokens=25)
 
     async def fake_amessages(**kwargs: Any) -> AsyncIterator[MessageStreamEvent]:
@@ -1991,7 +2028,8 @@ async def test_streamed_tool_round_keeps_a_figure_its_latest_delta_leaves_out(mo
         )
     ]
 
-    assert _settled_prompt_cache(events) == (180, 30, 0)
+    assert _settled_prompt_cache(events) == (180, cache_read, 0)
+    assert reported_cache_read_tokens_of(_settled_stream_usage(events)) == cache_read
     assert _settled_stream_usage(events).completion_tokens == 25
 
 
@@ -3234,7 +3272,7 @@ async def test_native_max_uses_is_not_spent_by_a_failed_search(
 async def test_native_max_uses_leaves_no_state_on_the_shared_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An uncapped request keeps reusing the module-level strategy, which holds no count.
+    """The module-level strategy holds no count, after an uncapped request or a capped one.
 
     A per-request counter on the shared instance would accumulate across every
     request the process ever serves, and a later capped request reaching it would
@@ -3258,6 +3296,22 @@ async def test_native_max_uses_leaves_no_state_on_the_shared_strategy(
     )
 
     assert pool.calls == [("web_search", {"query": "first"})]
+
+    for query in ("second", "third"):
+        responses.extend(
+            [
+                _message_response(stop_reason="tool_use", content=[_search_use(f"tu_{query}", query)]),
+                _message_response(stop_reason="end_turn", content=[_text_block("done")]),
+            ]
+        )
+        await anthropic_tool_loop(
+            completion_kwargs={"model": "fake", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+            pool=cast(Any, pool),
+            max_iterations=5,
+            use_budget=_use_budget(1),
+        )
+
+    assert [call[1]["query"] for call in pool.calls] == ["first", "second", "third"]
     assert messages_loop_module._MESSAGES_STRATEGY._budget is None
 
 

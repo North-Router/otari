@@ -30,8 +30,7 @@ const DISCOVERABLE = {
 }
 
 // The catalog route's shape: folded by model, each carrying the selectors that
-// serve it. An alias is a display name rather than a selector a provider
-// answers to, so it is not among them.
+// serve it. `fast` is a bare alias, which the picker must not offer.
 const CATALOG = {
   default_pricing: false,
   defaults_as_of: null,
@@ -41,7 +40,7 @@ const CATALOG = {
     {
       id: "openai/gpt-5-mini",
       name: "GPT-5 mini",
-      selectors: ["openai:gpt-5-mini"],
+      selectors: ["openai:gpt-5-mini", "fast"],
     },
   ],
 }
@@ -283,6 +282,58 @@ describe("ModelComboBox", () => {
       ).toBeInTheDocument()
       expect(screen.getByText("For example openai:gpt-4o.")).toBeInTheDocument()
       expect(input).toHaveAttribute("aria-invalid", "true")
+    })
+
+    it.each([
+      {
+        // The server matched the words against the model's name.
+        term: "gpt 4o",
+        offered: ["openai:gpt-4o", "openrouter:openai/gpt-4o"],
+      },
+      { term: "openrouter", offered: ["openrouter:openai/gpt-4o"] },
+      // A previous term's rows still on screen while the next search is out.
+      { term: "claude", offered: [] },
+    ])("offers what answers $term", async ({ term, offered }) => {
+      let answered = false
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        answered = true
+        return new Response(
+          JSON.stringify({
+            ...CATALOG,
+            models: [
+              {
+                id: "openai/gpt-4o",
+                name: "GPT-4o",
+                vendor: "OpenAI",
+                selectors: ["openai:gpt-4o", "openrouter:openai/gpt-4o"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )
+      })
+      renderWithClient(
+        <ModelComboBox
+          label="Model key"
+          value={term}
+          onChange={() => {}}
+          source="catalog"
+        />,
+      )
+      await vi.waitFor(() => expect(answered).toBe(true))
+      await vi.waitFor(() =>
+        expect(screen.queryByText("Loading the model catalog…")).toBeNull(),
+      )
+
+      await userEvent.click(screen.getByRole("button"))
+      await screen.findByRole("listbox")
+
+      expect(
+        screen
+          .queryAllByRole("option")
+          .map((option) => option.textContent)
+          .filter((text) => /^\S+:\S+$/.test(text ?? "")),
+      ).toEqual(offered)
     })
   })
 })

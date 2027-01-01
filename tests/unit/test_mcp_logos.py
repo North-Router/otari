@@ -130,6 +130,39 @@ def test_a_catalog_server_is_looked_for_at_its_icon_then_its_publisher_then_its_
     ]
 
 
+@pytest.mark.parametrize("host", ["203.0.113.5", "[2001:db8::5]"], ids=["IPv4", "IPv6"])
+def test_a_server_reached_by_address_asks_only_that_address_for_an_icon(host: str) -> None:
+    """The last digits of an address are not a domain: '113.5' is another host."""
+    assert logos.host_logo_sources(f"https://{host}/mcp") == [
+        f"https://{host}/apple-touch-icon.png",
+        f"https://{host}/favicon.ico",
+        f"https://{host}/",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("host", "owner"),
+    [
+        ("mcp.acme.co.za", "acme.co.za"),
+        ("mcp.acme.org.uk", "acme.org.uk"),
+        ("mcp.acme.com.ar", "acme.com.ar"),
+        ("mcp.acme.com.cn", "acme.com.cn"),
+        ("mcp.acme.co.il", "acme.co.il"),
+        ("mcp.acme.com.sg", "acme.com.sg"),
+        ("mcp.acme.or.jp", "acme.or.jp"),
+        ("mcp.acme.gob.mx", "acme.gob.mx"),
+    ],
+)
+def test_the_owner_of_a_name_under_a_country_suffix_is_the_label_above_it(host: str, owner: str) -> None:
+    assert logos.host_logo_sources(f"https://{host}/mcp") == [
+        f"https://{owner}/apple-touch-icon.png",
+        f"https://{owner}/favicon.ico",
+        f"https://{host}/apple-touch-icon.png",
+        f"https://{host}/favicon.ico",
+        f"https://{owner}/",
+    ]
+
+
 @pytest.mark.parametrize(
     ("name", "title", "url", "kind"),
     [
@@ -303,16 +336,23 @@ async def test_too_many_redirects_an_oversized_body_and_an_http_start_are_refuse
         return httpx.Response(302, headers={"location": f"https://example.com/{next(hops)}"})
 
     def huge(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + b"\x00" * (300 * 1024))
+        return httpx.Response(200, content=_png((0, 0, 0, 255)) + b"\x00" * logos.MAX_LOGO_BYTES)
 
     answers = {"example.com": "93.184.216.34"}
     for handler in (loop, huge):
         fetcher = _fetcher(httpx.MockTransport(handler), answers)
         assert await fetcher.fetch("https://example.com/favicon.ico") is None
         await fetcher.aclose()
-    fetcher = _fetcher(httpx.MockTransport(huge), answers)
+    dialed: list[str] = []
+
+    def served(request: httpx.Request) -> httpx.Response:
+        dialed.append(request.headers["host"])
+        return httpx.Response(200, content=_png((0, 0, 0, 255)))
+
+    fetcher = _fetcher(httpx.MockTransport(served), answers)
     assert await fetcher.fetch("http://example.com/favicon.ico") is None
     await fetcher.aclose()
+    assert dialed == []
 
 
 def _request(query: str = "", headers: dict[str, str] | None = None) -> Request:

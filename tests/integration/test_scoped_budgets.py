@@ -1105,13 +1105,13 @@ def test_a_budget_cannot_be_created_with_both_kinds_of_period(
 def test_an_unknown_reset_alignment_is_refused(client: Any, master_key_header: dict[str, str]) -> None:
     """The alignment vocabulary is published in the schema, so an unknown one is
     a 422 and never reaches a row nothing can roll."""
-    workspace_id = _a_workspace_id(client, master_key_header)
     response = client.post(
-        f"{API_ROOT}/scoped-budgets",
-        json={"scope_type": "workspace", "scope_id": workspace_id, "reset_alignment": "calendar_quarter"},
+        f"{API_ROOT}/budgets",
+        json={"max_budget": 10.0, "reset_alignment": "calendar_quarter"},
         headers=master_key_header,
     )
-    assert response.status_code == 422
+    assert response.status_code == 422, response.text
+    assert [error["loc"][-1] for error in response.json()["detail"]] == ["reset_alignment"]
 
 
 def test_management_surface_requires_the_master_key(client: Any, api_key_header: dict[str, str]) -> None:
@@ -2253,3 +2253,24 @@ async def test_a_free_models_round_holds_its_tokens_past_an_overspent_dollar_cei
     assert await _token_counters(async_db, org_cap.id) == (0, 600)
     await reconcile_reservation(async_db, handle, 0.0)
     assert await _token_counters(async_db, org_cap.id) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_move_whose_commit_landed_before_the_connection_dropped_is_kept(
+    async_db: AsyncSession, tenancy: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aggregate, openai_cap, anthropic = await _caps_for_two_providers(async_db, tenancy)
+    ids = aggregate.id, openai_cap.id, anthropic.id
+    handle = await reserve_budget(async_db, tenancy.user_id, 2.0, scope=tenancy.scope("openai"))
+    real_commit = async_db.commit
+
+    async def lands_then_resets() -> None:
+        monkeypatch.setattr(async_db, "commit", real_commit)
+        await real_commit()
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(async_db, "commit", lands_then_resets)
+    await move(async_db, handle, "anthropic", cost=1.0)
+
+    assert {budget.budget_id for budget in handle.scoped_budgets} == {ids[0], ids[2]}
+    assert [(await _counters(async_db, cap_id))[1] for cap_id in ids] == pytest.approx([2.0, 0.0, 2.0])

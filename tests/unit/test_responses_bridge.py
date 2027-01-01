@@ -15,7 +15,7 @@ from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, Comple
 from any_llm.types.responses import Response
 
 from gateway.api.routes.responses import _ADAPTER
-from gateway.core.usage import cache_read_tokens_of
+from gateway.core.usage import cache_read_tokens_of, reported_cache_read_tokens_of
 from gateway.services.inference import (
     REASONING_ITEM_ID_PREFIX,
     apply_reasoning_preference,
@@ -27,6 +27,7 @@ from gateway.services.inference import (
 )
 from gateway.services.mcp_loop_responses import responses_tool_loop, responses_tool_loop_stream
 from gateway.services.tools import ToolUseBudget, provider_web_searches
+from gateway.services.tools._code_execution_responses import CODE_INTERPRETER_CALL_ID_PREFIX
 from gateway.services.tools._file_search_responses import FILE_SEARCH_CALL_ID_PREFIX
 from gateway.services.tools._web_search_responses import WEB_SEARCH_CALL_ID_PREFIX
 from gateway.streaming import IncompleteStreamError, cut_round_of
@@ -184,6 +185,35 @@ async def test_function_call_without_a_preceding_assistant_message_opens_one() -
 
 
 @pytest.mark.asyncio
+async def test_interleaved_parallel_tool_results_stay_after_all_calls() -> None:
+    captured: dict[str, Any] = {}
+    input_data = [
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_2", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "two"},
+        {"type": "function_call", "call_id": "call_3", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_3", "output": "three"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "one"},
+    ]
+    await _call(captured, _completion({"content": "ok"}), input_data=input_data)
+
+    assert captured["messages"] == [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                {"id": "call_3", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_2", "content": "two"},
+        {"role": "tool", "tool_call_id": "call_3", "content": "three"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "one"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_options_translate_and_responses_only_fields_are_dropped() -> None:
     captured: dict[str, Any] = {}
     await _call(
@@ -287,6 +317,28 @@ async def test_anthropic_native_tools_preserve_options_alongside_functions(strea
     ]
     assert captured["tool_choice"] == "auto"
     assert function == {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cached_tokens", [None, 0])
+async def test_bridged_usage_preserves_reported_cache_reads(stream: bool, cached_tokens: int | None) -> None:
+    usage = {**_USAGE, "prompt_tokens_details": {"cached_tokens": cached_tokens}}
+    if stream:
+        source: Any = _aiter([_chunk({"content": "ok"}, "stop"), _chunk(None, usage=usage)])
+    else:
+        source = _completion({"content": "ok"}).model_copy(update={"usage": CompletionUsage.model_validate(usage)})
+    result = await _call({}, source, provider="mistral", model="mistral-small-latest", input_data="hi", stream=stream)
+    if stream:
+        result = [event async for event in result][-1]
+        captured = _ADAPTER.extract_stream_usage(result)
+        response = result.response
+    else:
+        captured = _ADAPTER.extract_usage(result)
+        response = result
+    assert captured is not None
+    assert reported_cache_read_tokens_of(captured) == cached_tokens
+    assert response.model_dump()["usage"]["input_tokens_details"]["cached_tokens"] == 0
 
 
 @pytest.mark.asyncio
@@ -442,6 +494,38 @@ async def test_tool_images_follow_all_parallel_results_before_the_next_turn() ->
 
 
 @pytest.mark.asyncio
+async def test_tool_images_wait_for_an_interleaved_batch() -> None:
+    captured: dict[str, Any] = {}
+    await _call(
+        captured,
+        _completion({"content": "ok"}),
+        provider="vllm",
+        input_data=[
+            {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+            {"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "b", "output": [_IMAGE_PART]},
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": "three"},
+            {"type": "function_call_output", "call_id": "a", "output": "one"},
+            {"type": "function_call", "call_id": "d", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "d", "output": "four"},
+        ],
+    )
+    roles = [
+        (message["role"], [call["id"] for call in message.get("tool_calls") or []]) for message in captured["messages"]
+    ]
+    assert roles == [
+        ("assistant", ["a", "b", "c"]),
+        ("tool", []),
+        ("tool", []),
+        ("tool", []),
+        ("user", []),
+        ("assistant", ["d"]),
+        ("tool", []),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_trailing_orphan_tool_image_is_preserved() -> None:
     captured: dict[str, Any] = {}
     await _call(
@@ -512,16 +596,19 @@ def test_echoed_bridge_reasoning_is_stripped_but_a_providers_own_survives() -> N
     assert result == [message, own, own_reference]
 
 
-@pytest.mark.parametrize("prefix", [FILE_SEARCH_CALL_ID_PREFIX, WEB_SEARCH_CALL_ID_PREFIX])
+@pytest.mark.parametrize(
+    "prefix", [FILE_SEARCH_CALL_ID_PREFIX, WEB_SEARCH_CALL_ID_PREFIX, CODE_INTERPRETER_CALL_ID_PREFIX]
+)
 def test_a_reference_to_a_gateway_run_search_is_stripped_with_the_item(prefix: str) -> None:
     # No provider stored the gateway's own search items, so a reference to one would name nothing.
     kind = "file_search_call" if prefix == FILE_SEARCH_CALL_ID_PREFIX else "web_search_call"
-    minted = {"type": kind, "id": f"{prefix}abc", "status": "completed"}
+    # A code interpreter item itself is kept as a message, so only its reference is dropped here.
+    items = [] if prefix == CODE_INTERPRETER_CALL_ID_PREFIX else [{"type": kind, "id": f"{prefix}abc"}]
     minted_reference = {"type": "item_reference", "id": f"{prefix}abc"}
     own_reference = {"type": "item_reference", "id": "fs_68a1b2c3"}
     message = {"role": "user", "content": "hi"}
 
-    result = strip_gateway_minted_items([message, minted, minted_reference, own_reference])
+    result = strip_gateway_minted_items([message, *items, minted_reference, own_reference])
 
     assert result == [message, own_reference]
 
@@ -825,15 +912,18 @@ async def test_gateway_call_preserves_namespaced_allowlist(mode: str, max_iterat
 
 
 @pytest.mark.asyncio
-async def test_streaming_tool_loop_runs_a_bridged_tool_call() -> None:
+@pytest.mark.parametrize("cached_tokens", [None, 0])
+async def test_streaming_tool_loop_runs_a_bridged_tool_call(cached_tokens: int | None) -> None:
+    first_usage = {**_USAGE, "prompt_tokens_details": {"cached_tokens": cached_tokens}}
+    final_usage = {**_USAGE, "prompt_tokens_details": None}
     turns = iter(
         [
             [
                 _chunk({"tool_calls": [{"index": 0, **_TOOL_CALL}]}),
                 _chunk({}, finish_reason="tool_calls"),
-                _chunk(None, usage=_USAGE),
+                _chunk(None, usage=first_usage),
             ],
-            [_chunk({"content": "done"}, finish_reason="stop"), _chunk(None, usage=_USAGE)],
+            [_chunk({"content": "done"}, finish_reason="stop"), _chunk(None, usage=final_usage)],
         ]
     )
     sent: list[list[dict[str, Any]]] = []
@@ -865,6 +955,9 @@ async def test_streaming_tool_loop_runs_a_bridged_tool_call() -> None:
     assert types[-1] == "response.completed"
     assert "function_call" not in [getattr(getattr(event, "item", None), "type", None) for event in events]
     assert events[-1].response.output_text == "done"
+    captured = _ADAPTER.extract_stream_usage(events[-1])
+    assert captured is not None
+    assert reported_cache_read_tokens_of(captured) == cached_tokens
 
 
 # ---------- /responses missing on a custom api_base ----------
@@ -1598,3 +1691,48 @@ async def test_allowed_tools_uses_chat_names_without_expanding_the_allowlist() -
         "type": "allowed_tools",
         "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "crm__lookup"}}]},
     }
+
+
+def _lookup_call(index: int) -> dict[str, Any]:
+    function = {"name": "lookup", "arguments": "{}"}
+    return {"tool_calls": [{"index": index, "id": f"call_{index}", "type": "function", "function": function}]}
+
+
+@pytest.mark.asyncio
+async def test_streamed_items_after_a_closed_one_do_not_repeat_its_text() -> None:
+    events = await _stream(
+        {},
+        [
+            _chunk({"reasoning": "R1"}),
+            _chunk({"content": "A"}),
+            _chunk(_lookup_call(0)),
+            _chunk({"reasoning": "R2"}),
+            _chunk({"content": "B"}),
+            _chunk({}, finish_reason="stop"),
+        ],
+    )
+
+    done = [
+        event.text for event in events if event.type in ("response.output_text.done", "response.reasoning_text.done")
+    ]
+    assert done == ["R1", "A", "R2", "B"]
+    final = [item.content[0].text for item in events[-1].response.output if item.type != "function_call"]
+    assert final == ["R1", "A", "R2", "B"]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_refusal_is_a_refusal_part() -> None:
+    events = await _stream(
+        {},
+        [_chunk({"content": "So. "}), _chunk({"refusal": "I "}), _chunk({"refusal": "cannot."}, finish_reason="stop")],
+    )
+
+    assert [(e.content_index, e.delta) for e in events if e.type == "response.refusal.delta"] == [
+        (1, "I "),
+        (1, "cannot."),
+    ]
+    assert [e.refusal for e in events if e.type == "response.refusal.done"] == ["I cannot."]
+    [message] = events[-1].response.output
+    assert [part.type for part in message.content] == ["output_text", "refusal"]
+    assert message.content[0].text == "So. "
+    assert message.content[1].refusal == "I cannot."

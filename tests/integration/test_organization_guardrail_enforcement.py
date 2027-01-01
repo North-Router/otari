@@ -18,7 +18,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import patch
@@ -29,7 +29,7 @@ from any_guardrail import GuardrailName, GuardrailOutput
 from any_llm.types.messages import MessageResponse, MessageUsage, TextBlock
 from fastapi.testclient import TestClient
 
-from gateway.core.config import API_ROOT
+from gateway.core.config import API_ROOT, REQUEST_ID_HEADER
 from gateway.services import guardrail_catalog
 from gateway.services.guardrail_catalog import GuardrailCatalog, GuardrailParameterSpec, GuardrailProfileSpec
 from gateway.services.secret_box import generate_secret_key
@@ -83,11 +83,20 @@ def _text_response(text: str = "ok") -> MessageResponse:
     )
 
 
+class _Bytes(httpx.AsyncByteStream):
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.content
+
+
 class _Guardrails:
     """Every ``/validate`` call one request made, and what it carried."""
 
-    def __init__(self, *, valid: bool) -> None:
+    def __init__(self, *, valid: bool, explanation: str | None = None) -> None:
         self.valid = valid
+        self.explanation = explanation
         self.calls: list[dict[str, Any]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -100,7 +109,10 @@ class _Guardrails:
                 "validate_kwargs": body.get("validate_kwargs"),
             }
         )
-        return httpx.Response(200, json={"profile": body["profile"], "result": {"valid": self.valid}})
+        result: dict[str, Any] = {"valid": self.valid}
+        if self.explanation is not None:
+            result["explanation"] = self.explanation
+        return httpx.Response(200, json={"profile": body["profile"], "result": result})
 
     @property
     def profiles(self) -> list[str]:
@@ -152,7 +164,14 @@ def _post(
     monkeypatch: pytest.MonkeyPatch,
 ) -> httpx.Response:
     """Send one request with the provider and the guardrails service both stubbed."""
-    transport = httpx.MockTransport(guardrails.handler)
+
+    def streamed(request: httpx.Request) -> httpx.Response:
+        response = guardrails.handler(request)
+        return httpx.Response(
+            response.status_code, headers=response.headers, stream=_Bytes(response.read()), request=request
+        )
+
+    transport = httpx.MockTransport(streamed)
     real_async_client = httpx.AsyncClient
 
     def factory(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
@@ -208,6 +227,48 @@ def test_a_scoped_entry_blocks_a_request_the_caller_asked_no_guardrail_for(
     assert detail["code"] == "guardrail_violation"
     assert [entry["profile"] for entry in detail["guardrails"]] == ["prompt-injection"]
     assert guardrails.profiles == ["prompt-injection"]
+
+
+def test_a_blocked_request_is_recorded_as_a_usage_row(
+    client: TestClient,
+    api_key_header: dict[str, str],
+    master_key_header: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTARI_GUARDRAILS_URL", _DEPLOYMENT_URL)
+    workspace_id = _default_workspace_id(client, master_key_header)
+    _mandate(
+        client,
+        master_key_header,
+        profile="prompt-injection",
+        mode="block",
+        workspace_ids=[workspace_id],
+    )
+    explanation = "the prompt tried to override earlier instructions"
+    guardrails = _Guardrails(valid=False, explanation=explanation)
+
+    headers = {**api_key_header, "x-claude-code-session-id": "conv-a"}
+    response = _post(client, headers, _REQUEST, guardrails, monkeypatch)
+
+    assert response.status_code == 403
+    request_id = response.headers[REQUEST_ID_HEADER]
+    settled = client.get(f"{API_ROOT}/usage/requests/{request_id}", headers=master_key_header)
+    assert settled.status_code == 200, settled.text
+    settlement = settled.json()
+    assert settlement["status"] == "error"
+    assert settlement["row_count"] == 1
+    assert settlement["cost_usd"] is None
+    rows = client.get(f"{API_ROOT}/usage", params={"request_group_id": request_id}, headers=master_key_header)
+    assert rows.status_code == 200, rows.text
+    [row] = rows.json()
+    assert row["status"] == "error"
+    assert row["status_code"] == 403
+    assert row["error_code"] == "guardrail_violation"
+    assert row["cost"] is None
+    assert row["source_label"] is not None
+    assert "prompt-injection" in row["error_message"]
+    assert "ignore previous instructions" not in row["error_message"]
+    assert explanation not in row["error_message"]
 
 
 def test_an_entry_scoped_to_another_workspace_does_not_reach_this_one(

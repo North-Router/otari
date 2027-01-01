@@ -14,16 +14,22 @@ import uuid
 from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from any_llm.types.messages import MessageResponse, MessageUsage, TextBlock
+from any_llm.types.responses import Response
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gateway.adapters.billing_adapter import NullBillingAdapter
+from gateway.adapters.file_storage_adapter import LocalDirFileStore
+from gateway.api.routes import _pipeline_settlement, _pipeline_tools
 from gateway.api.routes._pipeline_tools import _release_unused_claims, _ToolRefusal
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.core.unit_of_work import UnitOfWork
@@ -34,11 +40,16 @@ from gateway.repositories.code_execution import (
     get_container_row,
     upsert_container_row,
 )
+from gateway.services.budgets import ReservationHandle, refund_reservation
 from gateway.services.code_execution import CONTAINER_ID_PREFIX, ContainerLease, SandboxContainerRegistry
 from gateway.services.code_execution.container_sweeper import sweep_expired_containers
 from gateway.services.tools import CODE_EXECUTION_HEADER
+from gateway.services.tools._code_execution_admission import DeclaredCodeExecution
 
+from ._interrupts import Request, capped_key, claimed_containers, ending_badly, holdings
 from .conftest import ALL_KEY_SCOPES, build_test_client
+from .test_code_execution_executor import _pin_executor
+from .test_provider_file_upload import _upload_file
 
 _SANDBOX_URL = "http://127.0.0.1:9999/sandbox"
 _MODEL = "anthropic:claude-3-5-sonnet-20241022"
@@ -419,6 +430,76 @@ def test_a_stored_container_survives_a_model_swap_under_auto(
     assert port.opened[1]["resume"] == "sbx-1", "the same sandbox, not a new one"
 
 
+class _SeedRecordingSession(_FakeSession):
+    def __init__(self, session_id: str, seeded: list[bytes]) -> None:
+        super().__init__(session_id)
+        self._seeded = seeded
+
+    async def put_file(self, path: str, data: bytes, *, mime_type: str) -> None:
+        self._seeded.append(data)
+
+
+class _SeedRecordingPort(_FakePort):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seeded: list[bytes] = []
+
+    @asynccontextmanager
+    async def open_session(self, **kwargs: Any) -> AsyncIterator[_FakeSession]:
+        async with super().open_session(**kwargs) as session:
+            yield _SeedRecordingSession(session.session_id, self.seeded)
+
+
+@pytest.mark.parametrize("header", [None, "auto"])
+@pytest.mark.parametrize("pin", [None, "auto"])
+def test_a_file_attached_beside_a_resumed_openai_container_lands_in_the_sandbox(
+    client: TestClient,
+    api_key_header: dict[str, str],
+    master_key_header: dict[str, str],
+    sandbox_env: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    header: str | None,
+    pin: str | None,
+) -> None:
+    cast(Any, client.app).state.file_store = LocalDirFileStore(str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    port = _SeedRecordingPort()
+    file_id = _upload_file(client, api_key_header)
+
+    async def fake_aresponses(**kwargs: Any) -> Response:
+        return Response.model_construct(id="resp-test", model="gpt-4o", output=[], usage=None)
+
+    def post(container: str, content: list[dict[str, Any]], headers: dict[str, str]) -> Any:
+        with (
+            patch("gateway.container.build_code_execution_port", new=lambda _config, **_kwargs: port),
+            patch("gateway.services.mcp_loop_responses.aresponses", new=fake_aresponses),
+        ):
+            return client.post(
+                f"{API_ROOT}/responses",
+                headers=headers,
+                json={
+                    "model": "openai:gpt-4o",
+                    "input": [{"role": "user", "content": content}],
+                    "tools": [{"type": "code_interpreter", "container": container}],
+                },
+            )
+
+    text_part = {"type": "input_text", "text": "read it"}
+    first = post("auto", [text_part], {**api_key_header, CODE_EXECUTION_HEADER: "otari"})
+    assert first.status_code == 200, first.text
+    container_id = first.headers["Otari-Container-Id"]
+    if pin is not None:
+        _pin_executor(client, master_key_header, pin)
+
+    headers = api_key_header if header is None else {**api_key_header, CODE_EXECUTION_HEADER: header}
+    second = post(container_id, [text_part, {"type": "input_file", "file_id": file_id}], headers)
+
+    assert second.status_code == 200, second.text
+    assert port.opened[1]["resume"] == "sbx-1"
+    assert port.seeded == [b"a,b\n1,2\n"]
+
+
 def test_the_same_swap_without_a_container_still_goes_to_the_provider(
     client: TestClient, api_key_header: dict[str, str], sandbox_env: None
 ) -> None:
@@ -592,3 +673,89 @@ async def test_the_sweep_drops_rows_past_their_clocks(
         assert await get_container_row(uow, "otari_cntr_a") is None
         assert await get_container_row(uow, "otari_cntr_b") is None
         assert await get_container_row(uow, "otari_cntr_c") is not None
+
+
+# Each await of tool setup on a resumed container: (owner, name, the call that is stopped, whether
+# that call lands before the stop).
+_SETUP_AWAITS: dict[str, tuple[Any, str, int, bool]] = {
+    "mcp": (_pipeline_tools, "_admit_mcp_servers", 1, False),
+    "claim": (DeclaredCodeExecution, "admit", 1, True),
+    "admit-claims": (_pipeline_tools, "_admit_claims", 1, False),
+    "funds-gate": (NullBillingAdapter, "require_funds_on_deposit", 1, False),
+    "funding-commit": (_pipeline_tools, "release_session", 1, True),
+    "commit": (_pipeline_tools, "release_session", 2, True),
+}
+
+
+@pytest.mark.parametrize(
+    ("awaited", "how"),
+    [
+        *((awaited, "cancelled") for awaited in _SETUP_AWAITS),
+        ("funds-gate", "twice"),
+        ("funds-gate", "fails"),
+        ("admit-claims", "fails"),
+    ],
+)
+def test_tool_setup_stopped_part_way_holds_nothing(
+    client: TestClient,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    sandbox_env: None,
+    awaited: str,
+    how: str,
+) -> None:
+    port = _FakePort()
+    headers = capped_key(client, master_key_header)
+    first = _post(client, headers, _body(), port)
+    assert first.status_code == 200, first.text
+    spent, _ = holdings(db_session_factory)
+    request = Request()
+    owner, name, nth, landed = _SETUP_AWAITS[awaited]
+    stopped = request.stopping(getattr(owner, name), how=how, nth=nth, landed=landed)
+    undoing = refund_reservation
+    if how == "twice":
+        undoing = request.stopping(undoing)
+    policy = _pipeline_tools._RequestWebPolicy
+
+    with (
+        patch.object(policy, "__init__", request.remembering(policy.__init__)),
+        patch.object(owner, name, stopped),
+        patch.object(_pipeline_settlement, "refund_reservation", undoing),
+        ending_badly(),
+    ):
+        _post(client, headers, _body(first.json()["container"]["id"]), port)
+
+    assert request.stopped == (2 if how == "twice" else 1)
+    spend, statuses = holdings(db_session_factory)
+    assert spend == spent
+    assert sorted(statuses) == ["released", "settled"]
+    assert claimed_containers(db_session_factory) == 0
+
+
+def test_a_refund_that_fails_during_setup_still_frees_the_resumed_container(
+    client: TestClient,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    sandbox_env: None,
+) -> None:
+    port = _FakePort()
+    headers = capped_key(client, master_key_header)
+    first = _post(client, headers, _body(), port)
+    assert first.status_code == 200, first.text
+    request = Request()
+    gate = NullBillingAdapter.require_funds_on_deposit
+    policy = _pipeline_tools._RequestWebPolicy
+
+    async def broken(db: AsyncSession, handle: ReservationHandle) -> None:
+        await db.execute(text("SELECT 1/0"))
+
+    with (
+        patch.object(policy, "__init__", request.remembering(policy.__init__)),
+        patch.object(NullBillingAdapter, "require_funds_on_deposit", request.stopping(gate)),
+        patch.object(_pipeline_settlement, "refund_reservation", broken),
+        ending_badly(),
+    ):
+        _post(client, headers, _body(first.json()["container"]["id"]), port)
+
+    assert request.stopped == 1
+    assert claimed_containers(db_session_factory) == 0

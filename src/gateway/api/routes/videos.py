@@ -46,7 +46,9 @@ from gateway.services.inference import (
     DeferredChargeError,
     DeploymentCharge,
     UpstreamFailure,
+    VideoDownloadDeadlineExceeded,
     VideoJobService,
+    VideoOutputTooLargeError,
     deferred_charge,
 )
 from gateway.services.log_writer import LogWriter
@@ -121,9 +123,9 @@ async def create_video(
     job already completed, billed, and ready for its content.
 
     Authentication modes:
-    - Master key + user field: Use specified user (must exist)
-    - API key + user field: Use specified user (must exist)
-    - API key without user field: Use the shared "default" user
+    - Master key: the ``user`` field is required and may name any existing user.
+    - API key: usage and spend bind to the key's own user; a ``user`` naming a
+      different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
     - Service key: a ``user`` field names one of the key owner's end users,
       created on first use on the budget ``Otari-End-User-Budget`` names (or
       the key's default), and the job is reserved against that end user's budget.
@@ -330,6 +332,7 @@ async def _retrieve(
             config, raw_request, db, organization_id, api_key=api_key, accepted_work=True
         ),
         workspace_id=workspace_id,
+        accepted_work=True,
     )
     # The provider call can outlast a completion and billing opens its own transaction, so the
     # connection goes back to the pool here.
@@ -513,6 +516,13 @@ async def retrieve_video_content(
         content = await jobs.download_output(
             output, provider, kwargs, allow_private_hosts=private_hosts, operator_instance=operator_instance
         )
+    except VideoOutputTooLargeError as exc:
+        # A fresh address names the same video, so asking for one would find the same size.
+        _log_provider_call_failure("download", provider_name, exc)
+        raise _video_too_large(exc) from exc
+    except VideoDownloadDeadlineExceeded as exc:
+        _log_provider_call_failure("download", provider_name, exc)
+        raise provider_call_failure(exc) from exc
     except Exception as exc:
         # A record answered from memory may hold an address that has since expired.
         fresh = await _fresh_output(record, provider, kwargs, jobs) if record.completed_at is not None else None
@@ -524,10 +534,17 @@ async def retrieve_video_content(
             content = await jobs.download_output(
                 output, provider, kwargs, allow_private_hosts=private_hosts, operator_instance=operator_instance
             )
+        except VideoOutputTooLargeError as retry_exc:
+            _log_provider_call_failure("download", provider_name, retry_exc)
+            raise _video_too_large(retry_exc) from retry_exc
         except Exception as retry_exc:
             _log_provider_call_failure("download", provider_name, retry_exc)
             raise provider_call_failure(retry_exc) from retry_exc
     return Response(content=content, media_type=output.mime_type)
+
+
+def _video_too_large(exc: VideoOutputTooLargeError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
 
 def _log_provider_call_failure(action: str, provider: str, exc: Exception) -> None:

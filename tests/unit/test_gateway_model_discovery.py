@@ -628,11 +628,11 @@ class TestDiscoveryStallGuards:
         cache = ModelCache()
         order: list[str] = []
 
-        async def fake_discover(name: str, cfg: GatewayConfig) -> tuple[str, list[Model]]:
+        async def fake_discover(name: str, cfg: GatewayConfig) -> tuple[list[Model], None]:
             if name == "slow":
                 await asyncio.sleep(0.3)
             order.append(name)
-            return name, [_make_model(f"{name}-m", owned_by=name)]
+            return [_make_model(f"{name}-m", owned_by=name)], None
 
         slow_cfg = self._config({"slow": {"api_key": "x"}})
         fast_cfg = self._config({"fast": {"api_key": "y"}})
@@ -644,9 +644,10 @@ class TestDiscoveryStallGuards:
         ):
             slow_task = asyncio.create_task(discover_all_models(slow_cfg))
             fast_task = asyncio.create_task(discover_all_models(fast_cfg))
-            await asyncio.gather(slow_task, fast_task)
+            slow, fast = await asyncio.gather(slow_task, fast_task)
 
         assert order[0] == "fast"
+        assert slow and fast
 
     @pytest.mark.asyncio
     async def test_failure_is_negatively_cached(self) -> None:
@@ -1022,6 +1023,22 @@ class TestProviderApiBaseSsrfGate:
     @pytest.mark.asyncio
     async def test_credentials_test_allows_internal_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("OTARI_PROVIDER_ALLOW_PRIVATE_HOSTS", raising=False)
+        mock_alist = AsyncMock(return_value=[_make_model("local-model")])
+        with (
+            patch("gateway.services.model_discovery_service._supports_list_models", return_value=True),
+            patch("gateway.services.model_discovery_service.alist_models", mock_alist),
+        ):
+            result = await run_credentials_test(
+                "openai", api_key="sk", api_base="http://127.0.0.1:8000/v1", declared=True
+            )
+
+        assert result.error is None
+        assert mock_alist.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_an_empty_provider_variable_means_the_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Compose forwards an unset variable as an empty one, and load_config reads that as unset."""
+        monkeypatch.setenv("OTARI_PROVIDER_ALLOW_PRIVATE_HOSTS", "")
         mock_alist = AsyncMock(return_value=[_make_model("local-model")])
         with (
             patch("gateway.services.model_discovery_service._supports_list_models", return_value=True),

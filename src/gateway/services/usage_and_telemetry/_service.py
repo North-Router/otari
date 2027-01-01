@@ -66,6 +66,7 @@ from gateway.services.usage_and_telemetry._window import (
     error_class_for,
     resolve_window,
 )
+from gateway.types.trace_activity import SessionTask
 from gateway.types.traces import SearchChargeLine
 
 _BREAKDOWN_TOP_N = 100
@@ -155,12 +156,6 @@ class _SummaryParts:
     errors_by_status_code: list[tuple[int | None, int]]
     points: list[UsageSeriesPoint]
     labels: Mapping[str, Mapping[str, str | None]] = field(default_factory=dict)
-
-
-def _utc_window(start_date: datetime | None, end_date: datetime | None) -> tuple[datetime, datetime]:
-    # In UTC, not the caller's offset: SQLite compares a bound's wall-clock digits and drops the offset.
-    start, end = resolve_window(start_date, end_date)
-    return start.astimezone(UTC), end.astimezone(UTC)
 
 
 class UsageService:
@@ -259,6 +254,13 @@ class UsageService:
                 workspace_id=workspace_id, trace_id=trace_id, observed_at=at, user_id=user_id, repo=repo, branch=branch
             )
 
+    async def session_tasks(
+        self, workspace_ids: Collection[uuid.UUID], trace_ids: Collection[str]
+    ) -> list[SessionTask]:
+        """Every repository and branch those sessions reported, oldest first."""
+        async with self._uow:
+            return await self._task_contexts.for_sessions(workspace_ids, trace_ids)
+
     async def receipts(
         self,
         scope: UsageScope,
@@ -266,7 +268,6 @@ class UsageService:
         start_date: datetime | None,
         end_date: datetime | None,
         user_ids: list[str] | None,
-        workspace_id: uuid.UUID | None,
         skip: int = 0,
         limit: int,
         budget_user_id: str | None = None,
@@ -277,10 +278,11 @@ class UsageService:
         or set a budget for also carries their budget. Its spend is theirs alone, read
         ``budget_window`` back and not over the window, so it need not match the row's cost.
         """
-        start, end = _utc_window(start_date, end_date)
-        filters = UsageFilters(start_date=start, end_date=end, user_id=user_ids, workspace_id=workspace_id)
+        start, end = resolve_window(start_date, end_date)
+        filters = UsageFilters(start_date=start, end_date=end, user_id=user_ids)
         by_repo: dict[str, list[ReceiptRow]] = {}
         limits: dict[tuple[str, str], Decimal] = {}
+        spent: dict[tuple[str, str], Decimal] = {}
         async with self._uow:
             rows = await self._task_contexts.receipts(filters, scope, skip=skip, limit=limit + 1)
             if budget_user_id is not None and budget_window is not None and rows:
@@ -288,9 +290,21 @@ class UsageService:
                 own = replace(filters, start_date=now - budget_window, end_date=now, user_id=[budget_user_id])
                 for row in await self._task_contexts.receipts(own, scope, limit=_HISTORY_MAX_TASKS):
                     by_repo.setdefault(row.repo, []).append(row)
+                # The capped history can leave out a cheap listed branch.
+                spent = await self._task_contexts.receipt_costs(
+                    own, scope, branches=[(row.repo, row.branch) for row in rows[:limit]]
+                )
                 limits = await self._task_budgets.limits_of(scope.workspaces, budget_user_id)
         # A branch is the user's to budget when they spent on it or already set its budget.
-        theirs = {(row.repo, row.branch) for repo_rows in by_repo.values() for row in repo_rows} | set(limits)
+        theirs = set(spent) | set(limits)
+
+        def budget_of(repo: str, branch: str) -> TaskBudget | None:
+            if (repo, branch) not in theirs:
+                return None
+            budget = _task_budget(by_repo.get(repo, ()), branch, limits.get((repo, branch)))
+            own_spend = float(quantize_cost(spent.get((repo, branch), Decimal(0))))
+            return budget.model_copy(update={"spent_usd": own_spend})
+
         return ReceiptList(
             items=[
                 Receipt(
@@ -302,9 +316,7 @@ class UsageService:
                     sessions=row.sessions,
                     first_activity=utc_iso(row.first_activity),
                     last_activity=utc_iso(row.last_activity),
-                    budget=_task_budget(by_repo.get(row.repo, ()), row.branch, limits.get((row.repo, row.branch)))
-                    if (row.repo, row.branch) in theirs
-                    else None,
+                    budget=budget_of(row.repo, row.branch),
                 )
                 for row in rows[:limit]
             ],
@@ -322,10 +334,9 @@ class UsageService:
         start_date: datetime | None,
         end_date: datetime | None,
         user_ids: list[str] | None,
-        workspace_id: uuid.UUID | None,
     ) -> ReceiptDetail | None:
-        start, end = _utc_window(start_date, end_date)
-        filters = UsageFilters(start_date=start, end_date=end, user_id=user_ids, workspace_id=workspace_id)
+        start, end = resolve_window(start_date, end_date)
+        filters = UsageFilters(start_date=start, end_date=end, user_id=user_ids)
         async with self._uow:
             # Totals are read apart from the two lists because each is capped and a total of a
             # capped list is short.
@@ -530,7 +541,7 @@ class UsageService:
         which a read gets only by naming it: the deployment-wide admin summary
         passes the full vocabulary explicitly to keep its default complete.
         """
-        start, end = _utc_window(filters.start_date, filters.end_date)
+        start, end = resolve_window(filters.start_date, filters.end_date)
         filters = replace(filters, start_date=start, end_date=end)
         # ``none`` is dropped rather than rejected: it exists only so a caller can send
         # an empty selection, and it never contributes a dimension of its own.

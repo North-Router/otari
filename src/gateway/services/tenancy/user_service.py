@@ -585,6 +585,7 @@ async def resend_verification_email(
     )
     db.add(identity)
     await db.commit()
+    await _equalize_timing(db)
 
     background_tasks.add_task(
         mailer.send,
@@ -662,6 +663,7 @@ async def request_password_reset(
     identity.password_reset_token_expires_at = datetime.now(UTC) + timedelta(hours=config.password_reset_expiry_hours)
     db.add(identity)
     await db.commit()
+    await _equalize_timing(db)
 
     background_tasks.add_task(
         mailer.send,

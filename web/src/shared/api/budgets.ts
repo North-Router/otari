@@ -71,14 +71,18 @@ export function useCreateBudget() {
 
 export function useUpdateBudget() {
   const queryClient = useQueryClient()
+  const refreshCeilings = useRefreshSpendCeilings()
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateBudgetRequest }) =>
       apiFetch<Budget>(`/budgets/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: JSON.stringify(body),
       }),
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: [BUDGETS] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: [BUDGETS] })
+      // A ceiling carries its budget's figures.
+      refreshCeilings()
+    },
   })
 }
 
@@ -278,7 +282,10 @@ export function useOrganizationSpendCeilings(
  * again, and per organization for the reason `useOrganizationSpendCeilings`
  * gives.
  */
-export function useOwnSpendCeilings(enabled = true) {
+export function useOwnSpendCeilings(
+  enabled = true,
+  refetchInterval: number | false = false,
+) {
   const queryClient = useQueryClient()
   const context = useOrganizationContext().data
   const organizationId = context?.organization?.id
@@ -288,6 +295,7 @@ export function useOwnSpendCeilings(enabled = true) {
       apiFetch<OwnSpendCeilings>("/organizations/me/spend-ceilings/mine"),
     select: (page) => page.data,
     staleTime: 60_000,
+    refetchInterval,
     // Held until the organization is known, so its rows are never cached
     // under no organization at all, and gated on the context as
     // `useOrganizationSpendCeilings` is, for the reason it gives.
@@ -349,7 +357,7 @@ export function useCreateOrganizationBudget() {
 // which is what lets the dialog send `max_budget: null` to take a budget back to
 // uncapped without deleting it.
 export function useUpdateOrganizationBudget() {
-  const queryClient = useQueryClient()
+  const refreshCeilings = useRefreshSpendCeilings()
   return useMutation({
     mutationFn: ({
       id,
@@ -362,12 +370,8 @@ export function useUpdateOrganizationBudget() {
         `/organizations/me/budgets/${encodeURIComponent(id)}`,
         { method: "PATCH", body: JSON.stringify(body) },
       ),
-    onSuccess: () => {
-      invalidateOrganizationSpend(queryClient)
-      // The roster's placement ceilings carry their budget's figure, which a
-      // workspace default's change moves for everyone it reached.
-      void queryClient.invalidateQueries({ queryKey: [ORGANIZATION_MEMBERS] })
-    },
+    // A ceiling carries its budget's figures, on the roster and on a key too.
+    onSuccess: refreshCeilings,
   })
 }
 
@@ -520,7 +524,10 @@ export function useMemberCeilingWriter(surface: "deployment" | "organization") {
  * invalidates the ceilings refreshes this too, and a switch to an
  * organization where the caller is a member does not make the read.
  */
-export function useAllSpendCeilings(enabled = true) {
+export function useAllSpendCeilings(
+  enabled = true,
+  refetchInterval: number | false = false,
+) {
   const queryClient = useQueryClient()
   const context = useOrganizationContext().data
   const organizationId = context?.organization?.id ?? null
@@ -531,6 +538,7 @@ export function useAllSpendCeilings(enabled = true) {
         "/organizations/me/spend-ceilings",
       ),
     staleTime: 60_000,
+    refetchInterval,
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[1] === organizationId ? previous : undefined,
     enabled: () =>

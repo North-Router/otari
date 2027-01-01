@@ -43,7 +43,7 @@ dev:
 	@set -a; \
 	if [ -f .env ]; then . ./.env; fi; \
 	set +a; \
-	uv run --env-file .env uvicorn gateway.dev:create_dev_app --factory --app-dir src --reload --host "$${OTARI_HOST:-0.0.0.0}" --port "$${OTARI_PORT:-8000}" --reload-dir src
+	uv run uvicorn gateway.dev:create_dev_app --factory --app-dir src --reload --host "$${OTARI_HOST:-0.0.0.0}" --port "$${OTARI_PORT:-8000}" --reload-dir src
 
 # Build the dashboard bundle the gateway serves at "/". Not committed, so run
 # this to see the dashboard from a source checkout (without it the gateway
@@ -82,14 +82,36 @@ web/node_modules/.install-stamp: web/pnpm-lock.yaml web/package.json web/pnpm-wo
 # with `make test PYTEST_WORKERS=8` where the server can take it.
 PYTEST_WORKERS ?= 4
 
+# Prefer the serialized, cached test runner when it is installed
+# (North-Router/otari-test-runner, `otari-test` on PATH): it refuses
+# uncommitted trees, caches pass/fail per commit sha per tier, and holds a
+# system-wide lock so concurrent agents share one run instead of
+# repeating it. It runs three tiers (unit, integration, overlay) so
+# `test` is the whole gate; `test-unit` passes --tiers unit for the fast
+# path, and a later full request reuses the cached unit tier and runs only
+# what is missing. Force plain pytest with `make test-unit OTARI_TEST=`.
+OTARI_TEST ?= $(shell command -v otari-test 2>/dev/null)
+
 test:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST)
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit tests/integration
+endif
 
 test-unit:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST) --tiers unit
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/unit
+endif
 
 test-integration:
+ifneq ($(strip $(OTARI_TEST)),)
+	$(OTARI_TEST) --tiers integration
+else
 	uv run pytest -v -n $(PYTEST_WORKERS) tests/integration
+endif
 
 # One run per library: they have test files of the same names, and the
 # repository's pytest imports a test module by its file name (the default

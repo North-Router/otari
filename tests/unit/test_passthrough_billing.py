@@ -19,6 +19,7 @@ from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -32,6 +33,7 @@ from gateway.api.routes._passthrough import (
     DecisionCallError,
     DecisionQuote,
     PassthroughOutcome,
+    StoppedBeforeSendingError,
     run_decision,
     run_passthrough,
 )
@@ -276,7 +278,7 @@ def _request_args(
 
 
 def _priced(monkeypatch: pytest.MonkeyPatch) -> None:
-    charged = SimpleNamespace(cost=_SETTLED, meters={}, lines=[])
+    charged = SimpleNamespace(cost=_SETTLED, meters={}, lines=[], token_rates={})
     monkeypatch.setattr(_passthrough_module, "price_usage", lambda *_args, **_kwargs: charged)
 
 
@@ -1216,15 +1218,54 @@ async def test_a_refused_request_refunds_through_a_cancelled_scope(
             scopes.append(scope)
             await run_passthrough(**_request_args(call_provider))
 
-    with pytest.raises(HTTPException) as refused:
-        await request()
+    await request()
 
     assert refunding.is_set()
-    assert refused.value.status_code == status.HTTP_403_FORBIDDEN
+    # The caller may go on after a refusal, so the cancellation is what ends the request.
+    assert scopes[0].cancelled_caught
     # Both holds went back, and the scope counted a cancellation rather than anything left behind.
     assert charge.released == [_HELD]
     assert ledger.refunded == [_HELD]
     assert scopes[0].cancel_called is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_failed_call_whose_refund_fails_raises_that_failure_unless_it_was_cancelled(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    async def refund(_db: object, _handle: ReservationHandle) -> None:
+        if cancelled:
+            request.cancel()
+            await asyncio.sleep(0)
+        raise RuntimeError("the reservation row is gone")
+
+    async def failing_provider(_resolved: ResolvedProvider) -> object:
+        raise ValueError("the provider is down")
+
+    _patch_scaffold(monkeypatch, refund)
+    request = asyncio.ensure_future(run_passthrough(**_request_args(failing_provider)))
+
+    with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
+        await request
+
+
+@pytest.mark.asyncio
+async def test_a_scope_cancelled_while_the_reservation_is_refused_ends_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reserve(*_args: object, **_kwargs: object) -> ReservationHandle:
+        scope.cancel()
+        await asyncio.sleep(0)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="refused")
+
+    _patch_scaffold(monkeypatch, _nothing)
+    monkeypatch.setattr(f"{_SCAFFOLD}.reserve_budget", reserve)
+
+    with anyio.CancelScope() as scope:
+        await run_passthrough(**_request_args(_nothing))
+
+    assert scope.cancelled_caught
 
 
 @pytest.mark.asyncio
@@ -1644,9 +1685,9 @@ async def test_a_decision_settlement_failure_does_not_chain_the_providers_echo(
 async def test_an_undo_failure_under_a_provider_error_does_not_chain_the_provider_echo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The dispatch itself fails with the provider's echo and undo()'s refund fails on top of it.
-    The refund's failure escapes through the guard around undo() and must not carry the echo
-    through its chain.
+    """The dispatch itself fails with the provider's echo and undo()'s refund fails on top of
+    it. The refund failure is logged by shape, never quoted, so neither its log nor its chain
+    can carry the echo; the request still ends with the provider's own failure.
     """
     canary = "summarize the secret patent draft verbatim"
 
@@ -1659,13 +1700,19 @@ async def test_an_undo_failure_under_a_provider_error_does_not_chain_the_provide
         async def dispatch(self) -> Any:
             raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
 
-    with pytest.raises(RuntimeError, match="the refund failed") as escaped:
-        await run_decision(**_decision_args(_ExplodingDecision(canary)))
+    capture = _FormattedCapture()
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(capture)
+    try:
+        with pytest.raises(RuntimeError, match="Invalid request"):
+            await run_decision(**_decision_args(_ExplodingDecision(canary)))
+    finally:
+        gateway_logger.removeHandler(capture)
 
-    formatted = "".join(traceback.format_exception(escaped.value))
-    assert canary not in formatted
-    assert "messages" not in formatted
-    assert "the refund failed" in formatted
+    joined = "\n".join(capture.formatted)
+    assert "Could not give back a decision's holds" in joined
+    assert canary not in joined
+    assert "messages" not in joined
 
 
 @pytest.mark.asyncio
@@ -1691,7 +1738,7 @@ async def test_undo_keeps_the_providers_echo_out_of_its_hold_failure_log(
     gateway_logger = logging.getLogger("gateway")
     gateway_logger.addHandler(capture)
     try:
-        with pytest.raises(RuntimeError, match="the hold release failed"):
+        with pytest.raises(HTTPException) as refused:
             await run_decision(
                 **_decision_args(
                     _EchoingDecision(canary),
@@ -1701,8 +1748,95 @@ async def test_undo_keeps_the_providers_echo_out_of_its_hold_failure_log(
     finally:
         gateway_logger.removeHandler(capture)
 
+    assert refused.value.status_code == 502
     [line] = [text for text in capture.formatted if "The hold of" in text]
     assert canary not in line
     assert "messages" not in line
     assert "the hold release failed" in line
     assert "the hold port is down" in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_a_call_stopped_before_sending_and_cancelled_ends_cancelled(
+    monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    ledger = _Ledger()
+    refunding, release = asyncio.Event(), asyncio.Event()
+
+    async def refund(db: object, handle: ReservationHandle) -> None:
+        refunding.set()
+        await release.wait()
+        await ledger.refund(db, handle)
+
+    _patch_scaffold(monkeypatch, refund)
+    charge = _Charge(holds=True)
+    if not released:
+
+        async def fails(_amount: Decimal, **_kwargs: object) -> None:
+            raise RuntimeError("the funds service is down")
+
+        monkeypatch.setattr(charge, "release", fails)
+    _hosted(monkeypatch, charge)
+
+    async def stop(_resolved: ResolvedProvider) -> object:
+        raise StoppedBeforeSendingError
+
+    request = asyncio.ensure_future(run_passthrough(**_request_args(stop)))
+    await refunding.wait()
+    request.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert ledger.refunded == [_HELD]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_a_call_stopped_before_sending_fails_if_its_deployment_hold_stays(
+    monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    ledger = _Ledger()
+    _patch_scaffold(monkeypatch, ledger.refund)
+    charge = _Charge(holds=True)
+    if not released:
+        monkeypatch.setattr(charge, "release", AsyncMock(side_effect=RuntimeError("the funds service is down")))
+    _hosted(monkeypatch, charge)
+
+    async def stop(_resolved: ResolvedProvider) -> object:
+        raise StoppedBeforeSendingError
+
+    with pytest.raises(HTTPException) as refused:
+        await run_passthrough(**_request_args(stop))
+    assert isinstance(refused.value, StoppedBeforeSendingError) is released
+    assert refused.value.status_code == (409 if released else 503)
+    assert ledger.refunded == [_HELD]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "fate"), [(_RESERVATION, "waits for the sweep"), (None, "no ledger row, so no sweep gives its hold back")]
+)
+async def test_a_refund_that_fails_logs_whether_the_sweep_gives_the_hold_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, row: str | None, fate: str
+) -> None:
+    async def refused(_resolved: ResolvedProvider) -> object:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="refused")
+
+    _patch_scaffold(monkeypatch, AsyncMock(side_effect=RuntimeError("the reservation row is gone")))
+    held = ReservationHandle(
+        user_id="user-1",
+        estimate=_HELD,
+        reserved=True,
+        strategy="for_update",
+        reservation_id=row,
+        scope_ceilings=(),
+    )
+    monkeypatch.setattr(f"{_SCAFFOLD}.reserve_budget", AsyncMock(return_value=held))
+
+    with caplog.at_level("ERROR"), pytest.raises(HTTPException):
+        await run_passthrough(**_request_args(refused))
+
+    assert fate in caplog.text

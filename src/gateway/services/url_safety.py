@@ -208,14 +208,16 @@ def _blocked_reason(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str 
 
 
 def _allow_web_search_private_hosts() -> bool:
-    return otari_env("WEB_SEARCH_ALLOW_PRIVATE_HOSTS", "false").lower() in {"1", "true", "yes"}
+    return parse_bool_env(otari_env("WEB_SEARCH_ALLOW_PRIVATE_HOSTS", "false") or "false")
 
 
 async def _resolve_all_async(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None)
-    except socket.gaierror:
+    except (socket.gaierror, UnicodeError):
+        # getaddrinfo refuses a name that cannot be IDNA-encoded (an empty label, a label over
+        # 63 characters) with UnicodeError rather than gaierror.
         return []
     out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
@@ -272,7 +274,7 @@ async def _reject_internal_host(host: str, *, host_label: str, override_var: str
 def _allow_provider_private_hosts() -> bool:
     # Defaults to allow-all, unlike the MCP gates, since home-lab use needs private endpoints; the
     # shared parser makes a spelling like off enable the gate.
-    return parse_bool_env(otari_env("PROVIDER_ALLOW_PRIVATE_HOSTS", "true"))
+    return parse_bool_env(otari_env("PROVIDER_ALLOW_PRIVATE_HOSTS", "true") or "true")
 
 
 async def validate_provider_api_base(url: str) -> None:

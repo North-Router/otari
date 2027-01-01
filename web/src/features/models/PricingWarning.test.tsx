@@ -14,6 +14,7 @@ const BASE: GatewaySettings = {
   model_discovery: true,
   default_pricing: false,
   require_pricing: true,
+  open_signup: false,
   master_key_source: "configured",
   secret_key_configured: true,
   config: [],

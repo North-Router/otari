@@ -691,6 +691,27 @@ async def test_capped_body_completes_supported_compressed_streams(encoding: str,
     assert body == CappedBody(content=b"decoded body", truncated=False)
 
 
+@pytest.mark.parametrize(
+    ("encoding", "raw"),
+    [("deflate", True), ("gzip", False)],
+    ids=["raw deflate", "gzip"],
+)
+@pytest.mark.asyncio
+async def test_capped_body_drains_output_held_back_at_the_chunk_size(encoding: str, raw: bool) -> None:
+    """A body whose decoded length is exactly one chunk leaves the rest held until an empty call."""
+    body = b"a" * 65537
+    if raw:
+        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        compressed = compressor.compress(body) + compressor.flush()
+    else:
+        compressed = gzip.compress(body)
+    response = httpx.Response(200, headers={"Content-Encoding": encoding}, stream=OneChunkByteStream(compressed))
+
+    capped = await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+    assert capped == CappedBody(content=body, truncated=False)
+
+
 @pytest.mark.asyncio
 async def test_capped_body_rejects_trailing_compressed_data_without_reading_the_full_trailer() -> None:
     class TrailingDataStream(httpx.AsyncByteStream):
@@ -728,6 +749,85 @@ async def test_capped_body_rejects_unsupported_content_encoding() -> None:
 
     with pytest.raises(ContentDecodingError, match="unsupported"):
         await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "x-gzip", "deflate", "br", "zstd", "gzip, br"])
+@pytest.mark.parametrize("status_code", [204, 304, 401, 429])
+@pytest.mark.asyncio
+async def test_capped_body_with_no_bytes_is_empty_whatever_encoding_it_names(status_code: int, encoding: str) -> None:
+    response = httpx.Response(status_code, headers={"Content-Encoding": encoding}, stream=OneChunkByteStream(b""))
+
+    body = await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+    assert body == CappedBody(content=b"", truncated=False)
+
+
+@pytest.mark.asyncio
+async def test_capped_body_that_starts_and_stops_early_is_refused() -> None:
+    response = httpx.Response(
+        200,
+        headers={"Content-Encoding": "gzip"},
+        stream=OneChunkByteStream(gzip.compress(b"decoded body")[:5]),
+    )
+
+    with pytest.raises(ContentDecodingError, match="incomplete"):
+        await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        "br",
+        "zstd",
+        "compress",
+        "x-compress",
+        "dcb",
+        "dcz",
+        "exi",
+        "pack200-gzip",
+        "aes128gcm",
+        "gzip, deflate",
+        "gzip, gzip",
+        "aws-chunked, BR",
+    ],
+)
+@pytest.mark.asyncio
+async def test_capped_body_refuses_a_coding_it_cannot_decode(encoding: str) -> None:
+    response = httpx.Response(200, headers={"Content-Encoding": encoding}, stream=OneChunkByteStream(b"encoded"))
+
+    with pytest.raises(ContentDecodingError, match="unsupported"):
+        await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+
+@pytest.mark.parametrize("encoding", ["aws-chunked", "binary", "UTF-8", "identity, aws-chunked"])
+@pytest.mark.asyncio
+async def test_capped_body_reads_a_name_that_is_no_coding_as_it_is(encoding: str) -> None:
+    response = httpx.Response(200, headers={"Content-Encoding": encoding}, stream=OneChunkByteStream(b"as sent"))
+
+    body = await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+    assert body == CappedBody(content=b"as sent", truncated=False)
+
+
+@pytest.mark.parametrize("encoding", ["identity, gzip", "gzip, aws-chunked"])
+@pytest.mark.asyncio
+async def test_capped_body_counts_only_codings(encoding: str) -> None:
+    response = httpx.Response(
+        200, headers={"Content-Encoding": encoding}, stream=OneChunkByteStream(gzip.compress(b"decoded body"))
+    )
+
+    body = await read_capped_decoded_body(response, deadline=NetworkDeadline(1))
+
+    assert body == CappedBody(content=b"decoded body", truncated=False)
+
+
+@pytest.mark.asyncio
+async def test_capped_body_holds_the_limit_for_a_name_that_is_no_coding() -> None:
+    response = httpx.Response(200, headers={"Content-Encoding": "aws-chunked"}, stream=OneChunkByteStream(b"abcdefghi"))
+
+    body = await read_capped_decoded_body(response, deadline=NetworkDeadline(1), max_bytes=8)
+
+    assert body == CappedBody(content=b"abcdefgh", truncated=True)
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime
@@ -32,11 +33,13 @@ from gateway.api.routes._pipeline import (
     SANDBOX_UNREACHABLE_DETAIL,
     _elapsed_ms,
     log_gateway_rejection,
+    throttle_early_rejection,
 )
 from gateway.core.config import COST_USD_HEADER, END_USER_BUDGET_HEADER, PRICING_SOURCE_HEADER, GatewayConfig
 from gateway.core.database import release_session
 from gateway.core.error_codes import PRICING_REQUIRED, error_code_of, error_headers, error_reason_of
 from gateway.core.metered_pricing import quantize_cost
+from gateway.core.run_to_completion import run_to_completion
 from gateway.exceptions import TenancyError
 from gateway.exceptions.api_keys_exceptions import KeyScopeMissingError
 from gateway.exceptions.budget_exceptions import EndUserBudgetWithoutEndUserError
@@ -63,14 +66,16 @@ from gateway.services.api_keys import names_end_user
 from gateway.services.budgets import (
     BudgetScopeRequest,
     BudgetService,
+    ReservationHandle,
     reconcile_reservation,
     refund_reservation,
     reserve_budget,
 )
-from gateway.services.code_execution import ContainerLease
+from gateway.services.code_execution import ContainerLease, SandboxContainerRegistry
 from gateway.services.files import FileScope
 from gateway.services.inference import DeploymentCharge, admit_deployment_paid, describe_port_error
 from gateway.services.log_writer import LogWriter
+from gateway.services.pricing import ToolRate
 from gateway.services.pricing_service import resolve_tool_rate
 from gateway.services.sandbox_backend import (
     CODE_EXECUTION_TOOL_NAME,
@@ -81,6 +86,7 @@ from gateway.services.sandbox_backend import (
 from gateway.services.tools import (
     CONTAINER_GONE_DETAIL_TEMPLATE,
     SANDBOX_KEY_ENV,
+    AdmittedCodeExecution,
     Tool,
     declare_code_execution,
     sandbox_api_key,
@@ -170,7 +176,31 @@ async def execute_code(
     elif raw_request.headers.get(END_USER_BUDGET_HEADER):
         raise EndUserBudgetWithoutEndUserError()
     else:
-        user_id = resolve_passthrough_user_id(auth_result, request.user, reject_mismatch=config.reject_user_mismatch)
+        try:
+            user_id = resolve_passthrough_user_id(
+                auth_result, request.user, reject_mismatch=config.reject_user_mismatch
+            )
+        except HTTPException as exc:
+            if (
+                exc.status_code == status.HTTP_403_FORBIDDEN
+                and api_key is not None
+                and not await throttle_early_rejection(raw_request, str(api_key.user_id))
+            ):
+                await log_gateway_rejection(
+                    db=db,
+                    log_writer=log_writer,
+                    api_key_id=api_key_id,
+                    user_id=api_key.user_id,
+                    model=CODE_EXECUTION_TOOL_NAME,
+                    provider=GATEWAY_TOOL_PRICING_PROVIDER,
+                    endpoint=CODE_EXECUTE_ENDPOINT,
+                    detail=str(exc.detail),
+                    status_code=exc.status_code,
+                    started_at=started_at,
+                    request_id=request_id,
+                    error_code=error_code_of(exc.headers),
+                )
+            raise
         rate_limit_info = await check_rate_limit(raw_request, user_id)
 
     async def refuse(detail: str, status_code: int, headers: dict[str, str] | None = None) -> HTTPException:
@@ -228,112 +258,14 @@ async def execute_code(
             taken = {existing.filename for existing in file_bridge.inputs}
             file_bridge.inputs.append(staged.named_for_sandbox(taken))
 
-    try:
-        declared = await declare_code_execution(
-            _DECLARATION,
-            container_id=request.container,
-            code_execution_header=None,
-            config=config,
-            resolve_policy=lambda: policies.for_request(workspace_id),
-            container_registry=build_sandbox_container_registry(
-                config=config,
-                uow=uow,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                port=port,
-                may_read_stored_files=may_read_files(api_key),
-            ),
-        )
-        admitted = await declared.admit(claimed=False, beside_sandbox=False, environment=request.environment)
-    except TenancyError as exc:
-        headers = exc.headers if isinstance(exc, KeyScopeMissingError) else None
-        raise await refuse(exc.message, exc.status_code, headers) from exc
-
-    claimed = admitted.container_lease
-    containers = admitted.containers
-
-    async def give_back_claim() -> None:
-        if claimed is None or containers is None:
-            return
-        try:
-            await containers.release(claimed)
-        except Exception as exc:  # noqa: BLE001 - the claim expires on its own either way
-            # The class name, not the traceback: the sandbox's own text can carry the request.
-            logger.warning("could not release container claim %s (%s)", claimed.container_id, type(exc).__name__)
-
-    try:
-        organization_id = await organization_for_key_id(db, api_key_id)
-        rate = await resolve_tool_rate(
-            db, code_execution_rate_keys(admitted.session_image), deployment_paid=True, organization_id=organization_id
-        )
-        unit_rate = rate.unit_rate if rate is not None else Decimal(0)
-        rate_limit_grant = await admit_rate_limit_rules(
-            raw_request,
-            key_id=api_key_id,
-            user_id=user_id,
-            estimated_tokens=0,
-            budget_limits=None
-            if budget_exempt
-            else await budget_service.minute_limits(user_id, strategy=config.budget_strategy),
-        )
-        if rate_limit_grant is not None:
-            await rate_limit_grant.admit_model(GATEWAY_TOOL_PRICING_PROVIDER, CODE_EXECUTION_TOOL_NAME)
-        reservation = await reserve_budget(
-            db,
-            user_id,
-            unit_rate,
-            # Not a model: model only drives reserve_budget's free-model shortcut.
-            model=None,
-            strategy=config.budget_strategy,
-            counts_toward_budget=not budget_exempt,
-            scope=BudgetScopeRequest(api_key=api_key),
-        )
-    except BaseException:
-        await give_back_claim()
-        raise
-
-    async def refused_after_reservation(
-        detail: str, status_code: int, headers: dict[str, str] | None = None
-    ) -> HTTPException:
-        await refund_reservation(db, reservation)
-        await give_back_claim()
-        return await refuse(detail, status_code, headers)
-
-    if rate is None and config.require_pricing and not budget_exempt:
-        raise await refused_after_reservation(
-            unpriced_tool_detail(CODE_EXECUTION_TOOL_NAME),
-            status.HTTP_402_PAYMENT_REQUIRED,
-            error_headers(PRICING_REQUIRED),
-        )
+    claimed: ContainerLease | None = None
+    containers: SandboxContainerRegistry | None = None
+    reservation: ReservationHandle | None = None
+    rate: ToolRate | None = None
     funding: DeploymentCharge | None = None
-    try:
-        funding = await admit_deployment_paid(
-            billing,
-            deployment_paid=True,
-            billed=None,
-            organization_id=organization_id,
-            api_key_id=api_key_id,
-            user_id=user_id,
-            request_id=request_id,
-            tools=frozenset({_PRICING_KEY}),
-        )
-    except InsufficientFundsError as exc:
-        raise await refused_after_reservation(
-            unfunded_tool_detail([Tool.CODE_EXECUTION], exc.public_message, declared=False),
-            status.HTTP_402_PAYMENT_REQUIRED,
-            exc.refusal_headers(),
-        ) from exc
-    except Exception as exc:
-        logger.error(
-            "BillingPort failed to admit a direct code execution: organization=%s request_id=%s: %s",
-            organization_id,
-            request_id,
-            describe_port_error(exc),
-        )
-        await release_session(db)
-        raise await refused_after_reservation(
-            FUNDS_CHECK_UNAVAILABLE_DETAIL, status.HTTP_503_SERVICE_UNAVAILABLE
-        ) from exc
+    backend: SandboxBackend | None = None
+    unit_rate = Decimal(0)
+    closed = False
 
     def usage_row(**outcome: Any) -> UsageLog:
         return UsageLog(
@@ -352,85 +284,264 @@ async def execute_code(
             **outcome,
         )
 
-    track_request(
-        raw_request,
-        endpoint=CODE_EXECUTE_ENDPOINT,
-        model=CODE_EXECUTION_TOOL_NAME,
-        provider=GATEWAY_TOOL_PRICING_PROVIDER,
-        user_id=user_id,
-        api_key_id=api_key_id,
-    )
-    if not await release_session(db) and funding is not None:
-        logger.error("Could not commit a deployment-paid code execution admission: request_id=%s", request_id)
-        raise await refused_after_reservation(FUNDS_CHECK_UNAVAILABLE_DETAIL, status.HTTP_503_SERVICE_UNAVAILABLE)
+    async def give_back_claim() -> None:
+        if claimed is None or containers is None:
+            return
+        try:
+            await containers.release(claimed)
+        except Exception as exc:  # noqa: BLE001 - the claim expires on its own either way
+            # The class name, not the traceback: the sandbox's own text can carry the request.
+            logger.warning("could not release container claim %s (%s)", claimed.container_id, type(exc).__name__)
 
-    backend = SandboxBackend(
-        port=port,
-        timeout_s=min(
-            DEFAULT_EXEC_TIMEOUT_S,
-            float(admitted.exec_timeout_s or DEFAULT_EXEC_TIMEOUT_S),
-            float(request.timeout_seconds or DEFAULT_EXEC_TIMEOUT_S),
-        ),
-        image=admitted.session_image,
-        allowed_tools=admitted.allowed_tools,
-        files=file_bridge,
-        container=claimed,
-        containers=containers,
-    )
+    async def settle_charge(cost: Decimal) -> None:
+        assert reservation is not None
+        if funding is not None:
+            await funding.settle(
+                cost,
+                tools={_PRICING_KEY: ToolUse(calls=1, amount=cost)},
+                model=CODE_EXECUTION_TOOL_NAME,
+                description=_PRICING_KEY,
+                expects_cost=False,
+                savepoint=db.begin_nested,
+                key=request_id,
+            )
+        await reconcile_reservation(db, reservation, cost)
+
+    async def write_and_settle() -> None:
+        cost = quantize_cost(unit_rate)
+        await log_writer.put(
+            usage_row(
+                status="success",
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                cost=cost,
+                billing_meters=_tool_meters(billed=1, errors=0, unit_rate=unit_rate if rate is not None else None),
+            )
+        )
+        try:
+            await settle_charge(cost)
+        except Exception as exc:
+            # The command ran, so it is settled again rather than given back; a commit that landed
+            # before raising makes the second land nothing.
+            logger.error(
+                "Settling a direct code execution failed (%s); settling it again: request_id=%s",
+                describe_port_error(exc),
+                request_id,
+            )
+            await uow.abandon()
+            await settle_charge(cost)
+
+    async def charge_run() -> None:
+        """A run whose charge cannot be saved gives its hold back."""
+        try:
+            await write_and_settle()
+        except BaseException:
+            await uow.abandon()
+            assert reservation is not None
+            await refund_reservation(db, reservation)
+            raise
+
+    async def close_out(failure: BaseException | None) -> None:
+        """Charges a cancelled run whose command finished and gives back the hold of any other, once."""
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        if failure is not None and not isinstance(failure, HTTPException):
+            await uow.abandon()
+        try:
+            # A caller answered with an error gets no result, so only a cancelled run is charged.
+            if backend is not None and backend.ran and isinstance(failure, asyncio.CancelledError):
+                await charge_run()
+            elif reservation is not None:
+                try:
+                    if isinstance(failure, SandboxNotReachableError):
+                        await log_writer.put(
+                            usage_row(
+                                status="error",
+                                error_message=type(failure).__name__,
+                                status_code=_sandbox_failure(failure, claimed).status_code,
+                                billing_meters=_tool_meters(billed=0, errors=1),
+                            )
+                        )
+                finally:
+                    await refund_reservation(db, reservation)
+        except BaseException:
+            # A failed statement leaves the session unusable for the claim's release.
+            await uow.abandon()
+            raise
+        finally:
+            if isinstance(failure, SandboxSessionGoneError) and claimed is not None and containers is not None:
+                try:
+                    await containers.forget(claimed.container_id)
+                except Exception as drop_error:  # noqa: BLE001 - the next resume refuses it anyway
+                    # The class name, not the traceback: the sandbox's own text can carry the request.
+                    logger.warning(
+                        "could not drop gone container %s (%s)", claimed.container_id, type(drop_error).__name__
+                    )
+            else:
+                # A session that never opened never reached the backend's exit, which is what gives a claim back.
+                await give_back_claim()
+
+    async def refused_after_reservation(
+        detail: str, status_code: int, headers: dict[str, str] | None = None
+    ) -> HTTPException:
+        await run_to_completion(close_out(None))
+        return await refuse(detail, status_code, headers)
+
     try:
+        try:
+            declared = await declare_code_execution(
+                _DECLARATION,
+                container_id=request.container,
+                code_execution_header=None,
+                config=config,
+                resolve_policy=lambda: policies.for_request(workspace_id),
+                container_registry=build_sandbox_container_registry(
+                    config=config,
+                    uow=uow,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    port=port,
+                    may_read_stored_files=may_read_files(api_key),
+                ),
+            )
+
+            async def claim() -> AdmittedCodeExecution:
+                nonlocal claimed, containers
+                admitted = await declared.admit(claimed=False, beside_sandbox=False, environment=request.environment)
+                claimed, containers = admitted.container_lease, admitted.containers
+                return admitted
+
+            # Runs whole, so a cancellation cannot lose the claim it took.
+            admitted = await run_to_completion(claim())
+        except TenancyError as exc:
+            headers = exc.headers if isinstance(exc, KeyScopeMissingError) else None
+            raise await refuse(exc.message, exc.status_code, headers) from exc
+
+        organization_id = await organization_for_key_id(db, api_key_id)
+        rate = await resolve_tool_rate(
+            db, code_execution_rate_keys(admitted.session_image), deployment_paid=True, organization_id=organization_id
+        )
+        unit_rate = rate.unit_rate if rate is not None else unit_rate
+        rate_limit_grant = await admit_rate_limit_rules(
+            raw_request,
+            key_id=api_key_id,
+            user_id=user_id,
+            estimated_tokens=0,
+            budget_limits=None
+            if budget_exempt
+            else await budget_service.minute_limits(user_id, strategy=config.budget_strategy),
+        )
+        if rate_limit_grant is not None:
+            await rate_limit_grant.admit_model(GATEWAY_TOOL_PRICING_PROVIDER, CODE_EXECUTION_TOOL_NAME)
+
+        async def reserve() -> None:
+            nonlocal reservation
+            reservation = await reserve_budget(
+                db,
+                user_id,
+                unit_rate,
+                # Not a model: model only drives reserve_budget's free-model shortcut.
+                model=None,
+                strategy=config.budget_strategy,
+                counts_toward_budget=not budget_exempt,
+                scope=BudgetScopeRequest(api_key=api_key),
+            )
+
+        try:
+            await run_to_completion(reserve())
+        except HTTPException as exc:
+            # An unknown user's 404 cannot satisfy usage_logs.user_id's foreign key.
+            if exc.status_code != status.HTTP_404_NOT_FOUND:
+                await refuse(str(exc.detail), exc.status_code, dict(exc.headers) if exc.headers else None)
+            raise
+
+        if rate is None and config.require_pricing and not budget_exempt:
+            raise await refused_after_reservation(
+                unpriced_tool_detail(CODE_EXECUTION_TOOL_NAME),
+                status.HTTP_402_PAYMENT_REQUIRED,
+                error_headers(PRICING_REQUIRED),
+            )
+        try:
+            funding = await admit_deployment_paid(
+                billing,
+                deployment_paid=True,
+                billed=None,
+                organization_id=organization_id,
+                api_key_id=api_key_id,
+                user_id=user_id,
+                request_id=request_id,
+                tools=frozenset({_PRICING_KEY}),
+            )
+        except InsufficientFundsError as exc:
+            raise await refused_after_reservation(
+                unfunded_tool_detail([Tool.CODE_EXECUTION], exc.public_message, declared=False),
+                status.HTTP_402_PAYMENT_REQUIRED,
+                exc.refusal_headers(),
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "BillingPort failed to admit a direct code execution: organization=%s request_id=%s: %s",
+                organization_id,
+                request_id,
+                describe_port_error(exc),
+            )
+            await release_session(db)
+            raise await refused_after_reservation(
+                FUNDS_CHECK_UNAVAILABLE_DETAIL, status.HTTP_503_SERVICE_UNAVAILABLE
+            ) from exc
+
+        track_request(
+            raw_request,
+            endpoint=CODE_EXECUTE_ENDPOINT,
+            model=CODE_EXECUTION_TOOL_NAME,
+            provider=GATEWAY_TOOL_PRICING_PROVIDER,
+            user_id=user_id,
+            api_key_id=api_key_id,
+        )
+        if not await release_session(db) and funding is not None:
+            logger.error("Could not commit a deployment-paid code execution admission: request_id=%s", request_id)
+            raise await refused_after_reservation(FUNDS_CHECK_UNAVAILABLE_DETAIL, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        backend = SandboxBackend(
+            port=port,
+            timeout_s=min(
+                DEFAULT_EXEC_TIMEOUT_S,
+                float(admitted.exec_timeout_s or DEFAULT_EXEC_TIMEOUT_S),
+                float(request.timeout_seconds or DEFAULT_EXEC_TIMEOUT_S),
+            ),
+            image=admitted.session_image,
+            allowed_tools=admitted.allowed_tools,
+            files=file_bridge,
+            container=claimed,
+            containers=containers,
+        )
         async with backend:
             await backend.call_tool(CODE_EXECUTION_TOOL_NAME, {"language": _LANGUAGE, "code": request.code})
             execution = backend.take_executions()[-1]
-    except SandboxNotReachableError as exc:
-        error = _sandbox_failure(exc, claimed)
-        await log_writer.put(
-            usage_row(
-                status="error",
-                error_message=type(exc).__name__,
-                status_code=error.status_code,
-                billing_meters=_tool_meters(billed=0, errors=1),
+
+        assert execution.result is not None
+        closed = True
+        # The command has run, so a cancellation waits for its row and charge.
+        await run_to_completion(charge_run())
+    except BaseException as exc:
+        try:
+            await run_to_completion(close_out(exc))
+        except Exception as cleanup:
+            # What ended the run is raised, not the failure to clean up after it.
+            logger.error(
+                "Could not settle a failed direct code execution: request_id=%s: %s",
+                request_id,
+                describe_port_error(cleanup),
             )
-        )
-        await refund_reservation(db, reservation)
-        if isinstance(exc, SandboxSessionGoneError) and claimed is not None and containers is not None:
-            try:
-                await containers.forget(claimed.container_id)
-            except Exception as drop_error:  # noqa: BLE001 - the next resume refuses it anyway
-                # The class name, not the traceback: the sandbox's own text can carry the request.
-                logger.warning("could not drop gone container %s (%s)", claimed.container_id, type(drop_error).__name__)
-        else:
-            # A session that never opened never reached the backend's exit, which is what gives a claim back.
-            await give_back_claim()
-        logger.error("Direct code execution failed on %s: %s", port.label, logged_exception_text(exc))
-        raise error from exc
-    except BaseException:
-        await refund_reservation(db, reservation)
-        await give_back_claim()
+        if isinstance(exc, SandboxNotReachableError):
+            logger.error("Direct code execution failed on %s: %s", port.label, logged_exception_text(exc))
+            raise _sandbox_failure(exc, claimed) from exc
         raise
 
-    assert execution.result is not None
     cost = quantize_cost(unit_rate)
-    await log_writer.put(
-        usage_row(
-            status="success",
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            cost=cost,
-            billing_meters=_tool_meters(billed=1, errors=0, unit_rate=unit_rate if rate is not None else None),
-        )
-    )
-    if funding is not None:
-        await funding.settle(
-            cost,
-            tools={_PRICING_KEY: ToolUse(calls=1, amount=cost)},
-            model=CODE_EXECUTION_TOOL_NAME,
-            description=_PRICING_KEY,
-            expects_cost=False,
-            savepoint=db.begin_nested,
-        )
-    await reconcile_reservation(db, reservation, cost)
-
     if rate is not None:
         response.headers[COST_USD_HEADER] = f"{cost:.6f}"
         response.headers[PRICING_SOURCE_HEADER] = rate.source

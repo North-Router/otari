@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, FastAPI
 from gateway.api.deps import require_capability
 from gateway.api.routes import (
     admin,
+    admin_keys,
     admin_organizations,
     admin_usage,
     agent_recommenders,
@@ -148,6 +149,8 @@ _CORE_ROUTERS: tuple[APIRouter, ...] = (
     admin_usage.router,
     # Deployment-wide organization list, behind the same operator gate as /admin.
     admin_organizations.router,
+    # Deployment-wide key list, behind the same operator gate as /admin.
+    admin_keys.router,
     auth_session.router,
     auth_password.router,
     auth_account.router,

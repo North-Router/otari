@@ -87,6 +87,13 @@ class GatewaySettings(BaseModel):
     model_discovery: bool
     default_pricing: bool
     require_pricing: bool
+    open_signup: bool = Field(
+        description=(
+            "Whether an unknown address may register with its own organization. Runtime-settable "
+            "through this endpoint (the signup kill switch); echoed here so the write and the read "
+            "agree without consulting the public bootstrap."
+        )
+    )
     master_key_source: Literal["configured", "generated"] = Field(
         description="Whether the dashboard master key is configured at startup or generated and stored by Otari."
     )
@@ -122,6 +129,9 @@ class UpdateSettingsRequest(BaseModel):
     model_discovery_negative_ttl_seconds: float | None = Field(default=None, ge=0)
     pricing_refresh: Literal["manual", "review", "auto"] | None = None
     public_catalog: bool | None = None
+    # The signup kill switch: false refuses a stranger's registration at once (invited addresses
+    # still claim); true reopens it. Persisted, so a restart does not silently reopen signup.
+    open_signup: bool | None = None
     stream_missing_usage_policy: Literal["estimate", "fail", "allow_free"] | None = None
     vision_strategy: Literal["describe", "ocr", "off"] | None = None
     # Nullable via model_fields_set: an explicit null clears the describe model, an omitted field is
@@ -168,7 +178,7 @@ def _scalar_type_name(annotation: Any) -> Literal["bool", "int", "float", "str",
 
 # URL fields may embed credentials, so any secret is masked and never echoed to the API response or
 # browser cache, even for the master key.
-_REDACTED_URL_FIELDS = frozenset({"database_url", "sandbox_url", "guardrails_url"})
+_REDACTED_URL_FIELDS = frozenset({"database_url", "sandbox_url", "guardrails_url", "web_search_url"})
 
 
 def _field_value(config: GatewayConfig, name: str) -> bool | int | float | str | list[str] | None:
@@ -211,6 +221,7 @@ def _current_settings(config: GatewayConfig) -> GatewaySettings:
         model_discovery=config.model_discovery,
         default_pricing=config.default_pricing,
         require_pricing=config.require_pricing,
+        open_signup=config.open_signup,
         master_key_source="configured" if config.master_key is not None else "generated",
         secret_key_configured=secret_box_configured(),
         config=_config_fields(config),

@@ -49,6 +49,7 @@ from gateway.container import build_container
 from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig
 from gateway.db import get_db
 from gateway.main import create_app, install_rate_limits
+from gateway.metrics import REGISTRY
 from gateway.models.tenancy import DashboardSession, OrganizationMemberRole
 from gateway.models.tenancy import User as TenancyUser
 from gateway.rate_limit import RateLimiter
@@ -105,7 +106,10 @@ def alembic_config(database_url: str) -> Config:
 class _ResetPlan:
     """What it takes to put a migrated database back the way the migrations left it."""
 
-    truncate: str
+    all_tables: str
+    superuser: bool
+    used_tables: str
+    used_sequences: str
     seeds: tuple[tuple[str, tuple[dict[str, Any], ...]], ...]
 
 
@@ -160,7 +164,17 @@ def _build_reset_plan(database_url: str) -> _ResetPlan:
 
         for table in seeded:
             place(table)
-    return _ResetPlan(truncate=", ".join(f'"{table}"' for table in tables), seeds=tuple(ordered))
+        sequences = conn.execute(text("SELECT relname FROM pg_class WHERE relkind = 'S'")).scalars().all()
+        superuser = conn.execute(text("SELECT current_setting('is_superuser')")).scalar_one() == "on"
+    return _ResetPlan(
+        all_tables=", ".join(f'"{table}"' for table in tables),
+        superuser=superuser,
+        used_tables=" UNION ALL ".join(f"SELECT '{table}' WHERE EXISTS (SELECT FROM \"{table}\")" for table in tables),
+        used_sequences=" UNION ALL ".join(
+            f"SELECT '{sequence}' FROM \"{sequence}\" WHERE is_called" for sequence in sequences
+        ),
+        seeds=tuple(ordered),
+    )
 
 
 def _run_alembic_migrations(database_url: str) -> None:
@@ -183,15 +197,23 @@ def _run_alembic_migrations(database_url: str) -> None:
 
 
 def reset_database(database_url: str) -> None:
-    """Empty every table and put the migration-seeded rows back.
+    """Empty every table a test used and put the migration-seeded rows back.
 
-    ``CASCADE`` frees TRUNCATE from foreign-key order and ``RESTART IDENTITY``
-    puts the sequences back where a freshly built schema would have them, so a
-    test cannot tell this from a database created a moment ago.
+    The ``replica`` role skips the foreign-key triggers, so the deletes need no order. Only a
+    superuser can take it; any other role truncates every table, which is slower.
     """
     plan = _RESET_PLANS[database_url]
     with _reset_engine(database_url).begin() as conn:
-        conn.execute(text(f"TRUNCATE {plan.truncate} RESTART IDENTITY CASCADE"))
+        if plan.superuser:
+            # Waits for a transaction the last test left open, whose rows are not visible until it ends.
+            conn.execute(text(f"LOCK TABLE {plan.all_tables} IN ACCESS EXCLUSIVE MODE"))
+            conn.execute(text("SET LOCAL session_replication_role = replica"))
+            for table in conn.execute(text(plan.used_tables)).scalars().all():
+                conn.execute(text(f'DELETE FROM "{table}"'))
+            for sequence in conn.execute(text(plan.used_sequences)).scalars().all():
+                conn.execute(text(f'ALTER SEQUENCE "{sequence}" RESTART'))
+        else:
+            conn.execute(text(f"TRUNCATE {plan.all_tables} RESTART IDENTITY CASCADE"))
         for table, rows in plan.seeds:
             columns = list(rows[0])
             column_list = ", ".join(f'"{column}"' for column in columns)
@@ -285,6 +307,32 @@ def clean_database(postgres_url: str) -> None:
     """
     _run_alembic_migrations(postgres_url)
     reset_database(postgres_url)
+
+
+def _trace_span_counts() -> dict[str, float]:
+    return {
+        f"{sample.name}{sample.labels}": sample.value
+        for metric in REGISTRY.collect()
+        if metric.name.startswith("gateway_trace_")
+        for sample in metric.samples
+        if not sample.name.endswith(("_created", "_bucket", "_sum"))
+    }
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call() -> Generator[None]:
+    """Say what became of the spans a test recorded, which pytest shows only where it failed.
+
+    The writer drops a timed-out batch without a log line, so a test that finds no span cannot tell a drop from a
+    late write. Read as the test body ends, before the client's shutdown flushes or drops what is still waiting.
+    """
+    before = _trace_span_counts()
+    try:
+        yield
+    finally:
+        for name, value in _trace_span_counts().items():
+            if value != before.get(name, 0):
+                print(f"{name}: {value - before.get(name, 0):+g}")
 
 
 @pytest.fixture

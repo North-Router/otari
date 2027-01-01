@@ -124,6 +124,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Deployment Keys
+         * @description List this deployment's API keys, newest first, with the id as the tie-break.
+         *
+         *     Deployment-wide, so it is not the caller's organization's keys that
+         *     ``GET /api/v1/keys`` lists: without filters every key appears, including
+         *     one in an organization the caller does not belong to.
+         *     The filters combine, ``skip`` and ``limit`` page the result, and ``count``
+         *     is every key matching the filters, not the page size.
+         *     Refused with 404 to anyone who is not a deployment operator.
+         */
+        get: operations["admin-list_deployment_keys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/organizations": {
         parameters: {
             query?: never;
@@ -453,7 +480,7 @@ export interface paths {
          *     Target either an explicit selection (`ids`) or everything matching a filter
          *     (`by_filter: true` plus optional `user_id` / `api_key_id` / `name` / date
          *     range). A selection matching zero rows succeeds with `deleted: 0`.
-         *     Master-key only.
+         *     Deployment operator only: the master key or an operator's dashboard session.
          */
         delete: operations["agent-telemetry-delete_agent_telemetry_rows"];
         options?: never;
@@ -474,7 +501,8 @@ export interface paths {
          *
          *     The filter set mirrors the purge endpoint's, so this sizes exactly what a
          *     "delete all N matching" would remove. Behavioral and metric rows are counted
-         *     together: neither this nor the purge distinguishes them. Master-key only.
+         *     together: neither this nor the purge distinguishes them. Deployment operator only:
+         *     the master key, or an operator's dashboard session or read-only access token.
          */
         get: operations["agent-telemetry-count_agent_telemetry"];
         put?: never;
@@ -499,7 +527,8 @@ export interface paths {
          *     Mirrors `/api/v1/usage/series`: same window bounds and bucket-grid cap, the top
          *     groups as their own series with the remainder folded into a reconciling
          *     ``other``, and sparse points (populated cells only). Counts rows, not spend,
-         *     so it charts telemetry volume rather than cost. Master-key only.
+         *     so it charts telemetry volume rather than cost. Deployment operator only:
+         *     the master key, or an operator's dashboard session or read-only access token.
          */
         get: operations["agent-telemetry-agent_telemetry_series"];
         put?: never;
@@ -541,7 +570,8 @@ export interface paths {
          *     Outcome metrics are stored exactly as the agent reported them, so a
          *     cumulative counter is converted to a window increment here, at read time,
          *     diffed per series generation: a re-exported total adds nothing, and a counter
-         *     reset never reads as negative work. Master-key only.
+         *     reset never reads as negative work. Deployment operator only:
+         *     the master key, or an operator's dashboard session or read-only access token.
          */
         get: operations["agent-telemetry-agent_telemetry_summary"];
         put?: never;
@@ -621,9 +651,10 @@ export interface paths {
          *     its count.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["audio-create_speech"];
         delete?: never;
@@ -646,9 +677,10 @@ export interface paths {
          * @description OpenAI-compatible audio transcription endpoint.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["audio-create_transcription"];
         delete?: never;
@@ -946,8 +978,7 @@ export interface paths {
          * Confirm Reset
          * @description Complete a password reset, or choose a first password. Single-use: the token stops working after this.
          *
-         *     Not throttled with the address-bearing routes, for the reason the
-         *     verification route gives: the token is the proof.
+         *     Not throttled with the address-bearing routes: the token is the proof.
          *
          *     A reset of an account that could already sign in mails its owner a notice of
          *     the change, with its time and the IP address it came from, and says so when
@@ -1192,8 +1223,8 @@ export interface paths {
          * @description Exchange an authorization code and set the HttpOnly session cookie.
          *
          *     The session is bound to the identity the organization's connection resolves to. A refusal is
-         *     counted as a failed sign-in, and a sign-in that creates the account, or is the first way in to
-         *     one, is reported to ``GrowthSignalPort`` once it has committed.
+         *     counted as a failed sign-in. A successful sign-in is reported to ``GrowthSignalPort`` once it has
+         *     committed, and so is one that creates the account or is the first way in to one.
          *
          *     **Maintenance mode freezes this.** A frozen deployment makes no outbound call and spends
          *     nobody's authorization code.
@@ -1270,7 +1301,9 @@ export interface paths {
          *     One refusal for a link that is unknown, expired or spent and for a password
          *     that does not match, and a refusal consumes nothing. Refusals are counted
          *     per client IP and answer 429 once over the limit, so a held link cannot be
-         *     used to guess its password; a verification that succeeds is never counted.
+         *     used to guess its password. An attempt counts while it is being answered,
+         *     so a burst from one address cannot all pass together, and one that succeeds
+         *     is given back.
          */
         post: operations["auth-verify_email_route"];
         delete?: never;
@@ -1565,9 +1598,9 @@ export interface paths {
          * @description Create a batch of LLM requests for asynchronous processing.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
          */
         post: operations["batches-create_batch"];
         delete?: never;
@@ -1651,9 +1684,6 @@ export interface paths {
          *     That is also why ``sign_in_methods`` is answered here rather than behind a
          *     credential, and it publishes nothing an unauthenticated caller could not
          *     already learn by trying both credentials against the sign-in endpoint.
-         *
-         *     The database read is two primary-key lookups: the ``tenancy_bootstrap_user_id``
-         *     marker, and the identity it names, to answer whether it holds a password.
          */
         get: operations["bootstrap-get_bootstrap"];
         put?: never;
@@ -1924,9 +1954,10 @@ export interface paths {
          *     Handles reasoning content from otari providers.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["chat-chat_completions"];
         delete?: never;
@@ -2028,7 +2059,8 @@ export interface paths {
          *     Authentication modes:
          *     - Master key: the ``user`` field is required and may name any existing user.
          *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
-         *       different user is rejected with 403 unless mismatch rejection is off.
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["decisions-create_decision"];
         delete?: never;
@@ -2051,9 +2083,10 @@ export interface paths {
          * @description OpenAI-compatible embeddings endpoint.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          *
          *     A priced response carries its cost on `usage` as `cost_usd` (a six-decimal
          *     USD string) and `pricing_source`, as a chat completion does; an unpriced one
@@ -3092,9 +3125,10 @@ export interface paths {
          * @description OpenAI-compatible image edit endpoint, taking ``multipart/form-data``.
          *
          *     Authentication modes:
-         *     - Master key: the ``user`` field is required and names an existing user.
-         *     - API key: usage and spend go to the key's own user. A ``user`` naming a
-         *       different user is refused with 403, or ignored when mismatch rejection is off.
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          *
          *     A priced response carries its cost on `usage` as `cost_usd` (a six-decimal
          *     USD string) and `pricing_source`, as a chat completion does; a provider that
@@ -3122,9 +3156,10 @@ export interface paths {
          * @description OpenAI-compatible image generation endpoint.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          *
          *     A priced response carries its cost on `usage` as `cost_usd` (a six-decimal
          *     USD string) and `pricing_source`, as a chat completion does; a provider that
@@ -3332,9 +3367,12 @@ export interface paths {
          * List Keys
          * @description List the API keys in the caller's organization.
          *
-         *     Requires master key authentication. An unset ``workspace_id`` lists every key
-         *     in that organization; naming a workspace in another one lists nothing rather
-         *     than refusing, so the filter reports no more than the unfiltered read does.
+         *     Deployment operator only: the master key, or an operator's dashboard
+         *     session or read-only access token.
+         *
+         *     An unset ``workspace_id`` lists every key in that organization; naming a
+         *     workspace in another one lists nothing rather than refusing, so the filter
+         *     reports no more than the unfiltered read does.
          */
         get: operations["keys-list_keys"];
         put?: never;
@@ -3342,7 +3380,7 @@ export interface paths {
          * Create Key
          * @description Create a new API key in the caller's organization.
          *
-         *     Requires master key authentication.
+         *     Deployment operator only: the master key or an operator's dashboard session.
          *
          *     If user_id is provided, the key will be associated with that user (creates user if it doesn't exist).
          *     If user_id is not provided, the key is associated with the shared "default" user, which is created
@@ -3375,7 +3413,8 @@ export interface paths {
          * Get Key
          * @description Get details of a specific API key in the caller's organization.
          *
-         *     Requires master key authentication.
+         *     Deployment operator only: the master key, or an operator's dashboard
+         *     session or read-only access token.
          */
         get: operations["keys-get_key"];
         put?: never;
@@ -3384,7 +3423,7 @@ export interface paths {
          * Delete Key
          * @description Delete (revoke) an API key in the caller's organization.
          *
-         *     Requires master key authentication.
+         *     Deployment operator only: the master key or an operator's dashboard session.
          */
         delete: operations["keys-delete_key"];
         options?: never;
@@ -3393,7 +3432,9 @@ export interface paths {
          * Update Key
          * @description Update an API key in the caller's organization.
          *
-         *     Requires master key authentication. Where the deployment sets
+         *     Deployment operator only: the master key or an operator's dashboard session.
+         *
+         *     Where the deployment sets
          *     ``max_api_key_lifetime_days``, an ``expires_at`` later than the key's creation plus that
          *     many days, and later than the expiry it holds, is refused with 400, as is clearing an
          *     expiry the key has. A key with no expiry may be given one at most that many days from now.
@@ -3560,7 +3601,7 @@ export interface paths {
          * Rotate Key
          * @description Rotate an API key's secret in place, within the caller's organization.
          *
-         *     Requires master key authentication.
+         *     Deployment operator only: the master key or an operator's dashboard session.
          *
          *     Generates a new secret for the same key row (id, user, name, expiry, and
          *     metadata are preserved) and returns the new raw key once, using the same
@@ -4003,9 +4044,10 @@ export interface paths {
          * @description OpenAI-compatible moderations endpoint.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["moderations-create_moderation"];
         delete?: never;
@@ -6224,12 +6266,11 @@ export interface paths {
          * Put Organization Sso Enforcement
          * @description Require, or stop requiring, sign-in through the caller's organization's own connection. Owners and admins only.
          *
-         *     Requiring sign-in is refused with 404 when the organization has not configured a connection yet,
-         *     and with 400 before anybody has signed in through the connection, when it names no owner who keeps
-         *     another way in and waives none, or when the account it names could not sign in while the
-         *     connection is unavailable. An account named at all must be one of the organization's own active
-         *     owners, whether or not sign-in is being required. Turning enforcement off has no other
-         *     precondition.
+         *     Requiring sign-in is refused with 404 when the organization has not configured a connection, with
+         *     409 while the connection is paused, and with 400 before anybody has signed in through it (unless
+         *     sign-in is already required), when no owner is named to keep another way in and that exception is
+         *     not waived, or when the named account is not one of the organization's active owners or has no way
+         *     to sign in without the connection. Turning enforcement off asks only that a named account exists.
          */
         put: operations["organization-sso-put_organization_sso_enforcement"];
         post?: never;
@@ -6352,6 +6393,55 @@ export interface paths {
          * @description List agent sessions, most recently active first unless ``sort`` says otherwise.
          */
         get: operations["organization-traces-list_traces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/me/traces/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity
+         * @description What the sessions of a window spent and used, by session, model and branch for each quarter of an hour.
+         *
+         *     ``end`` defaults to now and never passes it, ``start`` defaults to a day before ``end``, and the
+         *     window is at most the deployment's trace retention long. One that holds too much starts later, at
+         *     the ``start`` of the answer. The filters pick sessions as the list does, and each session comes
+         *     whole, with what ran before ``start`` or after ``end``. One that called no model is left out.
+         */
+        get: operations["organization-traces-trace_activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/organizations/me/traces/activity/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity Tools
+         * @description How often the sessions of a window ran each tool, for each quarter of an hour.
+         *
+         *     The window and the filters are those of `/activity`, but only what ran between ``start`` and
+         *     ``end`` is counted. A window that holds too much starts later, at the ``start`` of the answer. A tool
+         *     call that both the gateway and the agent stored counts once.
+         */
+        get: operations["organization-traces-trace_activity_tools"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7659,9 +7749,10 @@ export interface paths {
          *     usage does. ``meta`` is the provider's own billing report, unchanged.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
+         *     - Service key: a ``user`` other than the key's own names one of its end users.
          */
         post: operations["rerank-create_rerank"];
         delete?: never;
@@ -8735,6 +8826,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/traces/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity
+         * @description What the sessions of a window spent and used, by session, model and branch for each quarter of an hour.
+         *
+         *     ``end`` defaults to now and never passes it, ``start`` defaults to a day before ``end``, and the
+         *     window is at most the deployment's trace retention long. One that holds too much starts later, at
+         *     the ``start`` of the answer. The filters pick sessions as the list does, and each session comes
+         *     whole, with what ran before ``start`` or after ``end``. One that called no model is left out.
+         */
+        get: operations["traces-trace_activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/traces/activity/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trace Activity Tools
+         * @description How often the sessions of a window ran each tool, for each quarter of an hour.
+         *
+         *     The window and the filters are those of `/activity`, but only what ran between ``start`` and
+         *     ``end`` is counted. A window that holds too much starts later, at the ``start`` of the answer. A tool
+         *     call that both the gateway and the agent stored counts once.
+         */
+        get: operations["traces-trace_activity_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/traces/audit/break-glass": {
         parameters: {
             query?: never;
@@ -8954,7 +9094,8 @@ export interface paths {
          *     ``status`` / date range / ``priced``). Only imported rows
          *     (``counts_toward_budget = false``) are ever removed: enforced gateway rows and
          *     the spend ledger (``users.spend``) are untouched, so a delete can never desync a
-         *     budget. Master-key only.
+         *     budget. Deployment operator only: the master key or an operator's dashboard
+         *     session.
          */
         delete: operations["usage-delete_usage_rows"];
         options?: never;
@@ -9140,7 +9281,8 @@ export interface paths {
          *     from each row's own token counts at the supplied ``input`` / ``output`` /
          *     ``cache_read`` / ``cache_write`` per-1M rates (manual rates, not a recompute from
          *     configured pricing). Only imported rows (``counts_toward_budget = false``) are
-         *     touched, so ``users.spend`` is never affected. Master-key only.
+         *     touched, so ``users.spend`` is never affected. Deployment operator only: the
+         *     master key or an operator's dashboard session.
          */
         post: operations["usage-set_usage_price_rows"];
         delete?: never;
@@ -9301,6 +9443,101 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vector_stores/reindexes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Workspace Reindexes
+         * @description List the re-indexes of every vector store the key reaches, those that ended included.
+         *
+         *     ``filter=paused`` lists those that wait for somebody, each with why in ``error``.
+         */
+        get: operations["vector-stores-list_workspace_reindexes"];
+        put?: never;
+        /**
+         * Create Workspace Reindex
+         * @description Move every vector store the key reaches to another embedding model: the workspace's shared ones, and its user's
+         *     private ones.
+         *
+         *     Starts one re-index per store, as ``POST /vector_stores/{id}/reindexes`` does, all paid by this key. The start is
+         *     refused, and nothing begins, when the stores left to move do not fit the dollar and token limits that apply to the
+         *     key together. A store already on the model is left as it is, and so is one already being re-indexed, to this model
+         *     or another.
+         *
+         *     Calling again starts only what is left, so it is safe to repeat. With very many stores one call can end before all
+         *     are started: ``store_counts.to_move`` is then above zero, and the same call carries on. ``refusals`` says
+         *     why for each store that could not be started. When a call starts none and gives nothing but ``server_error``, retry
+         *     a few times, then stop. The answer has the first ``limit`` stores, newest first;
+         *     ``POST /vector_stores/reindexes/estimate`` gives the others, with ``after``.
+         */
+        post: operations["vector-stores-create_workspace_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/reindexes/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Estimate Workspace Reindex
+         * @description What moving every vector store the key reaches to this model would cost and take. Starts nothing and spends
+         *     nothing.
+         *
+         *     The totals are of the stores still to move, and ``data`` lists every store a page at a time, each with how it
+         *     stands. Asked again after a start, it says how many stores are on the model, moving, or still to move. The model is
+         *     checked for this key as at a start, budgets and balance aside, unless nothing is left to move and stores are on it
+         *     or moving to it.
+         */
+        post: operations["vector-stores-estimate_workspace_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/reindexes/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume Workspace Reindexes
+         * @description Carry on with every paused re-index of the stores the key reaches, whatever model each moves to.
+         *
+         *     Each is resumed as ``POST /vector_stores/{id}/reindexes/{reindex_id}/resume`` does, with the same options for all,
+         *     and this key pays from here on. The call is refused, and nothing resumes, when what they still have to embed does
+         *     not fit the dollar and token limits that apply to the key together. A re-index to a model the key may not use, or
+         *     that has no price where one is required, stays paused with the reason in ``data``, and the others go on.
+         *
+         *     Calling again resumes only what is paused then, so it is safe to repeat. With very many stores one call can end
+         *     before all are resumed: ``left`` is then above zero, and the same call carries on. Stop when ``left`` is zero or has
+         *     not fallen from one call to the next: some then pause again each time, and may cost each time. List them with
+         *     ``GET /vector_stores/reindexes?filter=paused`` and act on the ``error`` of each, for example by resuming that one
+         *     with ``skip_failed_files``.
+         */
+        post: operations["vector-stores-resume_workspace_reindexes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/vector_stores/{vector_store_id}": {
         parameters: {
             query?: never;
@@ -9316,7 +9553,8 @@ export interface paths {
         put?: never;
         /**
          * Modify Vector Store
-         * @description Change a vector store's name, metadata, expiry or visibility. Its embedding model cannot be changed (400).
+         * @description Change a vector store's name, metadata, expiry or visibility. Its embedding model is changed by
+         *     a re-index instead (400 here).
          *
          *     Only the store's creator may change ``visibility``; anyone else may not (403), and nothing is changed. Sending
          *     the visibility the store already has changes nothing and is accepted from anyone who reaches it. A shared store
@@ -9418,6 +9656,206 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Vector Store Reindexes
+         * @description List a vector store's re-indexes, those that ended included.
+         */
+        get: operations["vector-stores-list_vector_store_reindexes"];
+        put?: never;
+        /**
+         * Create Vector Store Reindex
+         * @description Move a vector store to another embedding model while it stays searchable.
+         *
+         *     Workers embed every file again into a second index, and the store changes to it once all are there. Until then
+         *     searches use the old one, and nothing about the store changes. Any key that may change the store may start this.
+         *     It needs ``files:read`` and ``inference:run`` too (403 otherwise): this key pays for the embedding calls, each
+         *     billed as its own. The start is refused when the whole re-index, at about four bytes per token, does not fit the
+         *     dollar and token limits that apply to the key. A limit on requests is only checked for one more request: the
+         *     re-index makes many, and pauses when they run out.
+         *
+         *     A store is re-indexed once at a time. Asking again for the model it is already moving to answers that re-index as
+         *     it is, its ``skip_failed_files`` included; asking for another answers 409. A file that cannot be brought over
+         *     pauses the re-index, unless ``skip_failed_files`` allows for it. The old index is kept for
+         *     ``vector_store_reindex_kept_index_days`` after the change.
+         */
+        post: operations["vector-stores-create_vector_store_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Estimate Vector Store Reindex
+         * @description What re-indexing a vector store to this model would cost and take. Starts nothing and spends nothing.
+         *
+         *     The model is checked for this key as at a start, budgets and balance aside, so the price of a re-index it
+         *     cannot afford is still answered. A model with no known price answers a null cost, where a deployment that requires
+         *     prices would refuse the start (402). For a re-index already under way with this model, answers what is left of it.
+         */
+        post: operations["vector-stores-estimate_vector_store_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Vector Store Reindex
+         * @description Retrieve a re-index: how far it is, and why it is paused or failed.
+         */
+        get: operations["vector-stores-get_vector_store_reindex"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Vector Store Reindex
+         * @description Stop a re-index. The store keeps the model and index it has, and a worker deletes the unfinished one.
+         *
+         *     One that was taking the store back leaves the index it was going back to, for as long as that is kept, with the
+         *     files added to it so far. What was embedded stays billed. Cancelling twice changes nothing.
+         */
+        post: operations["vector-stores-cancel_vector_store_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}/delete_old_index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete Vector Store Reindex Old Index
+         * @description Delete the index a completed re-index left, before its time. Answers without reaching the vector database.
+         *
+         *     A worker then drops the collection. A file still to be brought over from the old index, such as one that finished
+         *     ingesting while the store changed, fails in the store and can be attached again. While the store is re-indexed
+         *     again, the old index can still be needed, and this answers 409. Asking twice changes nothing.
+         */
+        post: operations["vector-stores-delete_vector_store_reindex_old_index"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Vector Store Reindex Files
+         * @description List the files of a re-index with how each fared, and for a failed one why.
+         *
+         *     ``filter=failed`` lists what a resume decides on: ``skipped`` tells the files already left out from the others.
+         */
+        get: operations["vector-stores-list_vector_store_reindex_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume Vector Store Reindex
+         * @description Carry on with a paused re-index. Files already brought over are not embedded again.
+         *
+         *     This key pays from here on, whoever started the re-index, and is checked as at the start, for the files still
+         *     left; with nothing left to embed, its budgets are not. Files that failed are tried again, or left out with
+         *     ``skip_failed_files``: the store then changes without them, and each shows as failed in it until it is attached
+         *     again. Files skipped by an earlier resume stay skipped, unless ``retry_skipped_files`` brings them back.
+         */
+        post: operations["vector-stores-resume_vector_store_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vector_stores/{vector_store_id}/reindexes/{reindex_id}/roll_back": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll Back Vector Store Reindex
+         * @description Take the store back to the model and index it had before a completed re-index, while that index is kept.
+         *
+         *     Answers a new re-index whose ``rolls_back`` is this one, to follow, resume or cancel as any other. Files added
+         *     since are embedded with the earlier model first, paid by the calling key; with none, the store changes at a
+         *     worker's next step. Files the re-index had left out are searchable again without being ingested again. The index
+         *     the store leaves is kept as long as the other was, so this can be rolled back too. Asking twice answers the same
+         *     re-index.
+         */
+        post: operations["vector-stores-roll_back_vector_store_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/vector_stores/{vector_store_id}/search": {
         parameters: {
             query?: never;
@@ -9481,9 +9919,9 @@ export interface paths {
          *     job already completed, billed, and ready for its content.
          *
          *     Authentication modes:
-         *     - Master key + user field: Use specified user (must exist)
-         *     - API key + user field: Use specified user (must exist)
-         *     - API key without user field: Use the shared "default" user
+         *     - Master key: the ``user`` field is required and may name any existing user.
+         *     - API key: usage and spend bind to the key's own user; a ``user`` naming a
+         *       different user is rejected with 403, or ignored when ``reject_user_mismatch`` is off.
          *     - Service key: a ``user`` field names one of the key owner's end users,
          *       created on first use on the budget ``Otari-End-User-Budget`` names (or
          *       the key's default), and the job is reserved against that end user's budget.
@@ -10807,7 +11245,8 @@ export interface paths {
          * @description Connect the workspace's vector database, or replace the connection. Workspace owners and admins only.
          *
          *     ``api_base`` must reach public addresses only. A connection that vector stores use cannot move to another
-         *     database; only its key and defaults can change.
+         *     database; only its key, its CA certificate and defaults can change. The password in a PostgreSQL ``api_base`` is
+         *     taken out of it and kept as ``api_key`` is.
          */
         put: operations["vector-stores-put_vector_database_connection"];
         post?: never;
@@ -11349,13 +11788,10 @@ export interface components {
          *
          *     ``attribution_user_id`` is the addition the platform has no counterpart for.
          *     Keys, budgets, and usage attach to the gateway's string-keyed ``users`` row,
-         *     not to this UUID identity, so this carries the ``user_id`` a caller passes to
-         *     when minting a key for this member. It is null when no usable row
-         *     exists (nobody minted one, or it was soft-deleted through
-         *     soft-deleted), which is the signal not to offer this member as a key
-         *     owner: key creation would refuse. How the two ids converge is the open
-         *     question in otari-ai#1727; this field is the join until it is answered, and
-         *     is what lets either answer land without the dashboard changing.
+         *     not to this UUID identity, so this carries the ``user_id`` a caller passes when
+         *     minting a key for this member. It is null when no usable row
+         *     exists (nobody minted one, or it was soft-deleted), which is the signal not to
+         *     offer this member as a key owner: key creation would refuse.
          */
         ActiveOrganizationMemberPublic: {
             attribution?: components["schemas"]["MemberAttributionPublic"] | null;
@@ -11425,6 +11861,150 @@ export interface components {
         ActiveOrganizationUpdateRequest: {
             /** Name */
             name: string;
+        };
+        /** ActivityModelPublic */
+        ActivityModelPublic: {
+            /** Id */
+            id: string;
+            /** Provider */
+            provider: string | null;
+        };
+        /**
+         * ActivitySessionsPublic
+         * @description One entry per session that called a model, by start.
+         */
+        ActivitySessionsPublic: {
+            /** Harness */
+            harness: (string | null)[];
+            /** Id */
+            id: string[];
+            /** Name */
+            name: (string | null)[];
+            /** Workspace Id */
+            workspace_id: string[];
+        };
+        /**
+         * ActivityTaskPublic
+         * @description A branch of a repository, as sessions with receipts on report it.
+         */
+        ActivityTaskPublic: {
+            /** Branch */
+            branch: string;
+            /** Repo */
+            repo: string;
+        };
+        /** ActivityToolPublic */
+        ActivityToolPublic: {
+            /**
+             * Name
+             * @description As its client names it, empty where it said none.
+             */
+            name: string;
+            /**
+             * Server
+             * @description The MCP server it belongs to.
+             */
+            server: string | null;
+        };
+        /**
+         * ActivityToolRunsPublic
+         * @description One entry per session and tool in each quarter of an hour, by time.
+         */
+        ActivityToolRunsPublic: {
+            /**
+             * At
+             * @description When the quarter began, in epoch milliseconds.
+             */
+            at: number[];
+            /**
+             * Count
+             * @description How many times it ran. A call that was blocked or refused is none.
+             */
+            count: number[];
+            /**
+             * Session
+             * @description Index into `sessions`.
+             */
+            session: number[];
+            /**
+             * Tool
+             * @description Index into `tools`.
+             */
+            tool: number[];
+        };
+        /**
+         * ActivityToolSessionsPublic
+         * @description One entry per session that ran a tool.
+         */
+        ActivityToolSessionsPublic: {
+            /** Id */
+            id: string[];
+            /** Workspace Id */
+            workspace_id: string[];
+        };
+        /**
+         * ActivityWorkPublic
+         * @description One entry per session, model and branch in each quarter of an hour, by time. A call is in the quarter it
+         *     began in. Times are epoch milliseconds.
+         */
+        ActivityWorkPublic: {
+            /**
+             * At
+             * @description When the first call began.
+             */
+            at: number[];
+            /**
+             * Cache Read
+             * @description Tokens of `tokens_in` read from the provider's cache, 0 when unknown.
+             */
+            cache_read: number[];
+            /**
+             * Cost
+             * @description USD. What a session cost beside its calls is with its last one, so they add up to its cost.
+             */
+            cost: number[];
+            /**
+             * Failed
+             * @description How many calls failed. With those of `took`, they are all the calls: an attempt a fallback recovered is none of its own, and adds its time, tokens and cost only where it used or cost anything.
+             */
+            failed: number[];
+            /**
+             * Model
+             * @description Index into `models`, or -1.
+             */
+            model: number[];
+            /**
+             * Ms
+             * @description How long all of the calls took, added up.
+             */
+            ms: number[];
+            /**
+             * Session
+             * @description Index into `sessions`.
+             */
+            session: number[];
+            /**
+             * Task
+             * @description Index into `tasks` of the branch its receipt is under, or -1.
+             */
+            task: number[];
+            /**
+             * Tokens In
+             * @description Input tokens, cache reads and writes included.
+             */
+            tokens_in: number[];
+            /** Tokens Out */
+            tokens_out: number[];
+            /**
+             * Took
+             * @description How long each call that did not fail took, in tenths of a second.
+             */
+            took: number[][];
+            /**
+             * Until
+             * @description When the last call ended, which can be after the quarter has.
+             */
+            until: number[];
         };
         /**
          * AgentModelRecommendation
@@ -15182,6 +15762,19 @@ export interface components {
             terms_url: string | null;
         };
         /**
+         * DeploymentKeysPublic
+         * @description One page of the deployment's API keys, newest first.
+         *
+         *     ``count`` is every key matching the request's filters, or the deployment
+         *     total without them, never the page size.
+         */
+        DeploymentKeysPublic: {
+            /** Count */
+            count: number;
+            /** Data */
+            data: components["schemas"]["KeyInfo"][];
+        };
+        /**
          * DeploymentOrganizationPublic
          * @description One organization on the deployment, with how much it holds.
          */
@@ -15567,6 +16160,13 @@ export interface components {
             object: "list";
             /** @description Absent when the provider reported no usage */
             usage?: components["schemas"]["EmbeddingUsage"] | null;
+        };
+        /** EmbeddingSettings */
+        EmbeddingSettings: {
+            /** Embedding Dimension */
+            embedding_dimension: number | null;
+            /** Embedding Model */
+            embedding_model: string;
         };
         /**
          * EmbeddingUsage
@@ -16359,8 +16959,9 @@ export interface components {
          *     A workspace manager forgetting a store leaves a record with ``reason`` null and ``forgotten_by`` the manager.
          *     A removal Otari gave up on leaves one with ``forgotten_by`` ``otari`` and ``reason`` saying why:
          *     ``connection_removed`` (the workspace's connection was gone with nothing kept of it), ``database_changed`` (the
-         *     deployment's database is no longer the store's) or ``unreachable`` (the database could not be reached for a
-         *     day). With ``file_id`` set, the record is of that file's chunks in the
+         *     deployment's database is no longer the store's), ``database_not_allowed`` (the deployment does not allow
+         *     workspaces a database of this kind, so it was not contacted) or ``unreachable`` (the database could not be
+         *     reached for a day). With ``file_id`` set, the record is of that file's chunks in the
          *     listed collections, those whose ``ingestion_id`` is one of ``generations``; without, of the collections whole.
          *
          *     ``api_base`` is the connection's, without any query, fragment or user info it carried. For a store on a former
@@ -16530,6 +17131,11 @@ export interface components {
             master_key_source: "configured" | "generated";
             /** Model Discovery */
             model_discovery: boolean;
+            /**
+             * Open Signup
+             * @description Whether an unknown address may register with its own organization. Runtime-settable through this endpoint (the signup kill switch); echoed here so the write and the read agree without consulting the public bootstrap.
+             */
+            open_signup: boolean;
             /** Require Pricing */
             require_pricing: boolean;
             /**
@@ -18414,6 +19020,19 @@ export interface components {
             message: string;
         };
         /**
+         * LastReindex
+         * @description A store's last re-index, whatever became of it. ``GET .../reindexes/{id}`` says more.
+         */
+        LastReindex: {
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "in_progress" | "paused" | "completed" | "failed" | "cancelled";
+        };
+        /**
          * ListedSearchToolSchema
          * @description A stored instance as the listing shows it: with what one of its calls costs.
          */
@@ -18635,6 +19254,8 @@ export interface components {
             created_at: number;
             /** Created By */
             created_by: string | null;
+            /** Embedding Model */
+            embedding_model: string;
             /** File Count */
             file_count: number;
             /** Id */
@@ -19465,7 +20086,7 @@ export interface components {
         McpServersResponse: {
             /**
              * Left Out
-             * @description Servers the key's access list grants that are not in `servers`, each with the reason. Empty for a key that belongs to a user.
+             * @description Granted servers that need each user's own sign-in, which a key with no user cannot give, each with the reason. Empty for a key that belongs to a user. A server with a shared credential that is still awaiting setup is in neither list.
              */
             left_out?: components["schemas"]["McpServerLeftOut"][];
             /** Servers */
@@ -21440,13 +22061,12 @@ export interface components {
          * OrganizationGuardrailPublic
          * @description The API-facing shape. Never carries the credential, nor a credential-shaped parameter.
          *
-         *     ``validate_kwargs`` is the second place a credential lives on this row, and
-         *     the one with no column of its own: a guardrail class can take a vendor key
-         *     as a parameter, so the form offers a box for it and whatever is typed there
-         *     is stored as plain JSON. It is masked the way
-         *     ``org_provider_keys.client_args`` is, by the *name* of the entry rather than
-         *     by what the guardrail catalog says about it, so the mask still applies when
-         *     the guardrails service is down and no catalog can be read.
+         *     ``validate_kwargs`` is the second place a credential lives on this row: a
+         *     guardrail class can take a vendor key as a parameter, so the form offers a
+         *     box for it. Whatever is typed there is encrypted at rest and masked on
+         *     read, by the *name* of the entry rather than by what the guardrail catalog
+         *     says about it, so the mask still applies when the guardrails service is down
+         *     and no catalog can be read.
          */
         OrganizationGuardrailPublic: {
             /** Applies To All Workspaces */
@@ -24046,11 +24666,49 @@ export interface components {
             name?: string | null;
         };
         /**
+         * ReindexError
+         * @description Why a re-index is paused or has failed. ``code`` is for programs, ``message`` says what to do.
+         */
+        ReindexError: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "api_key" | "budget" | "access" | "embedding_model" | "embedding_dimension" | "vector_database" | "files_failed" | "nothing_to_change" | "unexpected";
+            /** Message */
+            message: string;
+        };
+        /**
+         * ReindexRefusal
+         * @description Why a store is left as it was. ``store_busy`` (something else was changing it) and ``check_unavailable`` (what
+         *     the key may spend could not be checked) pass. ``server_error`` may pass, so it is worth a few more tries. Any
+         *     other code is what an embeddings call would be refused with.
+         */
+        ReindexRefusal: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        };
+        /** ReindexTarget */
+        ReindexTarget: {
+            /**
+             * Embedding Dimension
+             * @description The dimension to ask the model for. Omit it for the model's own.
+             */
+            embedding_dimension?: number | null;
+            /**
+             * Embedding Model
+             * @description The embedding model to move the store to, as provider:model.
+             */
+            embedding_model: string;
+        };
+        /**
          * RemovalGivenUp
          * @description Why a removal from a vector database was given up and listed with the forgotten stores.
          * @enum {string}
          */
-        RemovalGivenUp: "connection_removed" | "database_changed" | "unreachable";
+        RemovalGivenUp: "connection_removed" | "database_changed" | "database_not_allowed" | "unreachable";
         /** RequestPasswordResetRequest */
         RequestPasswordResetRequest: {
             /**
@@ -24811,6 +25469,17 @@ export interface components {
             type: "score";
         } & {
             [key: string]: unknown;
+        };
+        /**
+         * SearchAccess
+         * @description How many of the workspace's keys can search the store now, and how many of those may not call the new model:
+         *     they lose search when the store moves.
+         */
+        SearchAccess: {
+            /** Active Keys */
+            active_keys: number;
+            /** Keys Without Model */
+            keys_without_model: number;
         };
         /**
          * SearchChargeLinePublic
@@ -25818,6 +26487,46 @@ export interface components {
              */
             type: "static";
         };
+        /** StoreMoveSize */
+        StoreMoveSize: {
+            /**
+             * Estimated Cost Usd
+             * @description Null where the model has no known price. A deployment that requires prices then refuses the start (402).
+             */
+            estimated_cost_usd: string | null;
+            /** Estimated Tokens */
+            estimated_tokens: number;
+            /** File Count */
+            file_count: number;
+        };
+        /**
+         * StoreStandings
+         * @description How the stores the key reaches stand towards a model. Stores being deleted are not counted.
+         */
+        StoreStandings: {
+            /**
+             * Moving
+             * @description Being re-indexed to this model, paused included.
+             */
+            moving: number;
+            /**
+             * Moving Elsewhere
+             * @description Being re-indexed to another model or dimension. A start leaves these alone.
+             */
+            moving_elsewhere: number;
+            /**
+             * On Model
+             * @description Already on this model and dimension.
+             */
+            on_model: number;
+            /**
+             * To Move
+             * @description On another model or dimension, with no re-index under way.
+             */
+            to_move: number;
+            /** Total */
+            total: number;
+        };
         /**
          * StoredCountryDatabasePublic
          * @description The country file stored in the database, which every replica reads.
@@ -26514,6 +27223,52 @@ export interface components {
              * @constant
              */
             object: "list";
+        };
+        /**
+         * TraceActivityPublic
+         * @description What the sessions of a window came to, by column.
+         */
+        TraceActivityPublic: {
+            /** End */
+            end: number;
+            /** Models */
+            models: components["schemas"]["ActivityModelPublic"][];
+            /**
+             * Organization Id
+             * @description The organization this answers for, or null where it is the whole deployment.
+             */
+            organization_id: string | null;
+            sessions: components["schemas"]["ActivitySessionsPublic"];
+            /**
+             * Start
+             * @description The window served, in epoch milliseconds.
+             */
+            start: number;
+            /** Tasks */
+            tasks: components["schemas"]["ActivityTaskPublic"][];
+            work: components["schemas"]["ActivityWorkPublic"];
+        };
+        /**
+         * TraceActivityToolsPublic
+         * @description The tools the sessions of a window ran, by column.
+         */
+        TraceActivityToolsPublic: {
+            /** End */
+            end: number;
+            /**
+             * Organization Id
+             * @description The organization this answers for, or null where it is the whole deployment.
+             */
+            organization_id: string | null;
+            runs: components["schemas"]["ActivityToolRunsPublic"];
+            sessions: components["schemas"]["ActivityToolSessionsPublic"];
+            /**
+             * Start
+             * @description The window served, in epoch milliseconds.
+             */
+            start: number;
+            /** Tools */
+            tools: components["schemas"]["ActivityToolPublic"][];
         };
         /** TraceBucketPublic */
         TraceBucketPublic: {
@@ -27309,6 +28064,8 @@ export interface components {
             models_dev_cache_ttl_seconds?: number | null;
             /** Models Dev Metadata */
             models_dev_metadata?: boolean | null;
+            /** Open Signup */
+            open_signup?: boolean | null;
             /** Pricing Refresh */
             pricing_refresh?: ("manual" | "review" | "auto") | null;
             /** Public Catalog */
@@ -28052,6 +28809,8 @@ export interface components {
             default_embedding_model: string | null;
             /** Has Api Key */
             has_api_key: boolean;
+            /** Has Ca Certificate */
+            has_ca_certificate: boolean;
             /**
              * Id
              * Format: uuid
@@ -28060,8 +28819,15 @@ export interface components {
             /** Last4 */
             last4: string | null;
             last_probe: components["schemas"]["ConnectionProbe"];
+            /**
+             * Notice
+             * @description What still depends on the settings a change just replaced. Null anywhere else.
+             */
+            notice?: string | null;
             /** Provider */
             provider: string;
+            /** Region */
+            region: string | null;
             /**
              * Updated At
              * Format: date-time
@@ -28085,12 +28851,22 @@ export interface components {
             api_base?: string | null;
             /** Api Key */
             api_key?: string | null;
+            /**
+             * Ca Certificate
+             * @description PostgreSQL only: the PEM certificates of the authority that signed the database server's certificate, for one that public authorities do not vouch for, as Amazon RDS and Supabase use. Certificates only, never a private key. They replace the public authorities for this connection.
+             */
+            ca_certificate?: string | null;
             /** Default Embedding Dimension */
             default_embedding_dimension?: number | null;
             /** Default Embedding Model */
             default_embedding_model?: string | null;
             /** Provider */
             provider?: string | null;
+            /**
+             * Region
+             * @description Applies to indexes created from now on.
+             */
+            region?: string | null;
         };
         /**
          * VectorDatabaseConnectionWrite
@@ -28099,23 +28875,33 @@ export interface components {
         VectorDatabaseConnectionWrite: {
             /**
              * Api Base
-             * @description The database's URL. It must reach public addresses only.
+             * @description The database's URL, such as `https://host:6333` for Qdrant or `postgresql://user@host:5432/database` for PostgreSQL. It must reach public addresses only. The password in a PostgreSQL address is stored as `api_key` is, encrypted, and never shown again. Leave it out for pinecone, which has one address; every other provider needs it.
              */
-            api_base: string;
+            api_base?: string | null;
             /**
              * Api Key
-             * @description The database's key, if it takes one.
+             * @description The database's key, if it takes one. For PostgreSQL, the user's password, which it requires.
              */
             api_key?: string | null;
+            /**
+             * Ca Certificate
+             * @description PostgreSQL only: the PEM certificates of the authority that signed the database server's certificate, for one that public authorities do not vouch for, as Amazon RDS and Supabase use. Certificates only, never a private key. They replace the public authorities for this connection.
+             */
+            ca_certificate?: string | null;
             /** Default Embedding Dimension */
             default_embedding_dimension?: number | null;
             /** Default Embedding Model */
             default_embedding_model?: string | null;
             /**
              * Provider
-             * @description The any-vector provider, such as qdrant.
+             * @description The any-vector provider: qdrant, pinecone, or pgvector where the deployment sets `vector_store_workspace_postgres_enabled`.
              */
             provider: string;
+            /**
+             * Region
+             * @description Where Otari creates indexes, as cloud/region, for a provider that has regions. Left out, pinecone uses aws/us-east-1.
+             */
+            region?: string | null;
         };
         /**
          * VectorStoreCreateRequest
@@ -28131,7 +28917,7 @@ export interface components {
             embedding_dimension?: number | null;
             /**
              * Embedding Model
-             * @description The embedding model the store is pinned to, as provider:model. Defaults to the workspace's connection's default, then the deployment's. It cannot be changed later.
+             * @description The embedding model the store is pinned to, as provider:model. Defaults to the workspace's connection's default, then the deployment's. A re-index changes it later.
              */
             embedding_model?: string | null;
             expires_after?: components["schemas"]["ExpiresAfter"] | null;
@@ -28300,6 +29086,7 @@ export interface components {
              * @constant
              */
             object: "vector_store";
+            reindex: components["schemas"]["LastReindex"] | null;
             /**
              * Status
              * @enum {string}
@@ -28312,6 +29099,197 @@ export interface components {
              * @enum {string}
              */
             visibility: "private" | "workspace";
+        };
+        /** VectorStoreReindexCreateRequest */
+        VectorStoreReindexCreateRequest: {
+            /**
+             * Embedding Dimension
+             * @description The dimension to ask the model for. Omit it for the model's own.
+             */
+            embedding_dimension?: number | null;
+            /**
+             * Embedding Model
+             * @description The embedding model to move the store to, as provider:model.
+             */
+            embedding_model: string;
+            /**
+             * Skip Failed Files
+             * @description Leave out files that cannot be brought over, as long as they are no more than one in ten. By default any such file pauses the re-index before the store changes.
+             * @default false
+             */
+            skip_failed_files: boolean;
+        };
+        /**
+         * VectorStoreReindexEstimate
+         * @description What re-indexing a store would take. Nothing is started, sent or spent.
+         */
+        VectorStoreReindexEstimate: {
+            /**
+             * Estimated Cost Usd
+             * @description Null where the model has no known price. A deployment that requires prices then refuses the start (402).
+             */
+            estimated_cost_usd: string | null;
+            /**
+             * Estimated Index Bytes
+             * @description The text and vectors the new index will hold, before what the database adds. Null when embedding_dimension is left out.
+             */
+            estimated_index_bytes: number | null;
+            /**
+             * Estimated Tokens
+             * @description Their text at about four bytes a token, overlap included.
+             */
+            estimated_tokens: number;
+            /**
+             * File Count
+             * @description The files left to embed.
+             */
+            file_count: number;
+            from: components["schemas"]["EmbeddingSettings"];
+            /**
+             * Object
+             * @default vector_store.reindex.estimate
+             * @constant
+             */
+            object: "vector_store.reindex.estimate";
+            /**
+             * Passages Split Above Tokens
+             * @description Passages longer than this are cut for the new model. Null where its limit is not known; the re-index then finds it out first.
+             */
+            passages_split_above_tokens: number | null;
+            search_access: components["schemas"]["SearchAccess"] | null;
+            to: components["schemas"]["EmbeddingSettings"];
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
+        /**
+         * VectorStoreReindexFile
+         * @description One file of a re-index. ``id`` is the file's own id. ``skipped`` says a failed one is left out for good, unless a
+         *     resume asks for it again.
+         */
+        VectorStoreReindexFile: {
+            /** Created At */
+            created_at: number;
+            /** Id */
+            id: string;
+            last_error: components["schemas"]["LastError"] | null;
+            /**
+             * Object
+             * @default vector_store.reindex.file
+             * @constant
+             */
+            object: "vector_store.reindex.file";
+            /** Reindex Id */
+            reindex_id: string;
+            /** Skipped */
+            skipped: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "in_progress" | "completed" | "failed" | "cancelled";
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
+        /** VectorStoreReindexFileList */
+        VectorStoreReindexFileList: {
+            /** Data */
+            data: components["schemas"]["VectorStoreReindexFile"][];
+            /** First Id */
+            first_id: string | null;
+            /** Has More */
+            has_more: boolean;
+            /** Last Id */
+            last_id: string | null;
+            /**
+             * Object
+             * @default list
+             * @constant
+             */
+            object: "list";
+        };
+        /** VectorStoreReindexList */
+        VectorStoreReindexList: {
+            /** Data */
+            data: components["schemas"]["VectorStoreReindexObject"][];
+            /** First Id */
+            first_id: string | null;
+            /** Has More */
+            has_more: boolean;
+            /** Last Id */
+            last_id: string | null;
+            /**
+             * Object
+             * @default list
+             * @constant
+             */
+            object: "list";
+        };
+        /**
+         * VectorStoreReindexObject
+         * @description One re-index of a store. ``old_index_kept_until`` is null while there is no old index to delete, and again once
+         *     it is deleted or the store went back to it. ``rolls_back`` is the id of the re-index this one undoes, null for any
+         *     other. ``search_access`` is only on the answer to a start or a ``roll_back``, a repeated one too, and null when
+         *     the model does not resolve.
+         */
+        VectorStoreReindexObject: {
+            /** Completed At */
+            completed_at: number | null;
+            /**
+             * Cost Usd
+             * @description What its embedding calls have cost so far. Null while none of them had a price.
+             */
+            cost_usd: string | null;
+            /** Created At */
+            created_at: number;
+            error: components["schemas"]["ReindexError"] | null;
+            /**
+             * Estimated Cost Usd
+             * @description What the start expected the whole re-index to cost. Null where the model had no known price.
+             */
+            estimated_cost_usd: string | null;
+            file_counts: components["schemas"]["FileCounts"];
+            from: components["schemas"]["EmbeddingSettings"];
+            /** Id */
+            id: string;
+            /**
+             * Object
+             * @default vector_store.reindex
+             * @constant
+             */
+            object: "vector_store.reindex";
+            /** Old Index Kept Until */
+            old_index_kept_until: number | null;
+            /** Rolls Back */
+            rolls_back: string | null;
+            search_access?: components["schemas"]["SearchAccess"] | null;
+            /**
+             * Skip Failed Files
+             * @description Whether it was started to leave out files that cannot be brought over, up to one in ten. Asking again for a re-index under way does not change it.
+             */
+            skip_failed_files: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "in_progress" | "paused" | "completed" | "failed" | "cancelled";
+            to: components["schemas"]["EmbeddingSettings"];
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
+        /** VectorStoreReindexResumeRequest */
+        VectorStoreReindexResumeRequest: {
+            /**
+             * Retry Skipped Files
+             * @description Try the files an earlier resume skipped again. By default they stay skipped.
+             * @default false
+             */
+            retry_skipped_files: boolean;
+            /**
+             * Skip Failed Files
+             * @description Go on without the files that failed before this pause. By default they are tried again. One that fails later pauses the re-index again, unless it was started with `skip_failed_files`: that allowance holds throughout, and no resume changes it.
+             * @default false
+             */
+            skip_failed_files: boolean;
         };
         /** VectorStoreSearchContent */
         VectorStoreSearchContent: {
@@ -29739,6 +30717,163 @@ export interface components {
             /** Updated At */
             updated_at?: string | null;
         };
+        /**
+         * WorkspaceReindexEstimate
+         * @description What moving every store the key reaches would take. The totals are of the stores still to move, whichever page
+         *     is asked for. Nothing is started, sent or spent.
+         */
+        WorkspaceReindexEstimate: {
+            /** Data */
+            data: components["schemas"]["WorkspaceReindexStore"][];
+            /**
+             * Estimated Cost Usd
+             * @description Null where the model has no known price. A deployment that requires prices then refuses the start (402).
+             */
+            estimated_cost_usd: string | null;
+            /**
+             * Estimated Index Bytes
+             * @description The text and vectors the new indexes will hold, before what the database adds. Null when embedding_dimension is left out.
+             */
+            estimated_index_bytes: number | null;
+            /**
+             * Estimated Tokens
+             * @description Their text at about four bytes a token, overlap included.
+             */
+            estimated_tokens: number;
+            /** File Count */
+            file_count: number;
+            /** First Id */
+            first_id: string | null;
+            /** Has More */
+            has_more: boolean;
+            /** Last Id */
+            last_id: string | null;
+            /**
+             * Object
+             * @default vector_store.workspace_reindex.estimate
+             * @constant
+             */
+            object: "vector_store.workspace_reindex.estimate";
+            /**
+             * Passages Split Above Tokens
+             * @description Passages longer than this are cut for the new model. Null where its limit is not known.
+             */
+            passages_split_above_tokens: number | null;
+            search_access: components["schemas"]["SearchAccess"] | null;
+            store_counts: components["schemas"]["StoreStandings"];
+            to: components["schemas"]["EmbeddingSettings"];
+        };
+        /** WorkspaceReindexRefusal */
+        WorkspaceReindexRefusal: {
+            refusal: components["schemas"]["ReindexRefusal"];
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
+        /**
+         * WorkspaceReindexResume
+         * @description What a resume of every paused re-index did. With ``left`` above zero, the same call resumes those. Stop at zero,
+         *     or when ``left`` has not fallen from one call to the next: then list the paused ones with ``filter=paused`` and act
+         *     on the ``error`` of each. Those ``refused`` wait until what ``data`` says of them is put right.
+         */
+        WorkspaceReindexResume: {
+            /**
+             * Data
+             * @description Those refused, then those only held up, then those resumed, 500 at most. The counts are of them all.
+             */
+            data: components["schemas"]["WorkspaceReindexResumeStore"][];
+            /**
+             * Left
+             * @description Those still paused that another call may resume: not reached in time, held up for a reason that passes, refused when their store grew during the call, or paused since this one began, those it resumed included.
+             */
+            left: number;
+            /**
+             * Object
+             * @default vector_store.workspace_reindex.resume
+             * @constant
+             */
+            object: "vector_store.workspace_reindex.resume";
+            /**
+             * Refused
+             * @description Those that stay paused until the reason `data` gives is put right.
+             */
+            refused: number;
+            /**
+             * Resumed
+             * @description The re-indexes this call resumed.
+             */
+            resumed: number;
+        };
+        /** WorkspaceReindexResumeStore */
+        WorkspaceReindexResumeStore: {
+            /** @description Null when it was resumed, even if it has paused again since. */
+            refusal: components["schemas"]["ReindexRefusal"] | null;
+            /** Reindex Id */
+            reindex_id: string;
+            /** Resumed */
+            resumed: boolean;
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
+        /**
+         * WorkspaceReindexStart
+         * @description What a start of the whole workspace did. ``store_counts`` and ``data`` are as the stores stand after it. With
+         *     ``to_move`` above zero, some are left: the same call starts those, unless it started none and ``refusals`` has
+         *     nothing but ``server_error`` after a few tries.
+         */
+        WorkspaceReindexStart: {
+            /** Data */
+            data: components["schemas"]["WorkspaceReindexStore"][];
+            /**
+             * Estimated Cost Usd
+             * @description What the re-indexes this call started are expected to cost. Null where the model has no known price, and when none was started.
+             */
+            estimated_cost_usd: string | null;
+            /** First Id */
+            first_id: string | null;
+            /** Has More */
+            has_more: boolean;
+            /** Last Id */
+            last_id: string | null;
+            /**
+             * Object
+             * @default vector_store.workspace_reindex
+             * @constant
+             */
+            object: "vector_store.workspace_reindex";
+            /**
+             * Refusals
+             * @description The stores this call tried and could not start, those that only have to wait first, 500 at most. They are still `to_move`.
+             */
+            refusals: components["schemas"]["WorkspaceReindexRefusal"][];
+            search_access: components["schemas"]["SearchAccess"] | null;
+            /**
+             * Started
+             * @description The re-indexes this call started.
+             */
+            started: number;
+            store_counts: components["schemas"]["StoreStandings"];
+            to: components["schemas"]["EmbeddingSettings"];
+        };
+        /**
+         * WorkspaceReindexStore
+         * @description One store in a re-index of the whole workspace. ``reindex`` is the one under way, whatever its target.
+         */
+        WorkspaceReindexStore: {
+            /** @description What moving it would take. Only in an estimate, and only for a store still to move. */
+            estimate: components["schemas"]["StoreMoveSize"] | null;
+            /** @description What the store uses now. */
+            from: components["schemas"]["EmbeddingSettings"];
+            /** Name */
+            name: string | null;
+            reindex: components["schemas"]["LastReindex"] | null;
+            /**
+             * Standing
+             * @enum {string}
+             */
+            standing: "to_move" | "moving" | "moving_elsewhere" | "on_model";
+            /** Vector Store Id */
+            vector_store_id: string;
+        };
         /** WorkspaceUpdate */
         WorkspaceUpdate: {
             /** Description */
@@ -30179,6 +31314,48 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "admin-list_deployment_keys": {
+        parameters: {
+            query?: {
+                /** @description Number of records to skip */
+                skip?: number;
+                /** @description Maximum number of records to return */
+                limit?: number;
+                /** @description Narrow to keys owned by this user. */
+                user_id?: string | null;
+                /** @description Narrow to keys whose workspace belongs to this organization. */
+                organization_id?: string | null;
+                /** @description Narrow to keys in this workspace. */
+                workspace_id?: string | null;
+                /** @description Narrow to enabled keys when true, disabled ones (revoked included) when false. Expiry is not considered. */
+                is_active?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentKeysPublic"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -40572,6 +41749,106 @@ export interface operations {
             };
         };
     };
+    "organization-traces-trace_activity": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "organization-traces-trace_activity_tools": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityToolsPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "organization-traces-list_organization_break_glass_reads": {
         parameters: {
             query?: {
@@ -44491,6 +45768,106 @@ export interface operations {
             };
         };
     };
+    "traces-trace_activity": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "traces-trace_activity_tools": {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this workspace. Narrows the caller's scope; never widens it. */
+                workspace_id?: string | null;
+                /** @description Sessions active at or after this instant (ISO 8601). */
+                start?: string | null;
+                /** @description Sessions started before this instant (ISO 8601). */
+                end?: string | null;
+                /** @description Owning users. */
+                user_id?: string[] | null;
+                /** @description API keys. */
+                api_key_id?: string[] | null;
+                /** @description Sessions with an LLM call recorded under any of these model ids (exact match). */
+                model?: string[] | null;
+                /** @description Agent harnesses. */
+                harness?: string[] | null;
+                /** @description What grouped the session. */
+                session_source?: ("client" | "harness" | "otlp" | "none")[] | null;
+                /** @description Only sessions with, or without, an unrecovered error. */
+                has_error?: boolean | null;
+                /** @description Part of a trace id, session name, harness or user id, in any case. */
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceActivityToolsPublic"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     "traces-list_break_glass_reads": {
         parameters: {
             query?: {
@@ -45527,6 +46904,236 @@ export interface operations {
             };
         };
     };
+    "vector-stores-list_workspace_reindexes": {
+        parameters: {
+            query?: {
+                /** @description How many to return, 1 to 100. */
+                limit?: number;
+                /** @description Sort by created_at. */
+                order?: "asc" | "desc";
+                /** @description An id from a previous page. */
+                after?: string | null;
+                /** @description An id from a previous page. */
+                before?: string | null;
+                /** @description Only re-indexes at this status. */
+                filter?: ("queued" | "in_progress" | "paused" | "completed" | "failed" | "cancelled") | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-create_workspace_reindex": {
+        parameters: {
+            query?: {
+                /** @description How many to return, 1 to 100. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreReindexCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceReindexStart"];
+                };
+            };
+            /** @description The model does not resolve or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model has no price where one is required, or the balance is too low. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key lacks files:read or inference:run, may not use the model, or a budget does not cover all the stores left to move. Nothing was started. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "vector-stores-estimate_workspace_reindex": {
+        parameters: {
+            query?: {
+                /** @description How many to return, 1 to 100. */
+                limit?: number;
+                /** @description Sort by created_at. */
+                order?: "asc" | "desc";
+                /** @description An id from a previous page. */
+                after?: string | null;
+                /** @description An id from a previous page. */
+                before?: string | null;
+                /** @description Only stores that stand this way. */
+                filter?: ("to_move" | "moving" | "moving_elsewhere" | "on_model") | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReindexTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceReindexEstimate"];
+                };
+            };
+            /** @description The model does not resolve or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key may not use the model. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key reaches no such vector store as after or before names. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "vector-stores-resume_workspace_reindexes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreReindexResumeRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceReindexResume"];
+                };
+            };
+            /** @description The balance is too low. Nothing was resumed. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key lacks files:read or inference:run, or a budget does not cover all that is left to embed. Nothing was resumed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     "vector-stores-get_vector_store": {
         parameters: {
             query?: never;
@@ -45798,6 +47405,533 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    "vector-stores-list_vector_store_reindexes": {
+        parameters: {
+            query?: {
+                /** @description How many to return, 1 to 100. */
+                limit?: number;
+                /** @description Sort by created_at. */
+                order?: "asc" | "desc";
+                /** @description An id from a previous page. */
+                after?: string | null;
+                /** @description An id from a previous page. */
+                before?: string | null;
+            };
+            header?: never;
+            path: {
+                vector_store_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexList"];
+                };
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-create_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreReindexCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The store already uses that model, or the model does not resolve or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model has no price where one is required, or the balance is too low. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key lacks files:read or inference:run, may not use the model, or a budget does not cover the whole re-index. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The store is being deleted or re-indexed to another model, or the re-index is not in a state for this. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "vector-stores-estimate_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReindexTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexEstimate"];
+                };
+            };
+            /** @description The store already uses that model, or the model does not resolve or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key may not use the model. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key reaches no such vector store. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The store is being deleted. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "vector-stores-get_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-cancel_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The re-index has completed or failed, or the store is being deleted. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-delete_vector_store_reindex_old_index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The re-index has not completed, the store went back to its old index, another re-index of it is under way, or the store is being deleted. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-list_vector_store_reindex_files": {
+        parameters: {
+            query?: {
+                /** @description How many to return, 1 to 100. */
+                limit?: number;
+                /** @description Sort by created_at. */
+                order?: "asc" | "desc";
+                /** @description An id from a previous page. */
+                after?: string | null;
+                /** @description An id from a previous page. */
+                before?: string | null;
+                /** @description Only files at this status in the re-index. */
+                filter?: ("in_progress" | "completed" | "failed" | "cancelled") | null;
+            };
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexFileList"];
+                };
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "vector-stores-resume_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreReindexResumeRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The store already uses that model, or the model does not resolve or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model has no price where one is required, or the balance is too low. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key lacks files:read or inference:run, may not use the model, or a budget does not cover the whole re-index. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The store is being deleted or re-indexed to another model, or the re-index is not in a state for this. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "vector-stores-roll_back_vector_store_reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vector_store_id: string;
+                reindex_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreReindexObject"];
+                };
+            };
+            /** @description The earlier model does not resolve any more, or makes no embeddings. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model has no price where one is required, or the balance is too low. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key lacks files:read or inference:run, may not use the earlier model, or a budget does not cover the files added since, or making the earlier index where the store had no file before. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key reaches no such vector store or re-index. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The re-index has not completed, its old index was deleted or its time is over, the store has changed index again since or already uses the earlier model, another re-index is under way, or the store is being deleted. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The key is over its rate limit. Retry-After gives the wait in seconds. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

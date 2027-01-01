@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import type { ReactElement } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -20,6 +20,7 @@ import {
   SettingsPage,
 } from "@/features/settings/SettingsPage"
 import { API_ROOT } from "@/shared/api/client"
+import { revealSetting } from "@/shared/helpers/revealSetting"
 import { DeploymentProvider } from "@/shared/hooks/useDeployment"
 import { bootstrap } from "@/tests/fixtures"
 import { pickOption } from "@/tests/select"
@@ -185,6 +186,7 @@ const SETTINGS: GatewaySettings = {
   model_discovery: true,
   default_pricing: false,
   require_pricing: false,
+  open_signup: false,
   master_key_source: "generated",
   secret_key_configured: true,
   config: CONFIG,
@@ -491,9 +493,10 @@ describe("SettingsPage", () => {
     // Auth rides the HttpOnly session cookie (re-minted server-side by the
     // rotation response), so requests carry no Authorization header at all.
     await user.click(screen.getByRole("switch", { name: "default_pricing" }))
-    const patch = fetchMock.mock.calls.find(
-      ([, init]) => (init?.method ?? "") === "PATCH",
-    )
+    const patched = () =>
+      fetchMock.mock.calls.find(([, init]) => (init?.method ?? "") === "PATCH")
+    await waitFor(() => expect(patched()).toBeDefined())
+    const patch = patched()
     expect(new Headers(patch?.[1]?.headers).get("Authorization")).toBeNull()
   })
 
@@ -556,6 +559,24 @@ describe("SettingsPage", () => {
 
     expect(await screen.findByText("boom")).toBeInTheDocument()
     expect(screen.queryByText(/Re-encrypted \d+ provider key/)).toBeNull()
+  })
+
+  it("keeps the old secret key configured after a re-encrypt", async () => {
+    mockApi(SETTINGS, [storedProvider("openai")])
+
+    renderWithClient(<SettingsPage />)
+
+    const steps = await screen.findByText(/keep the old key in/)
+    expect(steps).toHaveTextContent(
+      "restart with OTARI_SECRET_KEY=<new-key>,<old-key>.",
+    )
+    expect(steps).not.toHaveTextContent("once none are unreadable")
+    expect(
+      screen.getAllByRole("link", { name: /rotate the key/i })[0],
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/mozilla-ai/otari/blob/main/docs/configuration.md#runtime-provider-management",
+    )
   })
 
   it("shows unreadable provider key recovery guidance in the Credential security category", async () => {
@@ -861,7 +882,7 @@ describe("SettingsPage", () => {
     await screen.findByText(/Version 1.2.3/)
 
     await user.type(
-      screen.getByRole("searchbox", { name: "Search settings" }),
+      screen.getByRole("searchbox", { name: "Filter gateway settings" }),
       "zzzznomatch",
     )
     expect(
@@ -882,7 +903,7 @@ describe("SettingsPage", () => {
 
     // A fuzzy subsequence of the key still matches; unrelated fields drop out.
     await user.type(
-      screen.getByRole("searchbox", { name: "Search settings" }),
+      screen.getByRole("searchbox", { name: "Filter gateway settings" }),
       "mctts",
     )
     expect(screen.getByText("model_cache_ttl_seconds")).toBeInTheDocument()
@@ -902,5 +923,17 @@ describe("SettingsPage", () => {
     expect(screen.queryByText("host")).toBeNull()
     expect(screen.queryByText("budget_strategy")).toBeNull()
     expect(screen.getByText("model_cache_ttl_seconds")).toBeInTheDocument()
+  })
+
+  it("drops its filters for a setting the sidebar's search opens", async () => {
+    mockApi()
+    const user = userEvent.setup()
+    renderWithClient(<SettingsPage />)
+    await screen.findByText(/Version 1.2.3/)
+    await user.click(screen.getByRole("checkbox", { name: "Settable only" }))
+    expect(screen.queryByText("host")).toBeNull()
+
+    act(() => revealSetting(document.body, "host"))
+    expect(screen.getByText("host")).toBeInTheDocument()
   })
 })

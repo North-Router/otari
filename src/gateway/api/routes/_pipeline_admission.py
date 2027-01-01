@@ -81,7 +81,7 @@ from gateway.core.config import (
     END_USER_BUDGET_HEADER,
     GatewayConfig,
 )
-from gateway.core.database import DATABASE_ERRORS, describe_database_error, release_session
+from gateway.core.database import DATABASE_ERRORS, DATABASE_IO_ERRORS, describe_database_error, release_session
 from gateway.core.error_codes import (
     BUDGET_EXCEEDED,
     INSUFFICIENT_FUNDS,
@@ -1065,6 +1065,8 @@ async def _serve_from_hosted_credential(
             started_at=ctx.started_at,
             request_id=ctx.request_id,
             tags=ctx.tags,
+            safety_identifier=ctx.upstream_user,
+            error_code=error_code_of(denial.headers),
         )
         raise adapter.error(
             403, denied_detail, ErrorKind.PERMISSION, headers=dict(denial.headers) if denial.headers else None
@@ -1093,6 +1095,7 @@ async def _serve_from_hosted_credential(
             started_at=ctx.started_at,
             request_id=ctx.request_id,
             tags=ctx.tags,
+            safety_identifier=ctx.upstream_user,
         )
         raise adapter.error(502, HOSTED_CREDENTIAL_UNUSABLE_DETAIL, ErrorKind.API) from exc
 
@@ -1144,6 +1147,7 @@ async def _serve_from_hosted_credential(
             started_at=ctx.started_at,
             request_id=ctx.request_id,
             tags=ctx.tags,
+            safety_identifier=ctx.upstream_user,
         )
         raise adapter.error(400, detail, ErrorKind.INVALID_REQUEST) from exc
     except UnknownHostedUpstreamError as exc:
@@ -1168,6 +1172,7 @@ async def _serve_from_hosted_credential(
             started_at=ctx.started_at,
             request_id=ctx.request_id,
             tags=ctx.tags,
+            safety_identifier=ctx.upstream_user,
         )
         raise adapter.error(502, HOSTED_CREDENTIAL_UNUSABLE_DETAIL, ErrorKind.API) from exc
 
@@ -1384,7 +1389,7 @@ async def move_reservation_for_attempt(ctx: RequestContext, attempt: Attempt) ->
         raise HTTPException(
             status_code=refusal.status_code, detail=budget_exhausted_mid_failover_detail(), headers=refusal.headers
         ) from exc
-    except DATABASE_ERRORS as exc:
+    except DATABASE_IO_ERRORS as exc:
         logger.error(
             "Could not move the reservation for candidate %s:%s; stopping the chain: %s",
             attempt.instance,
@@ -1545,13 +1550,13 @@ class ReservationToolGate:
             held = await _facade_attr("hold_tool_call", hold_tool_call, _orig_hold_tool_call)(
                 ctx.db, handle, unit, strategy=ctx.config.budget_strategy, calls=call.calls
             )
-        except DATABASE_ERRORS as exc:
+        except DATABASE_IO_ERRORS as exc:
             logger.error(
                 "Could not hold gateway tool call %s on the budget; not running it: %s",
                 call.tool,
                 describe_database_error(exc),
             )
-            with contextlib.suppress(*DATABASE_ERRORS):
+            with contextlib.suppress(*DATABASE_IO_ERRORS):
                 await ctx.db.rollback()
             return False
         if held is None:
@@ -1635,12 +1640,12 @@ class ReservationRoundGate:
                 model_is_free=cost <= ZERO,
                 strategy=ctx.config.budget_strategy,
             )
-        except DATABASE_ERRORS as exc:
+        except DATABASE_IO_ERRORS as exc:
             logger.error(
                 "Could not hold a tool-loop round on the budget; sending it as the last: %s",
                 describe_database_error(exc),
             )
-            with contextlib.suppress(*DATABASE_ERRORS):
+            with contextlib.suppress(*DATABASE_IO_ERRORS):
                 await ctx.db.rollback()
             return False
         if held is None:
@@ -2607,7 +2612,16 @@ async def resolve_request_context(
     if config.sandbox_configured() and declares_code_execution(declared.tools):
         try:
             code_execution_policy = await code_execution_policies.for_request(workspace_id)
-        except Exception:
+        except _UNUSABLE_SESSION_ERRORS:
+            try:
+                await uow.abandon()
+            finally:
+                with contextlib.suppress(*DATABASE_ERRORS):
+                    await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(
+                        db, reservation
+                    )
+            raise
+        except BaseException:
             await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
             raise
         code_execution_policy_loaded = True
@@ -2711,11 +2725,13 @@ async def resolve_request_context(
                     tokens=post_estimated_tokens,
                     model=model,
                     strategy=config.budget_strategy,
+                    model_is_free=is_free_pricing(gate_pricing) and post_estimate == 0,
                 )
         except HTTPException:
             await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
             raise
         except asyncio.CancelledError:
+            await uow.abandon()
             await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
             raise
         except TenancyError as exc:
@@ -2759,8 +2775,10 @@ async def resolve_request_context(
             raise _country_refusal(adapter, detail, code=exc.error_code) from exc
         except Exception as exc:
             logger.error("Request setup failed after reservation: %s", logged_exception_text(exc))
-            # exc can carry a raw provider cause, so a refund failing here must not chain it.
+            # exc can carry a raw provider cause, so neither the abandoned unit of work nor a
+            # refund failing here may chain it into whatever logs the escaping error.
             async with settlement_guard(gate_instance or "unknown", gate_model, exc):
+                await uow.abandon()
                 await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
             raise adapter.error(
                 500,

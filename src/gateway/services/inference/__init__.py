@@ -107,6 +107,7 @@ from gateway.services.inference._upstream_errors import (
     EmptyCompletionError,
     UpstreamErrorKind,
     is_empty_completion,
+    is_model_unavailable_error,
     is_provider_billing_error,
     is_provider_credential_rejection,
     is_provider_cut,
@@ -134,6 +135,7 @@ from gateway.services.inference._upstream_user import (
     upstream_user_identifier,
     with_upstream_user,
 )
+from gateway.services.inference._video_download import VideoDownloadDeadlineExceeded, VideoOutputTooLargeError
 from gateway.services.inference._videos import (
     ESTIMATED_VIDEO_SECONDS,
     CompletedVideoUsage,
@@ -242,6 +244,7 @@ __all__ = [
     "EmptyCompletionError",
     "UpstreamErrorKind",
     "is_empty_completion",
+    "is_model_unavailable_error",
     "is_provider_billing_error",
     "is_provider_credential_rejection",
     "is_provider_cut",
@@ -258,6 +261,8 @@ __all__ = [
     "upstream_exception_chain",
     "upstream_exception_shape",
     "upstream_retry_after",
+    "VideoDownloadDeadlineExceeded",
     "VideoJobService",
+    "VideoOutputTooLargeError",
     "VideoRateLookup",
 ]

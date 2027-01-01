@@ -93,8 +93,10 @@ from otari_agent._common import (
     format_usd,
     home_dir,
     is_expired,
+    lists_limits,
     lock_path,
     manifest_path,
+    may_answer_later,
     opencode_config_path,
     own_cap,
     pending_path,
@@ -157,7 +159,6 @@ _state_dir = state_dir
 _manifest_path = manifest_path
 _pending_path = pending_path
 _write_private = write_private
-_read_state = read_state
 _read_manifest = read_manifest
 _claude_settings = claude_settings_path
 _codex_profile = codex_profile_path
@@ -336,9 +337,17 @@ def _asks_for_other_key(client: httpx.Client, url: str, key: str, limit: str, ex
         wanted = float(limit)
     except ValueError:
         return None
-    status, body = _budget(client, url, key)
+    status, body, cause = _budget_result(client, url, key)
+    if status == 0:
+        raise _unreachable(url, f"Could not read the stored key's limit ({cause}). Nothing was changed.")
+    if may_answer_later(status):
+        raise _unreachable(
+            url, f"Otari at {url} answered HTTP {status} for the stored key's limit. Try again in a moment."
+        )
     if status != httpx.codes.OK:
         return f"The stored key may not read its own limit and you asked for {_usd(wanted)}"
+    if not lists_limits(body):
+        raise _unreachable(url, f"Otari at {url} gave an answer this cannot read for the stored key's limit.")
     cap = _own_cap(body)
     if cap is None:
         return f"The stored key has no limit and you asked for {_usd(wanted)}"
@@ -382,7 +391,7 @@ def _funding_refusal(response: httpx.Response) -> tuple[bool, str | None]:
     leaves the wording.
     """
     detail = ""
-    with contextlib.suppress(ValueError):
+    with contextlib.suppress(ValueError, AttributeError):
         detail = str(response.json().get("detail", ""))
     code = response.headers.get("Otari-Error-Code", "")
     if code != "insufficient_funds" and "insufficient funds" not in detail.lower():
@@ -416,7 +425,7 @@ def _test_request(client: httpx.Client, url: str, key: str, model: str) -> TestR
     request_id = response.headers.get("otari-request-id")
     if response.status_code != httpx.codes.OK:
         detail = ""
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, AttributeError):
             detail = str(response.json().get("detail", ""))
         no_funds, funding_url = _funding_refusal(response)
         unavailable = _nothing_answered(response.status_code, response.text if not detail else detail)
@@ -915,7 +924,11 @@ def _read_adopted_key() -> str:
 )
 @click.option("--no-browser", is_flag=True, help="Print the approval link without opening it.")
 @click.option("--no-test", is_flag=True, help="Skip the test request.")
-@click.option("--yes", is_flag=True, help="Accepted for scripts and agents. The command never asks a question.")
+@click.option(
+    "--yes",
+    is_flag=True,
+    help="Accepted for scripts and agents. Has no effect; name tools with --tool to skip the checklist.",
+)
 @click.option(
     "--wait",
     "wait",
@@ -1906,8 +1919,7 @@ def _current_settings(manifest: dict[str, Any], key: str | None, *, store: KeySt
 
 
 def _moved_start(manifest: dict[str, Any], start: str, chat: picker.Catalog) -> str | None:
-    retired = manifest.get("model") == picker.RETIRED_START and picker.saved_start(manifest) is None
-    if not retired or start == picker.RETIRED_START:
+    if not picker.on_retired_start(manifest) or start == picker.RETIRED_START:
         return None
     back = f" To go back, run otari setup --model {picker.RETIRED_START}." if picker.RETIRED_START in chat else ""
     return (
@@ -2202,7 +2214,7 @@ def pi(arguments: tuple[str, ...]) -> None:
         if receipts_on():
             env.setdefault(RECEIPTS_ENV, RECEIPTS_MANAGED)
         pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or _home() / ".pi" / "agent")
-        login = _read_state(pi_dir / "auth.json")
+        login = read_state(pi_dir / "auth.json")
         if login and login.get("otari"):
             click.echo(
                 "pi has its own saved Otari login, which it uses instead of this machine's key. "
@@ -2249,7 +2261,9 @@ def _uninstall_hint() -> str:
 @click.option("--url", help="The Otari API address. Default: the one the last setup used.")
 def logout(url: str | None) -> None:
     """Revoke the stored key and remove everything `otari setup` wrote."""
-    base = _resolve_url(url)
+    # The setup's own address comes before OTARI_URL, which names the gateway hooks report to.
+    saved = _read_manifest().get("url")
+    base = _resolve_url(url or saved)
     store = KeyStore(base)
     removed: list[Path] = []
     # Before the key is revoked: a waiter left running would mint a new one after this command.
@@ -2287,6 +2301,12 @@ def logout(url: str | None) -> None:
             click.echo(ui.dim("  It may still work. Revoke it at ") + ui.link(manage_url))
         if store.uses_keychain:
             click.echo(ui.dim(f"  Removed from {store.where}"))
+    elif saved or url:
+        keys_dir = _state_dir() / "keys"
+        earlier = sorted(keys_dir.glob("*.key")) if keys_dir.is_dir() else []
+        click.echo(ui.warn(f"No key was saved for {base}, so none was revoked."))
+        for path in earlier:
+            click.echo(ui.dim(f"  A key for another address is still saved in {_tilde(path) if _tty() else path}."))
     skill_records = _read_manifest().get("skills") or []
     candidates = [Path(name) for name in _read_manifest().get("files", [])] + [
         _manifest_path(),

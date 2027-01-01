@@ -8,6 +8,8 @@ and what it answers is set per test.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -17,9 +19,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from gateway.adapters.billing_adapter import NullBillingAdapter
 from gateway.adapters.file_storage_adapter import LocalDirFileStore
+from gateway.api.routes import code_execution
+from gateway.api.routes._passthrough import resolve_passthrough_user_id
 from gateway.api.routes.code_execution import SANDBOX_RUNS_NO_PYTHON_DETAIL
 from gateway.core.config import (
     API_KEY_HEADER,
@@ -29,13 +36,24 @@ from gateway.core.config import (
     GatewayConfig,
     SandboxEnvironmentConfig,
 )
-from gateway.core.error_codes import ERROR_CODE_HEADER, INSUFFICIENT_FUNDS
+from gateway.core.error_codes import BUDGET_EXCEEDED, ERROR_CODE_HEADER, INSUFFICIENT_FUNDS
+from gateway.models.budgets import BudgetReservation
+from gateway.models.usage import UsageLog
+from gateway.models.users import User
 from gateway.ports.billing_port import InsufficientFundsError
-from gateway.ports.code_execution_port import SandboxFileEntry, SandboxNotReachableError, SandboxSessionGoneError
+from gateway.ports.code_execution_port import (
+    SandboxFileEntry,
+    SandboxNotReachableError,
+    SandboxSessionGoneError,
+    SandboxUnavailableError,
+)
+from gateway.services.budgets import ReservationHandle, reconcile_reservation, refund_reservation
 from gateway.services.code_execution import CONTAINER_ID_PREFIX, SandboxContainerRegistry
-from gateway.services.tools._code_execution_admission import SANDBOX_NOT_ENABLED_DETAIL
+from gateway.services.log_writer import SingleLogWriter
+from gateway.services.tools._code_execution_admission import SANDBOX_NOT_ENABLED_DETAIL, DeclaredCodeExecution
 from gateway.types.code_execution import CodeExecutionResult, ResultBlock
 
+from ._interrupts import HELD_USER, Request, capped_key, claimed_containers, ending_badly, holdings
 from .conftest import ALL_SERVICE_KEY_SCOPES
 
 _SANDBOX_URL = "http://127.0.0.1:9999/sandbox"
@@ -638,8 +656,8 @@ def test_a_service_key_bills_the_end_user_it_names(
     users = client.get(f"{API_ROOT}/users", params={"parent_user_id": "code-service"}, headers=master_key_header).json()
     end_user = next(user for user in users if user["external_id"] == "fxa-123")
     assert end_user["budget_id"] == budget["budget_id"]
-    (row,) = _rows(client, master_key_header, end_user["user_id"])
-    assert row["status"] == "success"
+    rows = _rows(client, master_key_header, end_user["user_id"])
+    assert sorted(row["status"] for row in rows) == ["error", "success"]
     assert _rows(client, master_key_header, "code-service") == [], "the key's owner is billed for nothing"
 
 
@@ -890,3 +908,342 @@ def test_the_listing_refuses_a_page_out_of_range(
     client: TestClient, port: _FakePort, environments: None, api_key_header: dict[str, str], params: dict[str, int]
 ) -> None:
     assert client.get(_ENVIRONMENTS, params=params, headers=api_key_header).status_code == 422
+
+
+def test_a_run_cancelled_while_it_is_recorded_is_still_charged(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    budget = client.post(f"{API_ROOT}/budgets", json={"max_budget": 100.0}, headers=master_key_header).json()
+    created = client.post(
+        f"{API_ROOT}/users",
+        json={"user_id": "stopped", "budget_id": budget["budget_id"]},
+        headers=master_key_header,
+    )
+    assert created.status_code == 200, created.text
+    requests: list[asyncio.Task[Any] | None] = []
+    execute, put = _FakeSession.execute, SingleLogWriter.put
+
+    async def executing(session: _FakeSession, code: str, **kwargs: Any) -> ResultBlock:
+        requests.append(asyncio.current_task())
+        return await execute(session, code, **kwargs)
+
+    async def cancelling_put(writer: SingleLogWriter, log: UsageLog) -> bool:
+        (request,) = requests
+        assert request is not None
+        request.cancel()
+        await asyncio.sleep(0.05)
+        return await put(writer, log)
+
+    with (
+        patch.object(_FakeSession, "execute", executing),
+        patch.object(SingleLogWriter, "put", cancelling_put),
+        pytest.raises((asyncio.CancelledError, concurrent.futures.CancelledError)),
+    ):
+        client.post(_ENDPOINT, json={"code": "print(1)", "user": "stopped"}, headers=master_key_header)
+
+    session = db_session_factory()
+    try:
+        spend, reserved = session.execute(
+            text("SELECT spend, reserved FROM users WHERE user_id = :user"), {"user": "stopped"}
+        ).one()
+    finally:
+        session.close()
+    assert (spend, reserved) == (Decimal("0.005"), 0)
+    (row,) = _rows(client, master_key_header, "stopped")
+    assert row["status"] == "success"
+
+
+# Each await between the container claim and the answer: (owner, name, the call that is stopped,
+# whether that call lands before the stop). From "outputs" on, the command has run.
+_RUN_AWAITS: dict[str, tuple[Any, str, int, bool]] = {
+    "claim": (DeclaredCodeExecution, "admit", 1, True),
+    "rate": (code_execution, "resolve_tool_rate", 1, False),
+    "reserve": (code_execution, "reserve_budget", 1, True),
+    "funds-gate": (NullBillingAdapter, "require_funds_on_deposit", 1, False),
+    "commit": (code_execution, "release_session", 1, True),
+    "execute": (_FakeSession, "execute", 1, False),
+    "error-row": (SingleLogWriter, "put", 1, False),
+    "outputs": (_FakeSession, "list_files", 2, False),
+    "close": (SandboxContainerRegistry, "record", 1, False),
+    "record": (SingleLogWriter, "put", 1, False),
+}
+_RAN = {"outputs", "close", "record"}
+
+
+@pytest.mark.parametrize(
+    ("awaited", "how"),
+    [
+        *((awaited, "cancelled") for awaited in _RUN_AWAITS),
+        ("execute", "twice"),
+        ("error-row", "twice"),
+    ],
+)
+def test_a_run_stopped_part_way_holds_nothing_and_is_charged_once_it_ran(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    tmp_file_store: None,
+    awaited: str,
+    how: str,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    headers = capped_key(client, master_key_header)
+    first = client.post(_ENDPOINT, json={"code": "print(1)", "container": "auto"}, headers=headers)
+    assert first.status_code == 200, first.text
+    resumed = {"code": "print(1)", "container": first.headers["Otari-Container-Id"]}
+    spent, _ = holdings(db_session_factory)
+    port.unreachable = awaited == "error-row"
+    request = Request()
+    owner, name, nth, landed = _RUN_AWAITS[awaited]
+    stopped = request.stopping(getattr(owner, name), nth=nth, landed=landed)
+    undoing: Any = refund_reservation
+    if how == "twice":
+        undoing = request.stopping(undoing)
+
+    with (
+        patch.object(
+            code_execution,
+            "resolve_passthrough_user_id",
+            request.remembering(resolve_passthrough_user_id),
+        ),
+        patch.object(owner, name, stopped),
+        patch.object(code_execution, "refund_reservation", undoing),
+        ending_badly(),
+    ):
+        client.post(_ENDPOINT, json=resumed, headers=headers)
+
+    assert request.stopped == (2 if how == "twice" else 1)
+    spend, statuses = holdings(db_session_factory)
+    charged = awaited in _RAN
+    assert spend - spent == (Decimal("0.005") if charged else 0)
+    before_reserving = awaited in {"claim", "rate"}
+    expected = ["settled"] if before_reserving else ["settled", "settled" if charged else "released"]
+    assert sorted(statuses) == sorted(expected)
+    assert claimed_containers(db_session_factory) == 0
+
+
+@pytest.mark.parametrize(
+    ("failure", "status_code"),
+    [(SandboxNotReachableError("listing failed"), 502), (SandboxUnavailableError(), 503)],
+    ids=["unreachable", "unavailable"],
+)
+def test_a_run_whose_output_cannot_be_fetched_is_not_charged(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    tmp_file_store: None,
+    failure: SandboxNotReachableError,
+    status_code: int,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    headers = capped_key(client, master_key_header)
+    spent, _ = holdings(db_session_factory)
+
+    async def lost_after_the_run(_session: _FakeSession) -> list[SandboxFileEntry]:
+        if not port.executed:
+            return []
+        raise failure
+
+    with patch.object(_FakeSession, "list_files", lost_after_the_run):
+        response = client.post(_ENDPOINT, json={"code": "print(1)"}, headers=headers)
+
+    assert response.status_code == status_code, response.text
+    assert len(port.executed) == 1
+    spend, statuses = holdings(db_session_factory)
+    assert (spend - spent, statuses) == (Decimal(0), ["released"])
+    (row,) = _rows(client, master_key_header, "held")
+    assert (row["status"], row["status_code"], row["cost"]) == ("error", status_code, None)
+    assert row["billing_meters"] == {"tools": {"code_execution": {"billed": 0, "errors": 1}}}
+
+
+@pytest.mark.parametrize("unsaved", ["usage-row", "charge"])
+def test_a_cancelled_run_whose_charge_cannot_be_saved_gives_its_hold_back(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    tmp_file_store: None,
+    unsaved: str,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    headers = capped_key(client, master_key_header)
+    first = client.post(_ENDPOINT, json={"code": "print(1)", "container": "auto"}, headers=headers)
+    assert first.status_code == 200, first.text
+    resumed = {"code": "print(1)", "container": first.headers["Otari-Container-Id"]}
+    spent, _ = holdings(db_session_factory)
+    request = Request()
+    owner, name = (SingleLogWriter, "put") if unsaved == "usage-row" else (code_execution, "reconcile_reservation")
+    down = AsyncMock(side_effect=OperationalError("COMMIT", {}, Exception("down")))
+
+    with (
+        patch.object(code_execution, "resolve_passthrough_user_id", request.remembering(resolve_passthrough_user_id)),
+        patch.object(SandboxContainerRegistry, "record", request.stopping(SandboxContainerRegistry.record)),
+        patch.object(owner, name, down),
+        ending_badly(),
+    ):
+        client.post(_ENDPOINT, json=resumed, headers=headers)
+
+    assert request.stopped == 1
+    spend, statuses = holdings(db_session_factory)
+    assert (spend - spent, sorted(statuses)) == (Decimal(0), ["released", "settled"])
+    assert claimed_containers(db_session_factory) == 0
+
+
+def test_a_refund_that_fails_still_frees_the_resumed_container(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    db_session_factory: Any,
+    tmp_file_store: None,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    headers = capped_key(client, master_key_header)
+    first = client.post(_ENDPOINT, json={"code": "print(1)", "container": "auto"}, headers=headers)
+    assert first.status_code == 200, first.text
+    resumed = {"code": "print(1)", "container": first.headers["Otari-Container-Id"]}
+    request = Request()
+    gate = NullBillingAdapter.require_funds_on_deposit
+
+    async def broken(db: AsyncSession, handle: ReservationHandle) -> None:
+        await db.execute(text("SELECT 1/0"))
+
+    with (
+        patch.object(code_execution, "resolve_passthrough_user_id", request.remembering(resolve_passthrough_user_id)),
+        patch.object(NullBillingAdapter, "require_funds_on_deposit", request.stopping(gate)),
+        patch.object(code_execution, "refund_reservation", broken),
+        ending_badly(),
+    ):
+        client.post(_ENDPOINT, json=resumed, headers=headers)
+
+    assert request.stopped == 1
+    assert claimed_containers(db_session_factory) == 0
+
+
+def _held(db_session_factory: Any, user_id: str) -> tuple[Decimal, Decimal, list[str]]:
+    with db_session_factory() as db:
+        spend, reserved = db.execute(select(User.spend, User.reserved).where(User.user_id == user_id)).one()
+        statuses = db.scalars(select(BudgetReservation.status).where(BudgetReservation.user_id == user_id))
+        return spend, reserved, sorted(statuses)
+
+
+@pytest.mark.parametrize("budgeted", [True, False], ids=["budgeted", "no-budget"])
+@pytest.mark.parametrize(
+    ("lands", "cancelled"),
+    [
+        *((lands, cancelled) for lands in ((False,), (True,), (False, False), (True, True)) for cancelled in (0, 1)),
+        ((False, False), 2),
+        ((True, True), 2),
+    ],
+)
+def test_a_run_whose_charge_reports_failure_is_charged_once_or_given_back(
+    client: TestClient,
+    port: _FakePort,
+    master_key_header: dict[str, str],
+    api_key_header: dict[str, str],
+    api_key_obj: dict[str, Any],
+    db_session_factory: Any,
+    budgeted: bool,
+    lands: tuple[bool, ...],
+    cancelled: int,
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    headers = capped_key(client, master_key_header) if budgeted else api_key_header
+    user_id = HELD_USER if budgeted else api_key_obj["user_id"]
+    request = Request()
+    reconcile = reconcile_reservation
+    failing = list(lands)
+    stops = cancelled
+
+    async def flaky(db: AsyncSession, handle: ReservationHandle, cost: Decimal) -> None:
+        nonlocal stops
+        if stops:
+            stops -= 1
+            await request.cancel()
+        if not failing:
+            await reconcile(db, handle, cost)
+            return
+        if failing.pop(0):
+            await reconcile(db, handle, cost)
+        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+
+    with (
+        patch.object(code_execution, "resolve_passthrough_user_id", request.remembering(resolve_passthrough_user_id)),
+        patch.object(code_execution, "reconcile_reservation", flaky),
+        ending_badly(),
+    ):
+        client.post(_ENDPOINT, json={"code": "print(1)"}, headers=headers)
+
+    spend, reserved, statuses = _held(db_session_factory, user_id)
+    charged = len(lands) == 1 or any(lands)
+    assert (spend, reserved) == (Decimal("0.005") if charged else Decimal(0), Decimal(0))
+    # A user with no budget holds nothing, so only the charge itself writes a ledger row.
+    assert statuses == (["settled"] if charged else ["released"] if budgeted else [])
+
+
+def test_a_charge_tried_again_is_keyed_so_the_payer_takes_it_once(
+    client: TestClient, port: _FakePort, master_key_header: dict[str, str], api_key_header: dict[str, str]
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    reconcile = reconcile_reservation
+    calls = 0
+
+    async def lost_once(db: AsyncSession, handle: ReservationHandle, cost: Decimal) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("COMMIT", {}, Exception("connection lost"))
+        await reconcile(db, handle, cost)
+
+    with (
+        patch.object(NullBillingAdapter, "charge", AsyncMock()) as charge,
+        patch.object(code_execution, "reconcile_reservation", lost_once),
+    ):
+        resp = client.post(_ENDPOINT, json={"code": "print(1)"}, headers=api_key_header)
+
+    assert resp.status_code == 200, resp.text
+    keys = [call.kwargs["idempotency_key"] for call in charge.await_args_list]
+    assert len(keys) == 2
+    assert keys[0] is not None
+    assert keys[0] == keys[1]
+
+
+def _refusals(db_session_factory: Any) -> list[tuple[str, int | None, str | None, str | None]]:
+    with db_session_factory() as db:
+        rows = db.scalars(select(UsageLog).where(UsageLog.endpoint == _USAGE_LABEL))
+        return [(row.status, row.status_code, row.error_code, row.user_id) for row in rows]
+
+
+def test_a_run_refused_over_budget_is_recorded(
+    client: TestClient, port: _FakePort, master_key_header: dict[str, str], db_session_factory: Any
+) -> None:
+    _price(client, master_key_header, 5000.0)
+    budget = client.post(f"{API_ROOT}/budgets", json={"max_budget": 0.001}, headers=master_key_header).json()
+    user = {"user_id": "broke", "budget_id": budget["budget_id"]}
+    assert client.post(f"{API_ROOT}/users", json=user, headers=master_key_header).status_code == 200
+
+    resp = client.post(_ENDPOINT, json={"code": "print(1)", "user": "broke"}, headers=master_key_header)
+
+    assert resp.status_code == 403, resp.text
+    assert _refusals(db_session_factory) == [("error", 403, BUDGET_EXCEEDED, "broke")]
+    assert port.executed == []
+
+
+def test_a_run_naming_another_keys_user_is_recorded_against_the_key(
+    client: TestClient,
+    port: _FakePort,
+    api_key_header: dict[str, str],
+    api_key_obj: dict[str, Any],
+    db_session_factory: Any,
+) -> None:
+    resp = client.post(_ENDPOINT, json={"code": "print(1)", "user": "someone-else"}, headers=api_key_header)
+
+    assert resp.status_code == 403, resp.text
+    code = resp.headers.get(ERROR_CODE_HEADER)
+    assert _refusals(db_session_factory) == [("error", 403, code, api_key_obj["user_id"])]
+    assert port.executed == []

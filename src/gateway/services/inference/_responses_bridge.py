@@ -29,12 +29,14 @@ from openai.types.responses import (
     ResponseOutputItemDoneEvent,
     ResponseReasoningTextDeltaEvent,
     ResponseReasoningTextDoneEvent,
+    ResponseRefusalDeltaEvent,
+    ResponseRefusalDoneEvent,
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
 )
 from pydantic import BaseModel, TypeAdapter
 
-from gateway.core.usage import provider_web_searches_of
+from gateway.core.usage import provider_web_searches_of, reported_cache_read_tokens_of
 from gateway.log_config import logger
 from gateway.services.inference._upstream_errors import (
     upstream_body_message,
@@ -42,7 +44,7 @@ from gateway.services.inference._upstream_errors import (
     upstream_exception_shape,
 )
 from gateway.services.inference._upstream_user import END_USER_OVERRIDES_FIELD, chat_user_fields, end_user_fields
-from gateway.services.providers import acompletion
+from gateway.services.providers import acompletion, recording_dropped_hints
 from gateway.services.tools import is_anthropic_web_search_tool
 from gateway.streaming import IncompleteStreamError, leave_cut_round
 
@@ -135,6 +137,8 @@ _STREAM_EVENTS: dict[str, type[BaseModel]] = {
     "response.content_part.done": ResponseContentPartDoneEvent,
     "response.output_text.delta": ResponseTextDeltaEvent,
     "response.output_text.done": ResponseTextDoneEvent,
+    "response.refusal.delta": ResponseRefusalDeltaEvent,
+    "response.refusal.done": ResponseRefusalDoneEvent,
     "response.reasoning_text.delta": ResponseReasoningTextDeltaEvent,
     "response.reasoning_text.done": ResponseReasoningTextDoneEvent,
     "response.function_call_arguments.delta": ResponseFunctionCallArgumentsDeltaEvent,
@@ -316,14 +320,17 @@ def _plan_chat_completion(kwargs: dict[str, Any]) -> tuple[dict[str, Any], _Resp
 async def _run_chat_completion(
     completion_kwargs: dict[str, Any], echo: _ResponseEcho, *, native_capture: NativeToolCapture | None = None
 ) -> Response | AsyncIterator[ResponseStreamEvent]:
+    with recording_dropped_hints() as dropped:
+        answer = await acompletion(**completion_kwargs)
+    echo.fields.update(dict.fromkeys(dropped & {"temperature", "top_p"}))
     if completion_kwargs.get("stream"):
-        chunks = await acompletion(**completion_kwargs)
-        assert not isinstance(chunks, ChatCompletion)
+        assert not isinstance(answer, ChatCompletion)
+        chunks = answer
         if native_capture is not None:
             chunks = native_capture.stream_original(chunks)
         return _stream_events(chunks, echo)
-    completion = await acompletion(**completion_kwargs)
-    assert isinstance(completion, ChatCompletion)
+    assert isinstance(answer, ChatCompletion)
+    completion = answer
     if native_capture is not None:
         native_capture.observe_original(completion)
     return _completion_to_response(completion, echo)
@@ -439,6 +446,9 @@ def _messages(
         return messages
     # Chat tool replies are text-only and must stay together after parallel calls.
     tool_images: list[dict[str, Any]] = []
+    # Later calls join this turn until every call in it has a result.
+    turn: dict[str, Any] | None = None
+    unanswered: set[str] = set()
 
     def flush_tool_images() -> None:
         if tool_images:
@@ -453,13 +463,20 @@ def _messages(
         if not isinstance(item, dict):
             raise UnsupportedParameterError("input", provider, _BRIDGE_NOTE)
         item_type = item.get("type") or ("message" if "role" in item else None)
-        if item_type not in ("function_call_output", "reasoning"):
-            flush_tool_images()
         if item_type == "message":
+            flush_tool_images()
             messages.append(_chat_message(item, provider))
+            turn = messages[-1] if messages[-1]["role"] == "assistant" else None
+            unanswered.clear()
         elif item_type == "function_call":
-            _append_tool_call(messages, item, provider, identities)
+            if turn is None or (messages[-1] is not turn and not unanswered):
+                flush_tool_images()
+                turn = {"role": "assistant", "content": None}
+                messages.append(turn)
+            turn.setdefault("tool_calls", []).append(_chat_tool_call(item, provider, identities))
+            unanswered.add(str(item.get("call_id")))
         elif item_type == "function_call_output":
+            unanswered.discard(str(item.get("call_id")))
             messages.append(
                 {
                     "role": "tool",
@@ -530,9 +547,9 @@ def _qualified_name(namespace: str, name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", qualified[:47]) + "_" + digest
 
 
-def _append_tool_call(
-    messages: list[dict[str, Any]], item: dict[str, Any], provider: str, identities: dict[str, tuple[str | None, str]]
-) -> None:
+def _chat_tool_call(
+    item: dict[str, Any], provider: str, identities: dict[str, tuple[str | None, str]]
+) -> dict[str, Any]:
     name, namespace = item.get("name"), item.get("namespace")
     if isinstance(name, str):
         identity = (namespace, name)
@@ -540,15 +557,11 @@ def _append_tool_call(
             name = _qualified_name(namespace, name)
         if identities.setdefault(name, identity) != identity:
             raise UnsupportedParameterError("ambiguous namespace tool", provider, _BRIDGE_NOTE)
-    call = {
+    return {
         "id": item.get("call_id"),
         "type": "function",
         "function": {"name": name, "arguments": item.get("arguments") or "{}"},
     }
-    if messages and messages[-1].get("role") == "assistant":
-        messages[-1].setdefault("tool_calls", []).append(call)
-        return
-    messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
 
 
 def _chat_tools(tools: list[Any], provider: str, echo: _ResponseEcho) -> list[dict[str, Any]]:
@@ -717,7 +730,10 @@ class _ResponseEcho:
             "output": output,
             "usage": _responses_usage(usage),
         }
-        return Response.model_validate(body)
+        response = Response.model_validate(body)
+        if response.usage is not None and reported_cache_read_tokens_of(usage) is None:
+            response.usage.input_tokens_details.model_fields_set.discard("cached_tokens")
+        return response
 
 
 _INCOMPLETE_REASONS = {"length": "max_output_tokens", "content_filter": "content_filter"}
@@ -833,7 +849,7 @@ class _StreamTranslator:
         self.reasoning: tuple[int, str] | None = None
         self.reasoning_text = ""
         self.text: tuple[int, str] | None = None
-        self.text_value = ""
+        self.text_parts: list[dict[str, Any]] = []
         self.tool_calls: dict[int, _ToolCallState] = {}
         self.finish_reason: str | None = None
         self.usage: Any = None
@@ -881,9 +897,10 @@ class _StreamTranslator:
             reasoning = getattr(delta, "reasoning", None)
             if reasoning is not None and reasoning.content:
                 events.extend(self._reasoning_delta(reasoning.content))
-            text = (delta.content or "") + (delta.refusal or "")
-            if text:
-                events.extend(self._text_delta(text))
+            if delta.content:
+                events.extend(self._text_delta("output_text", delta.content))
+            if delta.refusal:
+                events.extend(self._text_delta("refusal", delta.refusal))
             for call in delta.tool_calls or []:
                 events.extend(self._tool_call_delta(call))
             if choice.finish_reason:
@@ -949,47 +966,59 @@ class _StreamTranslator:
             return []
         index, item_id = self.reasoning
         self.reasoning = None
-        item = _reasoning_item(item_id, self.reasoning_text, "completed")
+        text, self.reasoning_text = self.reasoning_text, ""
+        item = _reasoning_item(item_id, text, "completed")
         self.output[index] = item
-        part = {"type": "reasoning_text", "text": self.reasoning_text}
+        part = {"type": "reasoning_text", "text": text}
         return [
             self._event(
                 "response.reasoning_text.done",
                 item_id=item_id,
                 output_index=index,
                 content_index=0,
-                text=self.reasoning_text,
+                text=text,
             ),
             self._event("response.content_part.done", item_id=item_id, output_index=index, content_index=0, part=part),
             self._event("response.output_item.done", output_index=index, item=item),
         ]
 
-    def _text_delta(self, delta: str) -> list[ResponseStreamEvent]:
+    def _text_delta(self, kind: str, delta: str) -> list[ResponseStreamEvent]:
+        """``kind`` is the content part's type, ``output_text`` or ``refusal``."""
         events = self._close_reasoning()
         if self.text is None:
             item_id = _new_id("msg")
             index, added = self._open_item(_message_item(item_id, None, "in_progress"))
             self.text = (index, item_id)
-            events += [
-                added,
+            self.text_parts = []
+            events.append(added)
+        index, item_id = self.text
+        field = "refusal" if kind == "refusal" else "text"
+        extras: dict[str, Any] = {} if kind == "refusal" else {"logprobs": []}
+        content_index = next((i for i, part in enumerate(self.text_parts) if part["type"] == kind), None)
+        if content_index is None:
+            content_index = len(self.text_parts)
+            part = {"type": kind, field: "", **extras}
+            if kind == "output_text":
+                part["annotations"] = []
+            self.text_parts.append(part)
+            events.append(
                 self._event(
                     "response.content_part.added",
                     item_id=item_id,
                     output_index=index,
-                    content_index=0,
-                    part={"type": "output_text", "text": "", "annotations": [], "logprobs": []},
-                ),
-            ]
-        index, item_id = self.text
-        self.text_value += delta
+                    content_index=content_index,
+                    part=dict(part),
+                )
+            )
+        self.text_parts[content_index][field] += delta
         events.append(
             self._event(
-                "response.output_text.delta",
+                f"response.{kind}.delta",
                 item_id=item_id,
                 output_index=index,
-                content_index=0,
+                content_index=content_index,
                 delta=delta,
-                logprobs=[],
+                **extras,
             )
         )
         return events
@@ -999,26 +1028,34 @@ class _StreamTranslator:
             return []
         index, item_id = self.text
         self.text = None
-        item = _message_item(item_id, self.text_value, "completed")
+        item = {**_message_item(item_id, None, "completed"), "content": self.text_parts}
         self.output[index] = item
-        return [
-            self._event(
-                "response.output_text.done",
-                item_id=item_id,
-                output_index=index,
-                content_index=0,
-                text=self.text_value,
-                logprobs=[],
-            ),
-            self._event(
-                "response.content_part.done",
-                item_id=item_id,
-                output_index=index,
-                content_index=0,
-                part=item["content"][0],
-            ),
-            self._event("response.output_item.done", output_index=index, item=item),
-        ]
+        events: list[ResponseStreamEvent] = []
+        for content_index, part in enumerate(self.text_parts):
+            kind = part["type"]
+            done: dict[str, Any] = (
+                {"refusal": part["refusal"]} if kind == "refusal" else {"text": part["text"], "logprobs": []}
+            )
+            events.append(
+                self._event(
+                    f"response.{kind}.done",
+                    item_id=item_id,
+                    output_index=index,
+                    content_index=content_index,
+                    **done,
+                )
+            )
+            events.append(
+                self._event(
+                    "response.content_part.done",
+                    item_id=item_id,
+                    output_index=index,
+                    content_index=content_index,
+                    part=part,
+                )
+            )
+        events.append(self._event("response.output_item.done", output_index=index, item=item))
+        return events
 
     def _tool_call_delta(self, call: Any) -> list[ResponseStreamEvent]:
         state = self.tool_calls.setdefault(call.index, _ToolCallState())

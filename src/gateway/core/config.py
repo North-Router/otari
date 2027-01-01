@@ -119,6 +119,7 @@ ENV_BRIDGED_FIELDS = (
     "web_search_engines",
     "web_search_max_results",
     "web_search_extract",
+    "web_search_intercept",
     "web_search_allow_private_hosts",
     "mcp_private_hosts",
     "web_search_default_tool",
@@ -537,6 +538,9 @@ class GatewayConfig(
         # An empty OTARI_<FIELD> is unset; otherwise a blank OTARI_MASTER_KEY would let an empty
         # bearer token satisfy is_valid_master_key.
         env_ignore_empty=True,
+        # The root model's setting governs printed errors, and a rule across fields quotes a whole
+        # entry, unmasked secrets included.
+        hide_input_in_errors=True,
     )
     host: Annotated[str, Shown(SettingsGroup.SERVER)] = Field(
         default="0.0.0.0", description="Host to bind the server to"
@@ -731,7 +735,9 @@ class GatewayConfig(
     )
     enable_docs: Annotated[bool, Shown(SettingsGroup.GENERAL)] = Field(
         default=True,
-        description="Enable FastAPI docs endpoints (/docs, /redoc, /openapi.json). Enabled by default.",
+        description=(
+            "Serve the API reference at /api/v1/docs, /api/v1/redoc and /api/v1/openapi.json. Enabled by default."
+        ),
     )
     docs_url: Annotated[str | None, Shown(SettingsGroup.GENERAL)] = Field(
         default=None,
@@ -1314,10 +1320,11 @@ class GatewayConfig(
         default=None,
         ge=1,
         description=(
-            "Threads reserved for the guardrails this gateway builds and runs itself. "
-            "any-guardrail calls its vendor synchronously, so a check holds one thread for "
+            "Checks the guardrails this gateway builds and runs itself may run at once. "
+            "any-guardrail calls its vendor synchronously, so a check holds a thread for "
             "its whole deadline and the bound is what stops a hung vendor from taking the "
-            "threads the rest of the process needs. Sized once, so config or environment "
+            "threads the rest of the process needs. One organization may use every place, "
+            "and the pool keeps one thread beyond them. Sized once, so config or environment "
             "only. Does not apply to the remote guardrails service."
         ),
     )
@@ -2368,15 +2375,17 @@ def _coerce_scalar_env(value: str, annotation: Any) -> Any:
 
 
 def _bridge_yaml_fields_to_env(config: GatewayConfig, yaml_set_fields: set[str]) -> None:
-    """os.environ.setdefault keeps an already-set OTARI_<FIELD> winning; booleans are lowercased to
-    the spellings every otari_env() consumer parses.
+    """An already-set OTARI_<FIELD> wins, as every reader treats an empty one as unset; booleans are
+    lowercased to the spellings every otari_env() consumer parses.
     """
     for field_name in yaml_set_fields:
         value = getattr(config, field_name)
         if value is None:
             continue
         serialized = ("true" if value else "false") if isinstance(value, bool) else str(value)
-        os.environ.setdefault(f"{OTARI_ENV_PREFIX}{field_name.upper()}", serialized)
+        env_name = f"{OTARI_ENV_PREFIX}{field_name.upper()}"
+        if not os.environ.get(env_name):
+            os.environ[env_name] = serialized
 
 
 # Fields an empty ``OTARI_<FIELD>`` switches off, where every other field reads an empty variable as unset.

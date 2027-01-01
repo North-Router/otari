@@ -21,6 +21,7 @@ from gateway.services.tools._code_execution_declarations import (
     provider_attempt_kwargs,
     provider_runs_code_natively,
     resolve_code_executor_preference,
+    resolve_request_code_executor,
     with_native_code_execution_tool,
     with_typed_code_execution_tool,
 )
@@ -130,7 +131,11 @@ from gateway.services.tools._sandbox_credential import (
 from gateway.services.tools._screened_backend import ScreenedToolBackend, ToolCallGuard, screened_backend
 from gateway.services.tools._search_provider_catalog import search_provider_catalog
 from gateway.services.tools._search_tool_connection import check_test_input, run_connection_test
-from gateway.services.tools._search_tool_overlay import reset_search_tool_cache, run_search_tool_refresher
+from gateway.services.tools._search_tool_overlay import (
+    record_read_settings,
+    reset_search_tool_cache,
+    run_search_tool_refresher,
+)
 from gateway.services.tools._search_tool_service import (
     ReadToolRate,
     ReadToolSettings,
@@ -139,7 +144,7 @@ from gateway.services.tools._search_tool_service import (
     StageToolSetting,
     ToolRateInForce,
 )
-from gateway.services.tools._search_trace import OTARI_SEARCH_TRACE_FIELD, page_reads, search_trace
+from gateway.services.tools._search_trace import page_reads, search_trace
 from gateway.services.tools._tool_prices import (
     PricedTool,
     admitted_tools,
@@ -281,7 +286,6 @@ __all__ = [
     "screened_backend",
     "CONTAINER_GONE_DETAIL_TEMPLATE",
     "MAX_USES_EXCEEDED_ERROR",
-    "OTARI_SEARCH_TRACE_FIELD",
     "OTARI_TOOL_CALLS_FIELD",
     "SERVER_TOOL_USE_ID_PREFIX",
     "WEB_SEARCH_CALL_ID_PREFIX",
@@ -384,6 +388,7 @@ __all__ = [
     "read_web_search_max_uses",
     "refuse_shadowed_builtin_tools",
     "resolve_code_executor_preference",
+    "resolve_request_code_executor",
     "with_native_code_execution_tool",
     "with_provider_web_searches",
     "with_typed_code_execution_tool",
@@ -400,6 +405,7 @@ __all__ = [
     "SearchToolService",
     "StageToolSetting",
     "check_test_input",
+    "record_read_settings",
     "reset_search_tool_cache",
     "run_connection_test",
     "run_search_tool_refresher",

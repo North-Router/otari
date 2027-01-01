@@ -105,8 +105,7 @@ async def confirm_reset(
 ) -> None:
     """Complete a password reset, or choose a first password. Single-use: the token stops working after this.
 
-    Not throttled with the address-bearing routes, for the reason the
-    verification route gives: the token is the proof.
+    Not throttled with the address-bearing routes: the token is the proof.
 
     A reset of an account that could already sign in mails its owner a notice of
     the change, with its time and the IP address it came from, and says so when

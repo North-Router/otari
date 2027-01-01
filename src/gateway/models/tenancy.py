@@ -33,8 +33,6 @@ ORGANIZATION_MEMBER_STATUSES = {"active", "suspended"}
 WORKSPACE_MEMBER_ROLES = {"owner", "admin", "member", "viewer"}
 WORKSPACE_MEMBER_STATUSES = {"active", "invited", "suspended"}
 
-WorkspaceActivationClassification = Literal["eligible", "internal", "automated", "migrated", "enterprise_assisted"]
-
 # A ``Literal`` puts the allowed values in the OpenAPI schema and generated dashboard client, which
 # a ``field_validator`` on ``str`` does not; table columns stay ``str``.
 OrganizationMemberRole = Literal["owner", "admin", "member", "viewer"]
@@ -275,11 +273,6 @@ class OrganizationPublic(OrganizationBase):
     private_inference_enabled: bool | None = None
     created_at: datetime
     updated_at: datetime | None = None
-
-
-class OrganizationsPublic(SQLModel):
-    data: list[OrganizationPublic]
-    count: int
 
 
 class Organization(OrganizationBase, PrimaryKeyMixin, CreatedAtMixin, UpdatedAtMixin, table=True):
@@ -621,11 +614,6 @@ class OrganizationMemberPublic(OrganizationMemberBase):
     updated_at: datetime | None = None
 
 
-class OrganizationMembersPublic(SQLModel):
-    data: list[OrganizationMemberPublic]
-    count: int
-
-
 class MemberCeilingPublic(SQLModel):
     """The spend ceiling on one workspace membership, as the roster reports it.
 
@@ -687,13 +675,10 @@ class ActiveOrganizationMemberPublic(SQLModel):
 
     ``attribution_user_id`` is the addition the platform has no counterpart for.
     Keys, budgets, and usage attach to the gateway's string-keyed ``users`` row,
-    not to this UUID identity, so this carries the ``user_id`` a caller passes to
-    when minting a key for this member. It is null when no usable row
-    exists (nobody minted one, or it was soft-deleted through
-    soft-deleted), which is the signal not to offer this member as a key
-    owner: key creation would refuse. How the two ids converge is the open
-    question in otari-ai#1727; this field is the join until it is answered, and
-    is what lets either answer land without the dashboard changing.
+    not to this UUID identity, so this carries the ``user_id`` a caller passes when
+    minting a key for this member. It is null when no usable row
+    exists (nobody minted one, or it was soft-deleted), which is the signal not to
+    offer this member as a key owner: key creation would refuse.
     """
 
     organization_member_id: uuid.UUID | None = None
@@ -1028,10 +1013,6 @@ class WorkspaceMemberBase(SQLModel):
         return _validate_membership(value, allowed=WORKSPACE_MEMBER_STATUSES, kind="workspace member status")
 
 
-class WorkspaceMemberCreate(WorkspaceMemberBase):
-    pass
-
-
 class WorkspaceMemberUpdate(SQLModel):
     role: str | None = Field(default=None, max_length=32)
     status: str | None = Field(default=None, max_length=32)
@@ -1120,7 +1101,6 @@ MAX_CREDENTIAL_ID_LENGTH = 1364
 # No longer, because until it expires the row is a live half of an in-flight sign-in.
 OAUTH_STATE_TTL_SECONDS = 600
 
-WebAuthnCeremony = Literal["registration", "authentication"]
 WEBAUTHN_CEREMONIES: set[str] = {"registration", "authentication"}
 
 
@@ -1386,29 +1366,24 @@ __all__ = [
     "OrganizationMemberPublic",
     "OrganizationMemberRole",
     "OrganizationMemberUpdate",
-    "OrganizationMembersPublic",
     "OrganizationMembershipContextPublic",
     "OrganizationPublic",
     "OrganizationUpdate",
-    "OrganizationsPublic",
     "SignInMeans",
     "SwitchActiveOrganizationRequest",
     "User",
     "UserCreate",
-    "WebAuthnCeremony",
     "WebAuthnChallenge",
     "WebAuthnCredential",
     "WebAuthnCredentialPublic",
     "WebAuthnCredentialUpdate",
     "WebAuthnCredentialsPublic",
     "Workspace",
-    "WorkspaceActivationClassification",
     "WorkspaceActivationState",
     "WorkspaceAssignmentRequest",
     "WorkspaceCreate",
     "WorkspaceMember",
     "WorkspaceMemberActivationState",
-    "WorkspaceMemberCreate",
     "WorkspaceMemberPublic",
     "WorkspaceMemberUpdate",
     "WorkspaceMemberRole",

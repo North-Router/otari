@@ -51,6 +51,39 @@ describe("PeekPanel", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
   })
 
+  it("closes again after a walk away and back in the middle of an exit", async () => {
+    const onClose = vi.fn()
+    const panel = (recordKey: string) => (
+      <PeekPanel
+        label="Request detail"
+        kind="Request"
+        noun="request"
+        recordKey={recordKey}
+        onClose={onClose}
+      >
+        <p>Body</p>
+      </PeekPanel>
+    )
+    const { rerender } = render(panel("r1"))
+    const shown = () =>
+      screen
+        .getByRole("complementary", { name: "Request detail" })
+        .className.includes("translate-x-0")
+    await waitFor(() => expect(shown()).toBe(true))
+
+    await userEvent.keyboard("{Escape}")
+    expect(shown()).toBe(false)
+    await userEvent.keyboard("j")
+    rerender(panel("r2"))
+    await userEvent.keyboard("k")
+    rerender(panel("r1"))
+
+    // Still on screen, because the exit was interrupted rather than finished.
+    await waitFor(() => expect(shown()).toBe(true))
+    await userEvent.keyboard("{Escape}")
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+  })
+
   it("leaves Escape to a field", async () => {
     const { onClose } = renderPanel({}, <input aria-label="Search" />)
     await userEvent.click(screen.getByRole("textbox", { name: "Search" }))
@@ -81,6 +114,25 @@ describe("PeekPanel", () => {
     expect(screen.getByRole("button", { name: "Next request" })).toBeDisabled()
     await userEvent.keyboard("kj")
   })
+
+  it.each(["Alt", "Meta", "Control"])(
+    "leaves %s with an arrow to the browser on its resize edge",
+    async (modifier) => {
+      const user = userEvent.setup()
+      renderPanel()
+      const edge = screen.getByRole("separator", {
+        name: "Resize request panel",
+      })
+      const width = edge.getAttribute("aria-valuenow")
+      edge.focus()
+
+      await user.keyboard(`{${modifier}>}{ArrowLeft}{/${modifier}}`)
+      expect(edge).toHaveAttribute("aria-valuenow", width)
+
+      await user.keyboard("{ArrowLeft}")
+      expect(edge).not.toHaveAttribute("aria-valuenow", width)
+    },
+  )
 
   it("toggles between Expand and Collapse", async () => {
     renderPanel()

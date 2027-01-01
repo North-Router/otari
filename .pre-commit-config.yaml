@@ -3,21 +3,21 @@
 repos:
   - repo: local
     hooks:
+      - id: gitleaks-staged
+        name: gitleaks staged diff
+        entry: sh scripts/gitleaks_precommit.sh
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: check-uv-version
         name: uv version pin
         entry: uv run --no-project --no-config --python ">=3.11" python scripts/check_uv_version.py
         language: system
         pass_filenames: false
         always_run: true
-      - id: check-architecture
-        name: architecture check
-        entry: uv run python scripts/check_architecture.py
-        language: system
-        pass_filenames: false
-        always_run: true
-      - id: check-alembic-heads
-        name: alembic single head
-        entry: uv run python scripts/check_alembic_heads.py
+      - id: parallel-checks
+        name: parallel heavy checks
+        entry: sh scripts/run_parallel_checks.sh
         language: system
         pass_filenames: false
         always_run: true

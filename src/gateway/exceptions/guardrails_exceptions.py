@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
@@ -87,8 +88,18 @@ class OrganizationGuardrailArgumentsUnreadableError(TenancyValidationError):
     def __init__(self) -> None:
         super().__init__(
             "This guardrail's stored arguments cannot be read with this gateway's secret key, so it cannot be "
-            "moved to another endpoint, definition or profile. Check the gateway's secret key, or delete the "
-            "guardrail and add it again."
+            "tested with them, or moved to another endpoint, definition or profile. Check the gateway's secret "
+            "key, or delete the guardrail and add it again."
+        )
+
+
+class OrganizationGuardrailCredentialUnreadableError(TenancyValidationError):
+    """A test without the stored credential would not be the check a request runs."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This guardrail's stored credential cannot be read with this gateway's secret key, so it cannot be "
+            "tested. Check the gateway's secret key, or enter the credential again."
         )
 
 
@@ -253,6 +264,14 @@ class AnswerRefused(HTTPException):
         self.usage: CompletionUsage | None = None
 
 
+class RequestRefused(HTTPException):
+    """An input guardrail in block mode refused the request before dispatch."""
+
+    def __init__(self, detail: dict[str, Any], profiles: Sequence[str]) -> None:
+        super().__init__(status.HTTP_403_FORBIDDEN, detail=detail, headers=error_headers(GUARDRAIL_VIOLATION))
+        self.profiles = tuple(profiles)
+
+
 __all__ = [
     "AnswerRefused",
     "OrganizationGuardrailAlreadyExistsError",
@@ -260,6 +279,7 @@ __all__ = [
     "OrganizationGuardrailCheckFailedError",
     "OrganizationGuardrailCredentialNeedsUrlError",
     "OrganizationGuardrailCredentialRequiredError",
+    "OrganizationGuardrailCredentialUnreadableError",
     "OrganizationGuardrailDefinitionAlreadyExistsError",
     "OrganizationGuardrailDefinitionArgumentsError",
     "OrganizationGuardrailDefinitionCheckFailedError",
@@ -279,4 +299,5 @@ __all__ = [
     "OrganizationGuardrailSingleBackendError",
     "OrganizationGuardrailTestsItsDefinitionError",
     "OrganizationGuardrailUnsafeUrlError",
+    "RequestRefused",
 ]

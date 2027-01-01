@@ -15,7 +15,7 @@ import { SearchField } from "@/design-system/forms/SearchField"
 import { copyToClipboard } from "@/design-system/helpers/clipboard"
 import { Tooltip } from "@/design-system/overlays/Tooltip"
 
-import { formatDuration, formatRelativeTime, plural } from "./format"
+import { formatObservationDuration, formatRelativeTime, plural } from "./format"
 import { type Format, IOBlock } from "./IOBlock"
 import { LevelChip } from "./LevelChip"
 import { NoInputNote } from "./NoInputNote"
@@ -193,6 +193,8 @@ export function LogView({ trace, format }: { trace: Trace; format: Format }) {
                   <LevelChip
                     level={obs.level}
                     returnedError={obs.returnedError}
+                    chip={obs.chip}
+                    failure={obs.recoveredLabel}
                   />
                   {childCount > 0 ? (
                     <span className="shrink-0 text-caption text-subtle">
@@ -209,9 +211,7 @@ export function LogView({ trace, format }: { trace: Trace; format: Format }) {
                     : formatRelativeTime(obs.startMs, showMs)}
                 </span>
                 <span className="text-right text-mono-caption text-muted">
-                  {obs.timing === "unavailable"
-                    ? "Timing unavailable"
-                    : formatDuration(obs.endMs - obs.startMs)}
+                  {formatObservationDuration(obs)}
                 </span>
               </button>
               {isOpen ? (

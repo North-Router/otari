@@ -5,18 +5,20 @@ sweep and the runtime resolve. Model discovery and the community price dataset
 are stubbed; a case that dialed for real would be testing the network.
 """
 
+import asyncio
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from any_llm import LLMProvider
 from any_llm.types.model import Model
 from sqlalchemy import Engine, delete, event, select, update
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import col
 
 from gateway.adapters.model_provider_adapter import HostedProviderModelProviderAdapter
@@ -29,16 +31,19 @@ from gateway.exceptions.providers_exceptions import (
     HostedModelNameRequiredError,
     HostedModelNotFoundError,
     HostedProviderAlreadyExistsError,
+    HostedProviderClientArgsRequiredError,
     HostedProviderClientArgsUnreadableError,
+    HostedProviderFollowingRegionClientArgsError,
     HostedProviderKeyRequiredError,
     HostedProviderNotFoundError,
+    HostedProviderRegionClientArgsRequiredError,
     HostedProviderUnknownOrganizationError,
     HostedProviderUnknownProviderError,
     HostedProviderUnsafeApiBaseError,
 )
 from gateway.exceptions.shared_exceptions import SecretBoxUnavailableTenancyError
 from gateway.models.pricing import API_ORIGIN, SEED_ORIGIN, ModelPricing, OrganizationModelPricing
-from gateway.models.providers import HostedProvider, HostedProviderModel, ProviderEndpoint
+from gateway.models.providers import HostedProvider, HostedProviderModel, HostedProviderRegion, ProviderEndpoint
 from gateway.models.secret_fields import REDACTED_VALUE
 from gateway.models.tenancy import Organization
 from gateway.ports.model_provider_port import HostedCredential
@@ -53,6 +58,7 @@ from gateway.schemas.providers import (
     HostedProviderCreateRequest,
     HostedProviderRegionCreateRequest,
     HostedProviderRegionUpdateRequest,
+    HostedProviderTestRequest,
     HostedProviderUpdateRequest,
 )
 from gateway.services.model_discovery_service import ProviderDiscovery, get_model_cache
@@ -61,8 +67,10 @@ from gateway.services.providers import HostedProviderService
 from gateway.services.providers._hosted_catalog import KEEP_FETCH_TOOL, KEEP_OWNED_ENDPOINT
 from gateway.services.providers._hosted_name_index import reset_hosted_name_index
 from gateway.services.providers._hosted_vendors import vendor_of
-from gateway.services.secret_box import generate_secret_key
+from gateway.services.secret_box import encrypt_secret, generate_secret_key
 from gateway.types.models_dev import parse_catalog_v2
+
+from .conftest import _to_async_url
 
 pytestmark = pytest.mark.asyncio
 
@@ -225,6 +233,30 @@ async def _provider(service: HostedProviderService, monkeypatch: pytest.MonkeyPa
     await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY))
 
 
+async def _elsewhere(url: str, change: Callable[[HostedProviderService], Awaitable[None]]) -> None:
+    """Apply ``change`` as another request would: a session of its own, committed before this one reads."""
+    engine = create_async_engine(_to_async_url(url), pool_pre_ping=True)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            await change(_service(session))
+    finally:
+        await engine.dispose()
+
+
+async def _repoint(service: HostedProviderService) -> None:
+    await service.update_provider(
+        "openai", HostedProviderUpdateRequest(api_base="https://b/v1", api_key="sk-live-moved-4321")
+    )
+
+
+async def _move_data_location(service: HostedProviderService) -> None:
+    await service.update_provider("openai", HostedProviderUpdateRequest(data_location="EU"))
+
+
+async def _add_one_model(service: HostedProviderService) -> None:
+    await service.add_model("openai", HostedModelCreateRequest(model="gpt-4o-mini"))
+
+
 # --------------------------------------------------------------------------- #
 # Providers
 # --------------------------------------------------------------------------- #
@@ -375,7 +407,7 @@ async def test_repointing_the_base_at_another_origin_needs_the_key_again(
     service = _service(async_db)
     await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1"))
 
-    for elsewhere in ("https://evil.example/v1", "http://a/v1", "https://a:9999/v1"):
+    for elsewhere in ("https://other.example/v1", "http://a/v1", "https://a:9999/v1"):
         with pytest.raises(HostedProviderKeyRequiredError):
             await service.update_provider("openai", HostedProviderUpdateRequest(api_base=elsewhere))
     # The same origin on another path, a cleared base, and a move that brings the key are all fine.
@@ -385,6 +417,289 @@ async def test_repointing_the_base_at_another_origin_needs_the_key_again(
         "openai", HostedProviderUpdateRequest(api_base="https://b/v1", api_key="sk-live-moved-4321")
     )
     assert (moved.api_base, moved.api_key_last4) == ("https://b/v1", "4321")
+
+
+def _stored_extras() -> dict[str, object]:
+    # An extra that holds a credential, beside one that names no destination.
+    return {
+        "default_headers": {"Authorization": "Bearer " + "Ab12" * 8, "X-Tenant": "tenant-a"},
+        "region": "eu-west-1",
+    }
+
+
+async def _hosted_with_extras(async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> HostedProviderService:
+    _discovery(monkeypatch)
+    service = _service(async_db)
+    await service.create_provider(
+        HostedProviderCreateRequest(
+            provider="openai", api_key=KEY, api_base="https://a/v1", client_args=_stored_extras()
+        )
+    )
+    return service
+
+
+# The stored extras with the one entry that holds no secret changed, beside the credential untouched.
+def _stored_extras_with_region(region: str) -> dict[str, object]:
+    return {**_stored_extras(), "region": region}
+
+
+async def _stored_row(async_db: AsyncSession) -> HostedProvider:
+    [row] = (await async_db.execute(select(HostedProvider).where(col(HostedProvider.name) == "openai"))).scalars().all()
+    return row
+
+
+async def test_moving_the_base_with_a_new_key_is_refused_while_secret_extras_would_follow(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The extras hold a credential for the stored endpoint, as the stored key does."""
+    service = await _hosted_with_extras(async_db, monkeypatch)
+    before = (await _stored_row(async_db)).encrypted_client_args
+
+    # Typing a new key changes nothing about where the stored extras may go: left out, and sent
+    # back with the masked entry still masked, both keep them where they are.
+    for move in (
+        HostedProviderUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321"),
+        HostedProviderUpdateRequest(
+            api_base="https://other.example/v1",
+            api_key="sk-live-moved-4321",
+            client_args={**_stored_extras(), "default_headers": {"Authorization": REDACTED_VALUE}},
+        ),
+    ):
+        with pytest.raises(HostedProviderClientArgsRequiredError):
+            await service.update_provider("openai", move)
+        row = await _stored_row(async_db)
+        assert (row.api_base, row.encrypted_client_args) == ("https://a/v1", before)
+
+    # Only what the request typed itself may follow.
+    typed = {"default_headers": {"Authorization": "Bearer " + "Zx98" * 8}}
+    moved = await service.update_provider(
+        "openai",
+        HostedProviderUpdateRequest(
+            api_base="https://other.example/v1", api_key="sk-live-moved-4321", client_args=typed
+        ),
+    )
+    assert moved.api_base == "https://other.example/v1"
+    resolved = await service.resolve("openai", organization_id=None)
+    assert resolved is not None and resolved.client_args == typed
+
+    cleared = await service.update_provider("openai", HostedProviderUpdateRequest(client_args={}))
+    assert cleared.client_args == {}
+
+
+async def test_clearing_the_base_url_keeps_secret_extras(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider's own endpoint is not one the caller chose, as the key rule already allows."""
+    service = await _hosted_with_extras(async_db, monkeypatch)
+
+    assert (await service.update_provider("openai", HostedProviderUpdateRequest(api_base=""))).api_base is None
+    resolved = await service.resolve("openai", organization_id=None)
+    assert resolved is not None and resolved.client_args == _stored_extras()
+
+
+async def test_a_move_is_refused_while_stored_extras_cannot_be_read(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What they hold is unknown, so they are treated as holding a secret."""
+    _discovery(monkeypatch)
+    service = _service(async_db)
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1"))
+    await service.add_region("openai", HostedProviderRegionCreateRequest(slug="eu", label="EU", primary_slug="de"))
+    move = HostedProviderUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321")
+    region_move = HostedProviderRegionUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321")
+
+    await async_db.execute(update(HostedProviderRegion).values(encrypted_client_args="not-a-sealed-box"))
+    await async_db.commit()
+    with pytest.raises(HostedProviderFollowingRegionClientArgsError):
+        await service.update_provider("openai", move)
+    with pytest.raises(HostedProviderClientArgsUnreadableError):
+        await service.update_region("openai", "eu", region_move)
+
+    await async_db.execute(update(HostedProviderRegion).values(encrypted_client_args=None))
+    await async_db.execute(update(HostedProvider).values(encrypted_client_args="not-a-sealed-box"))
+    await async_db.commit()
+    with pytest.raises(HostedProviderClientArgsUnreadableError):
+        await service.update_provider("openai", move)
+
+    typed = move.model_copy(update={"client_args": {}})
+    assert (await service.update_provider("openai", typed)).api_base == "https://other.example/v1"
+
+
+async def test_extras_that_hold_no_secret_follow_the_origin(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _discovery(monkeypatch)
+    service = _service(async_db)
+    await service.create_provider(
+        HostedProviderCreateRequest(
+            provider="openai", api_key=KEY, api_base="https://a/v1", client_args={"region": "eu"}
+        )
+    )
+    not_sent = await service.update_provider(
+        "openai", HostedProviderUpdateRequest(api_base="https://b/v1", api_key="sk-live-follows-1111")
+    )
+    assert not_sent.api_base == "https://b/v1"
+    followed = await service.update_provider(
+        "openai",
+        HostedProviderUpdateRequest(
+            api_base="https://c/v1",
+            api_key="sk-live-follows-1111",
+            client_args=_stored_extras_with_region("us"),
+        ),
+    )
+    assert followed.api_base == "https://c/v1"
+    resolved = await service.resolve("openai", organization_id=None)
+    assert resolved is not None and resolved.client_args == _stored_extras_with_region("us")
+
+
+async def test_a_region_move_with_a_new_key_is_refused_while_secret_extras_would_follow(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A region's extras hold a credential for its endpoint, as its key does."""
+    service = await _hosted_with_extras(async_db, monkeypatch)
+    await service.add_region("openai", HostedProviderRegionCreateRequest(slug="eu", label="EU", primary_slug="de"))
+    await service.update_region(
+        "openai", "eu", HostedProviderRegionUpdateRequest(api_base="https://a/v1", client_args=_stored_extras())
+    )
+
+    for move in (
+        HostedProviderRegionUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321"),
+        HostedProviderRegionUpdateRequest(
+            api_base="https://other.example/v1",
+            api_key="sk-live-moved-4321",
+            client_args={**_stored_extras(), "default_headers": {"Authorization": REDACTED_VALUE}},
+        ),
+    ):
+        with pytest.raises(HostedProviderRegionClientArgsRequiredError):
+            await service.update_region("openai", "eu", move)
+
+    typed = {"default_headers": {"Authorization": "Bearer " + "Zx98" * 8}}
+    moved = await service.update_region(
+        "openai",
+        "eu",
+        HostedProviderRegionUpdateRequest(
+            api_base="https://other.example/v1", api_key="sk-live-moved-4321", client_args=typed
+        ),
+    )
+    [eu] = [region for region in moved.regions if region.slug == "eu"]
+    assert eu.api_base == "https://other.example/v1"
+    assert eu.client_args == {"default_headers": {"Authorization": REDACTED_VALUE}}
+
+
+async def test_a_region_that_follows_the_provider_keeps_its_secret_extras_from_a_new_origin(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _discovery(monkeypatch)
+    service = _service(async_db)
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1"))
+    await service.add_region(
+        "openai",
+        HostedProviderRegionCreateRequest(slug="eu", label="EU", primary_slug="de", client_args=_stored_extras()),
+    )
+    move = HostedProviderUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321")
+    with pytest.raises(HostedProviderFollowingRegionClientArgsError):
+        await service.update_provider("openai", move)
+
+    await service.update_region("openai", "eu", HostedProviderRegionUpdateRequest(client_args={"region": "eu"}))
+    assert (await service.update_provider("openai", move)).api_base == "https://other.example/v1"
+
+
+async def test_region_extras_that_hold_no_secret_follow_its_origin(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = await _hosted_with_extras(async_db, monkeypatch)
+    await service.add_region(
+        "openai",
+        HostedProviderRegionCreateRequest(slug="eu", label="EU", primary_slug="de", client_args={"region": "eu"}),
+    )
+    moved = await service.update_region(
+        "openai",
+        "eu",
+        HostedProviderRegionUpdateRequest(api_base="https://other.example/v1", api_key="sk-live-moved-4321"),
+    )
+    [eu] = [region for region in moved.regions if region.slug == "eu"]
+    assert (eu.api_base, eu.client_args) == ("https://other.example/v1", {"region": "eu"})
+
+
+async def test_a_connection_test_to_another_origin_sends_none_of_the_stored_extras(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _discovery(monkeypatch)
+    service = _service(async_db)
+    # The only extra holds a credential, so there is nothing of it that may follow the origin.
+    stored = {"default_headers": {"Authorization": "Bearer " + "Ab12" * 8}}
+    await service.create_provider(
+        HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1", client_args=stored)
+    )
+
+    await service.test_credentials(
+        HostedProviderTestRequest(
+            provider="openai", name="openai", api_base="https://other.example/v1", api_key="sk-live-typed-5678"
+        )
+    )
+    assert calls[-1]["api_base"] == "https://other.example/v1"
+    assert calls[-1]["client_args"] is None
+
+    with pytest.raises(HostedProviderClientArgsRequiredError):
+        await service.test_credentials(
+            HostedProviderTestRequest(
+                provider="openai",
+                name="openai",
+                api_base="https://other.example/v1",
+                api_key="sk-live-typed-5678",
+                client_args={"default_headers": {"Authorization": REDACTED_VALUE}},
+            )
+        )
+
+    typed = {"default_headers": {"Authorization": "Bearer " + "Zx98" * 8}}
+    await service.test_credentials(
+        HostedProviderTestRequest(
+            provider="openai",
+            name="openai",
+            api_base="https://other.example/v1",
+            api_key="sk-live-typed-5678",
+            client_args=typed,
+        )
+    )
+    assert calls[-1]["client_args"] == typed
+
+    # Extras that hold no secret follow, as they do when the provider is moved.
+    await service.create_provider(
+        HostedProviderCreateRequest(
+            provider="openai", name="plain", api_key=KEY, api_base="https://a/v1", client_args={"region": "eu"}
+        )
+    )
+    await service.test_credentials(
+        HostedProviderTestRequest(
+            provider="openai", name="plain", api_base="https://other.example/v1", api_key="sk-live-typed-5678"
+        )
+    )
+    assert calls[-1]["client_args"] == {"region": "eu"}
+
+    # The stored endpoint still gets the stored extras.
+    await service.test_credentials(HostedProviderTestRequest(provider="openai", name="openai"))
+    assert calls[-1]["client_args"] == stored
+
+
+async def test_a_connection_test_to_another_origin_sends_only_the_stored_extras_without_a_secret(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _discovery(monkeypatch)
+    service = _service(async_db)
+    await service.create_provider(
+        HostedProviderCreateRequest(
+            provider="openai", api_key=KEY, api_base="https://a/v1", client_args=_stored_extras()
+        )
+    )
+    calls.clear()
+
+    await service.test_credentials(
+        HostedProviderTestRequest(
+            provider="openai", name="openai", api_base="https://other.example/v1", api_key="sk-live-typed-5678"
+        )
+    )
+    assert calls[-1]["api_base"] == "https://other.example/v1"
+    assert calls[-1]["client_args"] == {"region": "eu-west-1"}
 
 
 @pytest.mark.parametrize(
@@ -431,7 +746,10 @@ async def test_a_stored_base_the_api_cannot_read_is_kept_when_a_write_does_not_t
     toggled = await service.update_provider("openai", HostedProviderUpdateRequest(enabled=False))
     assert (toggled.api_base, toggled.enabled) == (None, False)
     moved = await service.update_provider(
-        "openai", HostedProviderUpdateRequest(api_base="https://a/v1", api_key="sk-live-moved-4321")
+        "openai",
+        HostedProviderUpdateRequest(
+            api_base="https://a/v1", api_key="sk-live-moved-4321", client_args={"region": "eu"}
+        ),
     )
     assert moved.api_base == "https://a/v1"
 
@@ -787,6 +1105,218 @@ async def test_removing_a_model_keeps_its_pricing_history(
 
     assert await _offered(async_db, "openai") == {}
     assert len(await _versions(async_db, "openai:gpt-4o")) == 1
+
+
+async def test_a_refresh_dialed_on_the_old_connection_repoints_nothing(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-5": ("3", "12")})
+    service = _service(async_db)
+    _discovery(monkeypatch)
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1"))
+
+    async def _repoint_then_answer(impl_name: str, **kwargs: object) -> ProviderDiscovery:
+        await _elsewhere(postgres_url, _repoint)
+        return ProviderDiscovery(
+            provider=impl_name, models=[Model(id="gpt-5", object="model", created=0, owned_by=impl_name)]
+        )
+
+    monkeypatch.setattr(DIAL, _repoint_then_answer)
+
+    outcome = await service.refresh_models("openai")
+
+    assert outcome.added == []
+    assert outcome.error is not None and "connection changed" in outcome.error
+    assert await _offered(async_db, "openai") == {}
+    assert await _versions(async_db, "openai:gpt-5") == []
+
+
+async def _beside[T](change: Callable[[], Awaitable[T]], running: list[asyncio.Task[T]]) -> None:
+    """Start ``change`` and leave it time to finish, or to reach the lock that holds it."""
+    running.append(asyncio.ensure_future(change()))
+    await asyncio.wait(running, timeout=1)
+
+
+async def test_a_delete_waits_for_the_refresh_it_meets(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10")})
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+    record_listing = service.offers.record_listing
+    deleting: list[asyncio.Task[None]] = []
+
+    async def _delete(other: HostedProviderService) -> None:
+        await other.delete_provider("openai")
+
+    async def _delete_beside_then_record(*args: Any, **kwargs: Any) -> Any:
+        await _beside(lambda: _elsewhere(postgres_url, _delete), deleting)
+        return await record_listing(*args, **kwargs)
+
+    monkeypatch.setattr(service.offers, "record_listing", _delete_beside_then_record)
+
+    outcome = await service.refresh_models("openai")
+    await asyncio.gather(*deleting)
+
+    assert outcome.error is None
+    assert await _offered(async_db, "openai") == {}
+    assert not (await service.list_providers()).data
+
+
+async def test_a_refresh_waits_for_a_model_being_added(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10"), "gpt-5": ("3", "12")})
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+    _discovery(monkeypatch, "gpt-4o", "gpt-5")
+    offer = service.offers.offer
+    refreshing: list[asyncio.Task[None]] = []
+    added: list[list[str]] = []
+
+    async def _refresh(other: HostedProviderService) -> None:
+        added.append((await other.refresh_models("openai")).added)
+
+    async def _offer_then_refresh_beside(*args: Any, **kwargs: Any) -> Any:
+        offered = await offer(*args, **kwargs)
+        await _beside(lambda: _elsewhere(postgres_url, _refresh), refreshing)
+        return offered
+
+    monkeypatch.setattr(service.offers, "offer", _offer_then_refresh_beside)
+
+    await service.add_model("openai", HostedModelCreateRequest(model="gpt-5"))
+    await asyncio.gather(*refreshing)
+
+    assert added == [[]]
+    assert await _offered(async_db, "openai") == {"gpt-4o": True, "gpt-5": True}
+
+
+async def test_a_refresh_waits_for_the_sweep_offering_the_same_model(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10"), "gpt-5": ("3", "12")})
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+    _discovery(monkeypatch, "gpt-4o", "gpt-5")
+    record_listing = service.offers.record_listing
+    refreshing: list[asyncio.Task[None]] = []
+    added: list[list[str]] = []
+
+    async def _refresh(other: HostedProviderService) -> None:
+        added.append((await other.refresh_models("openai")).added)
+
+    async def _refresh_beside_then_record(*args: Any, **kwargs: Any) -> Any:
+        await _beside(lambda: _elsewhere(postgres_url, _refresh), refreshing)
+        return await record_listing(*args, **kwargs)
+
+    monkeypatch.setattr(service.offers, "record_listing", _refresh_beside_then_record)
+
+    applied = await service.refresh_catalog(apply=True)
+    await asyncio.gather(*refreshing)
+
+    assert applied.providers[0].added == ["gpt-5"]
+    assert added == [[]]
+    assert await _offered(async_db, "openai") == {"gpt-4o": True, "gpt-5": True}
+
+
+async def test_a_rotation_writes_providers_in_the_order_the_sweep_locks_them(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [uuid.UUID(int=number) for number in (3, 1, 2)]
+    sealed = encrypt_secret(KEY)
+    for row_id in ids:
+        async_db.add(HostedProvider(id=row_id, name=f"p{row_id.int}", provider="openai", encrypted_api_key=sealed))
+        await async_db.flush()
+    await async_db.commit()
+    service = _service(async_db)
+    swap = service.providers.swap_ciphertexts
+    written: list[uuid.UUID] = []
+
+    async def _record(row_id: uuid.UUID, **kwargs: Any) -> bool:
+        written.append(row_id)
+        return await swap(row_id, **kwargs)
+
+    monkeypatch.setattr(service.providers, "swap_ciphertexts", _record)
+
+    await service.reencrypt()
+
+    assert written == sorted(ids)
+
+
+async def test_a_stored_provider_deleted_before_its_lock_leaves_the_configured_one(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+    service.sources.config = GatewayConfig(hosted_providers={"openai": {"api_key": KEY}})
+    lock = service.sources.providers.lock
+
+    async def _delete(other: HostedProviderService) -> None:
+        await other.delete_provider("openai")
+
+    async def _delete_then_lock(row_id: uuid.UUID) -> bool:
+        await _elsewhere(postgres_url, _delete)
+        return await lock(row_id)
+
+    monkeypatch.setattr(service.sources.providers, "lock", _delete_then_lock)
+
+    async with service.uow:
+        source = await service.sources.reread("openai")
+
+    assert source is not None
+    assert source.row is None
+
+
+async def test_a_refresh_applies_when_another_request_only_moved_its_data_location(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where the upstream keeps data is no part of which upstream answered."""
+    _defaults(monkeypatch, {"gpt-5": ("3", "12")})
+    service = _service(async_db)
+    _discovery(monkeypatch)
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY))
+
+    async def _move_then_answer(impl_name: str, **kwargs: object) -> ProviderDiscovery:
+        await _elsewhere(postgres_url, _move_data_location)
+        return ProviderDiscovery(
+            provider=impl_name, models=[Model(id="gpt-5", object="model", created=0, owned_by=impl_name)]
+        )
+
+    monkeypatch.setattr(DIAL, _move_then_answer)
+
+    outcome = await service.refresh_models("openai")
+
+    assert outcome.error is None
+    assert outcome.added == ["gpt-5"]
+    assert await _offered(async_db, "openai") == {"gpt-5": True}
+
+
+async def test_a_refresh_leaves_out_a_model_another_request_offered_during_its_dial(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o-mini": ("1", "2"), "gpt-5": ("3", "12")})
+    service = _service(async_db)
+    _discovery(monkeypatch)
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY))
+
+    async def _add_then_answer(impl_name: str, **kwargs: object) -> ProviderDiscovery:
+        await _elsewhere(postgres_url, _add_one_model)
+        return ProviderDiscovery(
+            provider=impl_name,
+            models=[
+                Model(id="gpt-4o-mini", object="model", created=0, owned_by=impl_name),
+                Model(id="gpt-5", object="model", created=0, owned_by=impl_name),
+            ],
+        )
+
+    monkeypatch.setattr(DIAL, _add_then_answer)
+
+    outcome = await service.refresh_models("openai")
+
+    assert outcome.error is None
+    assert outcome.added == ["gpt-5"]
+    assert outcome.count == 2
+    assert await _offered(async_db, "openai") == {"gpt-4o-mini": True, "gpt-5": True}
 
 
 async def test_refresh_offers_only_what_is_new_and_moves_a_seeded_price(
@@ -1304,6 +1834,76 @@ async def test_a_preview_drops_what_a_provider_switched_off_mid_dial_listed_as_t
     assert preview.removed == applied.removed
 
 
+async def test_a_sweep_offers_nothing_on_a_provider_repointed_by_another_request_while_it_dialed(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10"), "gpt-5": ("3", "12")})
+    service = _service(async_db)
+    _discovery(monkeypatch, "gpt-4o")
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY, api_base="https://a/v1"))
+    _discovery(monkeypatch, "claude")
+    await service.create_provider(HostedProviderCreateRequest(provider="anthropic", api_key=KEY))
+
+    async def _dial_and_repoint(impl_name: str, **_: object) -> ProviderDiscovery:
+        if impl_name == "openai":
+            await _elsewhere(postgres_url, _repoint)
+        return ProviderDiscovery(
+            provider=impl_name, models=[Model(id="gpt-5", object="model", created=0, owned_by=impl_name)]
+        )
+
+    monkeypatch.setattr(DIAL, _dial_and_repoint)
+    applied = await service.refresh_catalog(apply=True)
+
+    [anthropic, openai] = sorted(applied.providers, key=lambda answer: answer.provider)
+    assert openai.added == []
+    assert openai.error is not None and "connection changed" in openai.error
+    assert anthropic.added == ["gpt-5"]
+    assert await _offered(async_db, "openai") == {"gpt-4o": True}
+    assert await _versions(async_db, "openai:gpt-5") == []
+    assert await _offered(async_db, "anthropic") == {"claude": False, "gpt-5": True}
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_a_sweep_leaves_out_a_model_another_request_offered_while_it_dialed(
+    async_db: AsyncSession, postgres_url: str, monkeypatch: pytest.MonkeyPatch, apply: bool
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10"), "gpt-4o-mini": ("1", "2"), "gpt-5": ("3", "12")})
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+
+    async def _add_then_answer(impl_name: str, **_: object) -> ProviderDiscovery:
+        await _elsewhere(postgres_url, _add_one_model)
+        return ProviderDiscovery(
+            provider=impl_name,
+            models=[
+                Model(id=model, object="model", created=0, owned_by=impl_name)
+                for model in ("gpt-4o", "gpt-4o-mini", "gpt-5")
+            ],
+        )
+
+    monkeypatch.setattr(DIAL, _add_then_answer)
+    answer = await service.refresh_catalog(apply=apply)
+
+    assert answer.providers[0].added == ["gpt-5"]
+    newly = {"gpt-5": True} if apply else {}
+    assert await _offered(async_db, "openai") == {"gpt-4o": True, "gpt-4o-mini": True, **newly}
+
+
+async def test_a_sweep_keeps_the_error_of_a_provider_whose_stored_key_cannot_be_read(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _defaults(monkeypatch, {"gpt-4o": ("2.5", "10")})
+    service = _service(async_db)
+    await _provider(service, monkeypatch, "gpt-4o")
+    monkeypatch.setenv("OTARI_SECRET_KEY", generate_secret_key())
+
+    applied = await service.refresh_catalog(apply=True)
+
+    [openai] = applied.providers
+    assert openai.credential_unreadable is True
+    assert openai.error is not None and "OTARI_SECRET_KEY" in openai.error
+
+
 async def test_a_sweep_refuses_while_nothing_is_offered(
     async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1806,6 +2406,27 @@ async def test_a_change_to_a_provider_drops_its_cached_listing(
 
     cache.set("openai", [Model(id="stale", object="model", created=0, owned_by="openai")])
     await service.delete_provider("openai")
+    assert cache.stale("openai") is None
+
+
+async def test_a_data_location_change_whose_name_refresh_fails_is_still_saved_and_uncached(
+    async_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The change is committed by then, so the save succeeds and the cached listing is still dropped."""
+    service = _service(async_db)
+    _discovery(monkeypatch, "gpt-4o")
+    await service.create_provider(HostedProviderCreateRequest(provider="openai", api_key=KEY))
+    cache = get_model_cache()
+    cache.set("openai", [Model(id="stale", object="model", created=0, owned_by="openai")])
+
+    async def _fail(*_args: object, **_kwargs: object) -> None:
+        raise OperationalError("SELECT 1", {}, Exception("the connection went away"))
+
+    monkeypatch.setattr("gateway.services.providers._hosted_provider_service.refresh_hosted_name_index", _fail)
+
+    updated = await service.update_provider("openai", HostedProviderUpdateRequest(data_location="EU"))
+
+    assert updated.data_location == "EU"
     assert cache.stale("openai") is None
 
 

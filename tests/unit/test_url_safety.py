@@ -1,7 +1,10 @@
 """Unit tests for `gateway.services.url_safety`."""
 
+import ipaddress
+
 import pytest
 
+from gateway.services import url_safety
 from gateway.services.url_safety import (
     UnsafeURLError,
     redact_url_secrets,
@@ -13,13 +16,19 @@ from gateway.services.url_safety import (
 )
 
 
+async def _public(_host: str) -> list[object]:
+    return [ipaddress.ip_address("93.184.216.34")]
+
+
 @pytest.mark.asyncio
-async def test_public_https_accepted() -> None:
+async def test_public_https_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(url_safety, "_resolve_all_async", _public)
     await validate_mcp_url("https://example.com/mcp", has_authorization_token=True)
 
 
 @pytest.mark.asyncio
-async def test_public_http_accepted_without_token() -> None:
+async def test_public_http_accepted_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(url_safety, "_resolve_all_async", _public)
     await validate_mcp_url("http://example.com/mcp", has_authorization_token=False)
 
 
@@ -208,14 +217,15 @@ async def test_every_validator_refuses_a_malformed_authority(monkeypatch: pytest
 
 
 @pytest.mark.asyncio
-async def test_web_search_private_override_reads_otari_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("spelling", ["true", "on"])
+async def test_web_search_private_override_reads_otari_prefix(monkeypatch: pytest.MonkeyPatch, spelling: str) -> None:
     # Same gate, web-search fetch path: rejected by default, allowed by the env
     # override that the promoted web_search_allow_private_hosts field mirrors.
     monkeypatch.delenv("OTARI_WEB_SEARCH_ALLOW_PRIVATE_HOSTS", raising=False)
     with pytest.raises(UnsafeURLError, match="private"):
         await validate_outbound_fetch_url("https://10.0.0.5/page")
 
-    monkeypatch.setenv("OTARI_WEB_SEARCH_ALLOW_PRIVATE_HOSTS", "true")
+    monkeypatch.setenv("OTARI_WEB_SEARCH_ALLOW_PRIVATE_HOSTS", spelling)
     await validate_outbound_fetch_url("https://10.0.0.5/page")
 
 
@@ -249,6 +259,14 @@ async def test_unresolvable_host_rejected_whatever_the_retired_flag_says(monkeyp
         await validate_mcp_url("https://does-not-exist.invalid/mcp", has_authorization_token=False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["a..b", "a" * 70 + ".example.com"], ids=["empty label", "long label"])
+async def test_a_name_that_cannot_be_encoded_is_refused_not_raised(host: str) -> None:
+    """getaddrinfo answers a name it cannot IDNA-encode with UnicodeError, which callers do not catch."""
+    with pytest.raises(UnsafeURLError, match="could not be resolved"):
+        await validate_mcp_url(f"https://{host}/mcp", has_authorization_token=False)
+
+
 # --------------------------------------------------------------------------- #
 # validate_provider_api_base: opt-in, default allow-all
 # --------------------------------------------------------------------------- #
@@ -265,6 +283,7 @@ async def test_provider_api_base_allows_private_by_default(monkeypatch: pytest.M
 @pytest.mark.asyncio
 async def test_provider_api_base_public_allowed_when_gated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OTARI_PROVIDER_ALLOW_PRIVATE_HOSTS", "false")
+    monkeypatch.setattr(url_safety, "_resolve_all_async", _public)
     await validate_provider_api_base("https://api.openai.com/v1")
 
 

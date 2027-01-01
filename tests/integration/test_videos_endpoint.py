@@ -48,7 +48,7 @@ from gateway.repositories.tenancy import (
 )
 from gateway.schemas.providers import OrgProviderKeyCreateRequest
 from gateway.services.budgets import _ledger as ledger
-from gateway.services.inference import VideoJobService
+from gateway.services.inference import VideoDownloadDeadlineExceeded, VideoJobService, VideoOutputTooLargeError
 from gateway.services.model_discovery_service import ProviderDiscovery
 from gateway.services.secret_box import generate_secret_key
 from gateway.services.tenancy import OrgProviderKeyService
@@ -1014,6 +1014,76 @@ def test_a_remembered_address_that_expired_is_fetched_again_from_the_provider(
     retrieve.assert_awaited_once()
 
 
+def test_a_video_past_the_download_limit_is_a_502_that_asks_for_no_fresh_address(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    done = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/v.mp4")])
+    assert _start(client, headers, done, seconds=3).status_code == 200
+    download = AsyncMock(side_effect=VideoOutputTooLargeError("The video is larger than 256 MiB."))
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(return_value=done)) as retrieve,
+        patch("gateway.services.inference._videos._download_output", new=download),
+    ):
+        response = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert response.status_code == 502, response.text
+    assert "larger than 256 MiB" in response.json()["detail"]
+    download.assert_awaited_once()
+    retrieve.assert_not_awaited()
+
+
+def test_a_fresh_address_past_the_download_limit_is_a_502_that_says_so(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    done = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/v.mp4")])
+    assert _start(client, headers, done, seconds=3).status_code == 200
+    too_large = VideoOutputTooLargeError("The video is larger than 256 MiB.")
+    download = AsyncMock(side_effect=[httpx.ReadTimeout("one read took too long"), too_large])
+    fresh = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/fresh.mp4")])
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(return_value=fresh)),
+        patch("gateway.services.inference._videos._download_output", new=download),
+    ):
+        response = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert response.status_code == 502, response.text
+    assert "larger than 256 MiB" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "downloads"),
+    [
+        (VideoDownloadDeadlineExceeded("the video took longer than its deadline"), 1),
+        (httpx.ReadTimeout("one read took too long"), 2),
+    ],
+    ids=["total-deadline", "one-read"],
+)
+def test_only_a_download_past_its_total_deadline_asks_for_no_fresh_address(
+    client: TestClient, master_key_header: dict[str, str], failure: Exception, downloads: int
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    done = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/v.mp4")])
+    assert _start(client, headers, done, seconds=3).status_code == 200
+    download = AsyncMock(side_effect=failure)
+    fresh = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/fresh.mp4")])
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(return_value=fresh)),
+        patch("gateway.services.inference._videos._download_output", new=download),
+    ):
+        response = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert response.status_code == 504, response.text
+    assert download.await_count == downloads
+
+
 def test_a_remembered_address_the_provider_cannot_replace_keeps_the_download_failure(
     client: TestClient, master_key_header: dict[str, str]
 ) -> None:
@@ -1481,13 +1551,12 @@ def test_a_job_recorded_on_a_key_named_after_a_hosted_provider_keeps_its_outputs
         assert created.status_code == 200, created.text
         headers = {API_KEY_HEADER: f"Bearer {created.json()['key']}"}
         private = "http://10.0.0.7/v.mp4"
-        with _dialing_download(own, headers, private) as (response, _dialed):
+        with _dialing_download(own, headers, private) as (response, dialed):
             pass
 
     assert response.status_code == 502, response.text
     assert private not in response.text
-    # The gateway allows private hosts, so the record is the only thing that says not to.
-    assert test_config.provider_allow_private_hosts is True
+    assert dialed == []
 
 
 @pytest.mark.usefixtures("_secret_key")

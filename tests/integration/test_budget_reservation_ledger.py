@@ -12,17 +12,25 @@ The counters themselves are covered by ``test_scoped_budgets.py`` and
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from fastapi import HTTPException
+from sqlalchemy import delete, event, select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from gateway.api.routes import _pipeline as pipeline
+from gateway.core import database
+from gateway.core.config import GatewayConfig
+from gateway.models.api_keys import APIKey
 from gateway.models.budgets import (
     RESERVATION_ACTIVE,
     RESERVATION_EXPIRED,
@@ -33,8 +41,10 @@ from gateway.models.budgets import (
     BudgetReservationScope,
     ScopedBudget,
 )
+from gateway.models.pricing import ModelPricing
 from gateway.models.users import User
 from gateway.services.budgets import (
+    EstimateInputs,
     ReservationHandle,
     _reservations,
     hold_tool_call,
@@ -45,9 +55,19 @@ from gateway.services.budgets import (
 )
 from gateway.services.budgets import _ledger as ledger
 from gateway.services.budgets._scoped_enforcement import release as scoped_release
+from gateway.services.pricing import ToolCharges
+from gateway.services.pricing_service import ResolvedPricing
+from gateway.types.tool_charges import LabelCalls
 
 from .conftest import _to_async_url
 from .test_scoped_budgets import Fixture, _build_tenancy, _counters, _request_counters, _scoped, move
+
+# asyncpg's refused and reset connections reach the caller unwrapped.
+_GONE = pytest.mark.parametrize(
+    "error",
+    [OperationalError("COMMIT", None, Exception("gone")), ConnectionResetError("reset")],
+    ids=["wrapped", "bare"],
+)
 
 
 @pytest_asyncio.fixture
@@ -531,8 +551,9 @@ async def test_an_orphan_scope_line_does_not_block_the_release(async_db: AsyncSe
 
 
 @pytest.mark.asyncio
+@_GONE
 async def test_a_failed_ledger_write_refuses_the_request_holding_nothing(
-    async_db: AsyncSession, tenancy: Fixture
+    async_db: AsyncSession, tenancy: Fixture, error: Exception
 ) -> None:
     """The per-user hold commits with its row, so a failed write takes the hold with it.
 
@@ -547,8 +568,8 @@ async def test_a_failed_ledger_write_refuses_the_request_holding_nothing(
     cap_id, user_id, scope = cap.id, tenancy.user_id, tenancy.scope()
 
     with (
-        patch.object(ledger, "record", side_effect=OperationalError("INSERT", None, Exception("gone"))),
-        pytest.raises(OperationalError),
+        patch.object(ledger, "record", side_effect=error),
+        pytest.raises(type(error)),
     ):
         await reserve_budget(async_db, user_id, 2.0, scope=scope)
 
@@ -560,20 +581,52 @@ async def test_a_failed_ledger_write_refuses_the_request_holding_nothing(
 
 
 @pytest.mark.asyncio
+@_GONE
 async def test_a_failed_ledger_write_on_ceilings_alone_keeps_the_hold_unledgered(
-    async_db: AsyncSession, tenancy: Fixture
+    async_db: AsyncSession, tenancy: Fixture, error: Exception
 ) -> None:
     """With no per-user budget the ceilings' holds are already committed, so the request keeps them."""
     cap = await _scoped(async_db, scope_type="organization", scope_id=str(tenancy.organization_id), max_budget=10.0)
     async_db.add(cap)
     await async_db.commit()
 
-    with patch.object(ledger, "record", side_effect=OperationalError("INSERT", None, Exception("gone"))):
+    with patch.object(ledger, "record", side_effect=error):
         handle = await reserve_budget(async_db, tenancy.user_id, 2.0, scope=tenancy.scope())
 
     assert handle.reservation_id is None
     _, reserved = await _counters(async_db, cap.id)
     assert reserved == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+@_GONE
+async def test_a_hold_whose_commit_fails_gives_the_ceilings_back(
+    async_db: AsyncSession, tenancy: Fixture, error: Exception
+) -> None:
+    await _with_budget(async_db, tenancy)
+    cap = await _scoped(async_db, scope_type="organization", scope_id=str(tenancy.organization_id), max_budget=10.0)
+    async_db.add(cap)
+    await async_db.commit()
+    cap_id, user_id, scope = cap.id, tenancy.user_id, tenancy.scope()
+    real_commit, real_rollback = async_db.commit, async_db.rollback
+    commits = 0
+
+    async def hold_commit_fails() -> None:
+        nonlocal commits
+        commits += 1
+        # The first commit is the ceiling's hold, the second the user's hold and its row.
+        if commits == 2:
+            await real_rollback()
+            raise error
+        await real_commit()
+
+    with patch.object(async_db, "commit", side_effect=hold_commit_fails), pytest.raises(type(error)):
+        await reserve_budget(async_db, user_id, 2.0, scope=scope)
+
+    user = await _user(async_db, user_id)
+    assert user.reserved == Decimal(0)
+    _, reserved = await _counters(async_db, cap_id)
+    assert reserved == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio
@@ -1031,3 +1084,232 @@ async def test_a_refused_tool_hold_whose_release_commit_lands_but_fails_is_not_r
     await refund_reservation(async_db, handle)
     _, reserved = await _counters(async_db, cap_id)
     assert reserved == pytest.approx(4.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["tool", "round"])
+@pytest.mark.parametrize(
+    "first",
+    [OperationalError("UPDATE", None, Exception("connection lost")), ConnectionResetError()],
+    ids=["wrapped", "bare"],
+)
+async def test_a_gate_still_answers_when_undoing_a_failed_hold_finds_the_database_refusing_connections(
+    async_db: AsyncSession, tenancy: Fixture, monkeypatch: pytest.MonkeyPatch, gate: str, first: Exception
+) -> None:
+    """The second ceiling fails after the first grew, and what gives the first back cannot connect."""
+    await _with_budget(async_db, tenancy)
+    for scope_type, scope_id in (("workspace", tenancy.workspace_id), ("organization", tenancy.organization_id)):
+        async_db.add(await _scoped(async_db, scope_type=scope_type, scope_id=str(scope_id), max_budget=10.0))
+    await async_db.commit()
+    handle = await reserve_budget(async_db, tenancy.user_id, 1.0, scope=tenancy.scope())
+    assert len(handle.scoped_budgets) == 2
+    execute = async_db.execute
+    holds = 0
+
+    async def failing(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal holds
+        if "UPDATE scoped_budgets" in str(statement):
+            holds += 1
+            if holds == 2:
+                raise first
+            if holds > 2:
+                raise ConnectionRefusedError
+        return await execute(statement, *args, **kwargs)
+
+    call = LabelCalls("web_fetch", "fetch", ("fetch",), 1, 1, Decimal(0), True)
+    charges = ToolCharges(Decimal(0), [], {call.tool: Decimal("0.5")}, [], Decimal(0), {})
+    monkeypatch.setattr(pipeline, "price_tool_calls", AsyncMock(return_value=charges))
+    pricing = ModelPricing(model_key="openai:gpt-4", input_price_per_million=10, output_price_per_million=10)
+    ctx: Any = SimpleNamespace(
+        db=async_db,
+        reservation=handle,
+        organization_id=tenancy.organization_id,
+        config=GatewayConfig(),
+        tool_hold=Decimal(0),
+        estimate_inputs=EstimateInputs(prompt_chars=40, max_output_tokens=10, default_output_tokens=10),
+        serving=("openai", "gpt-4", False, "openai"),
+        prices=SimpleNamespace(resolve=AsyncMock(return_value=ResolvedPricing(pricing, "deployment"))),
+    )
+    with patch.object(async_db, "execute", side_effect=failing):
+        if gate == "tool":
+            admitted = await pipeline.ReservationToolGate(ctx).admit(call)
+        else:
+            admitted = await pipeline.ReservationRoundGate(ctx).admit(400_000, 0)
+
+    assert admitted is False
+    assert holds >= 2
+
+
+@pytest.fixture(params=["postgresql", "sqlite"])
+def either_url(request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    if request.param == "postgresql":
+        request.getfixturevalue("clean_database")
+        return str(request.getfixturevalue("postgres_url"))
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    database._run_migrations(url)
+    return url
+
+
+@pytest_asyncio.fixture
+async def either_db(either_url: str) -> AsyncIterator[AsyncSession]:
+    engine = create_async_engine(_to_async_url(either_url))
+    if either_url.startswith("sqlite"):
+        database._begin_sqlite_transactions(engine)
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _enforce_foreign_keys(connection: Any, _record: Any) -> None:
+            connection.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_budget", [False, True], ids=["ceiling-only", "own-budget"])
+@pytest.mark.parametrize("landed", [False, True], ids=["lost", "landed"])
+@pytest.mark.parametrize("first", ["settle", "refund"])
+@pytest.mark.parametrize("then", ["settle", "refund"])
+async def test_a_hold_is_ended_once_when_the_commit_ending_it_reports_failure(
+    either_db: AsyncSession, own_budget: bool, landed: bool, first: str, then: str
+) -> None:
+    """With no budget of the user's own, a failed ledger write leaves the hold with no row."""
+    db = either_db
+    tenancy = await _build_tenancy(db, "once")
+    user_id, scope = tenancy.user_id, tenancy.scope()
+    if own_budget:
+        await _with_budget(db, tenancy)
+    cap = await _scoped(db, scope_type="organization", scope_id=str(tenancy.organization_id), max_budget=100.0)
+    db.add(cap)
+    await db.commit()
+    cap_id = cap.id
+    # Another request's hold, which a second release would eat into.
+    await reserve_budget(db, user_id, 5.0, scope=scope)
+    if own_budget:
+        handle = await reserve_budget(db, user_id, 2.0, scope=scope)
+    else:
+        with patch.object(ledger, "record", side_effect=ConnectionResetError("reset")):
+            handle = await reserve_budget(db, user_id, 2.0, scope=scope)
+    assert (handle.reservation_id is None) is not own_budget
+
+    async def end(how: str) -> None:
+        if how == "settle":
+            await reconcile_reservation(db, handle, 1.0)
+        else:
+            await refund_reservation(db, handle)
+
+    real_commit = db.commit
+
+    async def failing() -> None:
+        if landed:
+            await real_commit()
+        raise ConnectionResetError("reset")
+
+    with patch.object(db, "commit", failing), pytest.raises(ConnectionResetError):
+        await end(first)
+    await db.rollback()
+    await end(then)
+
+    charged = (first == "settle" and landed) or (then == "settle" and not (first == "refund" and landed))
+    spend = 1.0 if charged else 0.0
+    user = await _user(db, user_id)
+    assert (float(user.spend), float(user.reserved)) == (spend, 5.0 if own_budget else 0.0)
+    assert await _counters(db, cap_id) == (spend, 5.0)
+
+
+@pytest.mark.asyncio
+async def test_a_move_that_finds_the_database_refusing_connections_is_not_blamed_on_the_provider(
+    async_db: AsyncSession, tenancy: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moving = SimpleNamespace(move_reservation=AsyncMock(side_effect=ConnectionRefusedError))
+    monkeypatch.setattr(pipeline, "get_budget_service", lambda *_: moving)
+    ctx: Any = SimpleNamespace(
+        db=async_db,
+        uow=None,
+        reservation=object(),
+        estimate_inputs=None,
+        prices=SimpleNamespace(resolve=AsyncMock()),
+    )
+    attempt: Any = SimpleNamespace(instance="openai", model="gpt-4")
+
+    with pytest.raises(HTTPException) as refused:
+        await pipeline.move_reservation_for_attempt(ctx, attempt)
+
+    assert refused.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landed", [False, True], ids=["confirmed", "landed"])
+@pytest.mark.parametrize("how", ["settle", "refund"])
+async def test_a_hold_with_no_row_is_ended_after_its_user_is_deleted(
+    either_db: AsyncSession, how: str, landed: bool
+) -> None:
+    """No claim can be written without the user, and the ceiling outlives them."""
+    db = either_db
+    tenancy = await _build_tenancy(db, "gone")
+    cap = await _scoped(db, scope_type="organization", scope_id=str(tenancy.organization_id), max_budget=100.0)
+    db.add(cap)
+    await db.commit()
+    cap_id = cap.id
+    with patch.object(ledger, "record", side_effect=ConnectionResetError("reset")):
+        await reserve_budget(db, tenancy.user_id, 5.0, scope=tenancy.scope())
+        handle = await reserve_budget(db, tenancy.user_id, 2.0, scope=tenancy.scope())
+    await db.execute(delete(APIKey).where(APIKey.user_id == tenancy.user_id))
+    await db.execute(delete(User).where(User.user_id == tenancy.user_id))
+    await db.commit()
+
+    async def end() -> None:
+        if how == "settle":
+            await reconcile_reservation(db, handle, 1.0)
+        else:
+            await refund_reservation(db, handle)
+
+    if landed:
+        real_commit = db.commit
+
+        async def failing() -> None:
+            await real_commit()
+            raise ConnectionResetError("reset")
+
+        with patch.object(db, "commit", failing), pytest.raises(ConnectionResetError):
+            await end()
+        await db.rollback()
+    await end()
+    await end()
+
+    assert await _counters(db, cap_id) == (1.0 if how == "settle" else 0.0, 5.0)
+
+
+@pytest.mark.asyncio
+async def test_a_lost_release_of_a_hold_with_no_row_is_tried_again(
+    either_db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = either_db
+    tenancy = await _build_tenancy(db, "again")
+    cap = await _scoped(db, scope_type="organization", scope_id=str(tenancy.organization_id), max_budget=100.0)
+    db.add(cap)
+    await db.commit()
+    cap_id = cap.id
+    with patch.object(ledger, "record", side_effect=ConnectionResetError("reset")):
+        handle = await reserve_budget(db, tenancy.user_id, 2.0, scope=tenancy.scope())
+    monkeypatch.setattr("gateway.api.routes._pipeline_settlement._hand_back_sponsorship", AsyncMock())
+    ctx: Any = SimpleNamespace(
+        db=db,
+        reservation=handle,
+        reservation_released=False,
+        rate_limit_grant=None,
+        tool_charge=Decimal(0),
+        tool_charge_tokens=0,
+    )
+
+    with (
+        patch.object(db, "commit", side_effect=ConnectionResetError("reset")),
+        pytest.raises(ConnectionResetError),
+    ):
+        await pipeline.release_reservation(ctx)
+    await db.rollback()
+    await pipeline.release_reservation(ctx)
+
+    assert await _counters(db, cap_id) == (0.0, 0.0)
