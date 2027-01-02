@@ -17,6 +17,7 @@ from gateway.services.providers import (
     hosted_implementation,
     provider_filter_refusal,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 
 _DESCRIBE_PROMPT = (
     "You are assisting a text-only language model that cannot see images. "
@@ -84,7 +85,7 @@ async def describe_image(
             **user_fields,
         )
     except Exception as exc:  # noqa: BLE001 - captioning is best-effort
-        logger.warning("vision describe via %s failed: %s", model, exc)
+        logger.warning("vision describe via %s failed: %s", model, logged_exception_text(exc))
         return None, None
 
     usage = getattr(completion, "usage", None)

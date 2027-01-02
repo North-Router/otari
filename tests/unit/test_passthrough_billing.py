@@ -11,6 +11,8 @@ settles, whether the interruption lands mid-settle, mid-charge or mid-refund.
 from __future__ import annotations
 
 import asyncio
+import logging
+import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import timedelta
@@ -27,7 +29,14 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 
 from gateway.api.routes import _passthrough as _passthrough_module
-from gateway.api.routes._passthrough import PassthroughOutcome, StoppedBeforeSendingError, run_passthrough
+from gateway.api.routes._passthrough import (
+    DecisionCallError,
+    DecisionQuote,
+    PassthroughOutcome,
+    StoppedBeforeSendingError,
+    run_decision,
+    run_passthrough,
+)
 from gateway.core.config import GatewayConfig
 from gateway.models.usage import UsageLog
 from gateway.services.budgets import ZERO, ReservationHandle
@@ -385,6 +394,35 @@ async def test_a_disconnect_while_a_failed_call_is_recorded_still_refunds_the_ho
     assert scopes[0].cancelled_caught is True
     assert ledger.refunded == [_HELD]
     assert ledger.settled == []
+
+
+@pytest.mark.asyncio
+async def test_the_provider_call_failed_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+
+    async def failing_provider(_resolved: ResolvedProvider) -> object:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            with pytest.raises(HTTPException):
+                await run_passthrough(**_request_args(failing_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Provider call failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert ledger.refunded == [_HELD]
 
 
 def _slow_settle(ledger: _Ledger, settling: asyncio.Event, release: asyncio.Event) -> Callable[..., Awaitable[None]]:
@@ -1465,6 +1503,257 @@ async def test_a_job_on_a_config_provider_marked_deployment_paid_is_refused_when
     assert port.calls == []
     assert called == []
     assert ledger.refunded == [_HELD]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_settlement_failure_does_not_chain_the_providers_echo(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The shielded refund fails under a provider error whose body echoed the request; the
+    settlement failure escapes in the refund's place and must not carry that text through its
+    chain into whatever logs it. The route's own failure line sits after the guarded settlement,
+    so the guard's log is the only trace of the provider failure left.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+
+    async def failing_refund(_db: object, _handle: ReservationHandle) -> None:
+        raise RuntimeError("the refund failed")
+
+    _patch_scaffold(monkeypatch, failing_refund)
+    monkeypatch.setattr(f"{_SCAFFOLD}.reconcile_reservation", ledger.settle)
+
+    async def failing_provider(_resolved: ResolvedProvider) -> object:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=gateway_logger.name):
+            with pytest.raises(RuntimeError, match="the refund failed") as escaped:
+                await run_passthrough(**_request_args(failing_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "the refund failed" in formatted
+    [provider_record] = [r for r in caplog.records if r.getMessage().startswith("Provider failure being handled")]
+    assert canary not in provider_record.getMessage()
+    assert "RuntimeError" in provider_record.getMessage()
+
+
+class _UpstreamRateLimited(Exception):
+    """A provider rejection carrying the status the classifier maps onto a 429."""
+
+    status_code = 429
+
+
+@pytest.mark.asyncio
+async def test_a_mapped_status_failure_logs_one_warning_and_no_error_beside_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A classified 429 is the caller's to fix and its WARNING is the whole record: the ERROR line
+    belongs to the unclassified 502 path only, so a mapped failure must not log it too.
+    """
+    ledger = _Ledger()
+    _patch_ledger(monkeypatch, ledger)
+
+    async def rate_limited_provider(_resolved: ResolvedProvider) -> object:
+        raise _UpstreamRateLimited("Rate limit reached for this account")
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            with pytest.raises(HTTPException) as refused:
+                await run_passthrough(**_request_args(rate_limited_provider))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    assert refused.value.status_code == 429
+    records = [r for r in caplog.records if "Provider call failed for" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert ledger.refunded == [_HELD]
+
+
+class _FormattedCapture(logging.Handler):
+    """Formats each record as it is emitted, so a log line's traceback is judged as printed
+    rather than after the settlement guard has cut the chain it showed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.formatted: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.formatted.append(self.format(record))
+
+
+class _EchoingDecision:
+    """A decision call that resolves to a price and whose provider refuses with the caller's
+    prompt echoed back in the error body.
+    """
+
+    def __init__(self, canary: str) -> None:
+        self._canary = canary
+
+    def resolve(self) -> DecisionQuote:
+        return DecisionQuote(provider="openai", model="gpt-4o-mini", charge=_HELD)
+
+    async def dispatch(self) -> Any:
+        echo = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{self._canary}"}}]')
+        raise DecisionCallError(
+            "the decision provider refused",
+            logged_status=502,
+            response=HTTPException(status_code=502, detail="the decision failed"),
+        ) from echo
+
+
+def _decision_args(call: Any, **overrides: Any) -> dict[str, Any]:
+    api_key = SimpleNamespace(
+        id="key-1",
+        user_id="user-1",
+        exclude_from_budget=False,
+        reject_user_mismatch=None,
+        is_service_key=False,
+    )
+    args: dict[str, Any] = {
+        "raw_request": _request(),
+        "response": Response(),
+        "auth_result": (api_key, False),
+        "db": _StubDb(),
+        "config": GatewayConfig(),
+        "log_writer": SimpleNamespace(put=_nothing),
+        "billing": SimpleNamespace(hold=_nothing, release_hold=_nothing),
+        "budgets": SimpleNamespace(),
+        "selector": "openai/gpt-4o-mini",
+        "user": None,
+        "prompt_chars": 0,
+        "default_output_tokens": 0,
+        "call": call,
+    }
+    args.update(overrides)
+    return args
+
+
+@pytest.mark.asyncio
+async def test_a_decision_settlement_failure_does_not_chain_the_providers_echo(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The usage row's write fails under a decision failure whose cause is the provider's echo of
+    the request; the settlement failure escapes in the write's place and must not carry that text
+    through its chain. The route's own failure line sits after the guarded settlement, so the
+    guard's log is the only trace of the decision failure left.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_scaffold(monkeypatch, ledger.refund)
+
+    async def put(_row: object) -> None:
+        # Chained from an error raised under the decision failure, so the escaping error's
+        # context walk reaches the echo the way a real wrapper's does.
+        try:
+            raise ValueError("the writer port is down")
+        except ValueError as port_error:
+            raise RuntimeError("the usage write failed") from port_error
+
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger=gateway_logger.name):
+            with pytest.raises(RuntimeError, match="the usage write failed") as escaped:
+                await run_decision(**_decision_args(_EchoingDecision(canary), log_writer=SimpleNamespace(put=put)))
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "the usage write failed" in formatted
+    assert "the writer port is down" in formatted
+    [provider_record] = [r for r in caplog.records if r.getMessage().startswith("Provider failure being handled")]
+    assert canary not in provider_record.getMessage()
+    assert "the decision provider refused" in provider_record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_an_undo_failure_under_a_provider_error_does_not_chain_the_provider_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dispatch itself fails with the provider's echo and undo()'s refund fails on top of
+    it. The refund failure is logged by shape, never quoted, so neither its log nor its chain
+    can carry the echo; the request still ends with the provider's own failure.
+    """
+    canary = "summarize the secret patent draft verbatim"
+
+    async def failing_refund(_db: object, _handle: ReservationHandle) -> None:
+        raise RuntimeError("the refund failed")
+
+    _patch_scaffold(monkeypatch, failing_refund)
+
+    class _ExplodingDecision(_EchoingDecision):
+        async def dispatch(self) -> Any:
+            raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    capture = _FormattedCapture()
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(capture)
+    try:
+        with pytest.raises(RuntimeError, match="Invalid request"):
+            await run_decision(**_decision_args(_ExplodingDecision(canary)))
+    finally:
+        gateway_logger.removeHandler(capture)
+
+    joined = "\n".join(capture.formatted)
+    assert "Could not give back a decision's holds" in joined
+    assert canary not in joined
+    assert "messages" not in joined
+
+
+@pytest.mark.asyncio
+async def test_undo_keeps_the_providers_echo_out_of_its_hold_failure_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """undo() runs under the decision failure, whose cause is the provider's echo. Its hold
+    failure is chained from an error raised under that failure, so the traceback it logs walks
+    through the decision failure to the echo; the log must print neither the chain through to
+    the echo nor lose the hold failure's own cause.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    ledger = _Ledger()
+    _patch_scaffold(monkeypatch, ledger.refund)
+
+    async def release_fail(**_kwargs: object) -> None:
+        try:
+            raise ValueError("the hold port is down")
+        except ValueError as port_error:
+            raise RuntimeError("the hold release failed") from port_error
+
+    capture = _FormattedCapture()
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(capture)
+    try:
+        with pytest.raises(HTTPException) as refused:
+            await run_decision(
+                **_decision_args(
+                    _EchoingDecision(canary),
+                    billing=SimpleNamespace(hold=_nothing, release_hold=release_fail),
+                )
+            )
+    finally:
+        gateway_logger.removeHandler(capture)
+
+    assert refused.value.status_code == 502
+    [line] = [text for text in capture.formatted if "The hold of" in text]
+    assert canary not in line
+    assert "messages" not in line
+    assert "the hold release failed" in line
+    assert "the hold port is down" in line
 
 
 @pytest.mark.asyncio

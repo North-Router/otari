@@ -1,6 +1,8 @@
 """The image describe side-call obeys the billed workspace's provider filters."""
 
+import logging
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -57,6 +59,33 @@ async def test_an_image_is_described_only_where_the_filters_allow(
     workspace_id = _blocked_workspace(monkeypatch, **lists)
     await describe_image(_config(), IMAGE, upstream_user=None, workspace_id=workspace_id)
     assert called.await_count == int(is_sent)
+
+
+@pytest.mark.asyncio
+async def test_the_vision_describe_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The describe call's provider error can echo the request back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+
+    async def failing_completion(**_kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr("gateway.services.vision.acompletion", failing_completion)
+    gateway_logger = logging.getLogger("gateway")
+    gateway_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=gateway_logger.name):
+            described = await describe_image(_config(), IMAGE, upstream_user=None)
+    finally:
+        gateway_logger.removeHandler(caplog.handler)
+
+    assert described == (None, None)
+    [record] = [r for r in caplog.records if r.getMessage().startswith("vision describe via")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
 
 
 @pytest.mark.asyncio

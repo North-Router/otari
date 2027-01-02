@@ -93,6 +93,7 @@ from gateway.services.tools import (
     unfunded_tool_detail,
     unpriced_tool_detail,
 )
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.services.workspace_scope import organization_for_key_id, workspace_for_key_id
 from gateway.types.key_scope import KeyScope
 from gateway.types.tool_charges import GATEWAY_TOOL_PRICING_PROVIDER, gateway_tool_pricing_key
@@ -288,8 +289,9 @@ async def execute_code(
             return
         try:
             await containers.release(claimed)
-        except Exception:  # noqa: BLE001 - the claim expires on its own either way
-            logger.warning("could not release container claim %s", claimed.container_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the claim expires on its own either way
+            # The class name, not the traceback: the sandbox's own text can carry the request.
+            logger.warning("could not release container claim %s (%s)", claimed.container_id, type(exc).__name__)
 
     async def settle_charge(cost: Decimal) -> None:
         assert reservation is not None
@@ -373,8 +375,11 @@ async def execute_code(
             if isinstance(failure, SandboxSessionGoneError) and claimed is not None and containers is not None:
                 try:
                     await containers.forget(claimed.container_id)
-                except Exception:  # noqa: BLE001 - the next resume refuses it anyway
-                    logger.warning("could not drop gone container %s", claimed.container_id, exc_info=True)
+                except Exception as drop_error:  # noqa: BLE001 - the next resume refuses it anyway
+                    # The class name, not the traceback: the sandbox's own text can carry the request.
+                    logger.warning(
+                        "could not drop gone container %s (%s)", claimed.container_id, type(drop_error).__name__
+                    )
             else:
                 # A session that never opened never reached the backend's exit, which is what gives a claim back.
                 await give_back_claim()
@@ -532,7 +537,7 @@ async def execute_code(
                 describe_port_error(cleanup),
             )
         if isinstance(exc, SandboxNotReachableError):
-            logger.error("Direct code execution failed on %s: %s", port.label, exc)
+            logger.error("Direct code execution failed on %s: %s", port.label, logged_exception_text(exc))
             raise _sandbox_failure(exc, claimed) from exc
         raise
 

@@ -249,6 +249,7 @@ from gateway.services.traces import (
     read_turn_content,
     resolve_session,
 )
+from gateway.services.upstream_redaction import _cut_links_to_provider, logged_exception_text, settlement_guard
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -2689,7 +2690,7 @@ async def resolve_request_context(
             )
             try:
                 post_chars, vision_usage = await normalize_messages(target)
-            except BaseException:
+            except BaseException as norm_exc:
                 # The describe calls that ran are owed whatever failed after them, so the commit
                 # runs to its end even when the request is dropped.
                 try:
@@ -2702,7 +2703,12 @@ async def resolve_request_context(
                     # The failed statement aborts the transaction, which would fail the outer
                     # refund; the reservation is already committed.
                     await db.rollback()
-                except Exception:
+                except Exception as billing_error:
+                    # The billing error's chain runs through the normalization failure, whose text
+                    # can be the provider's echo of the request, so its links are cut and its
+                    # context suppressed before the traceback prints.
+                    _cut_links_to_provider(billing_error, norm_exc)
+                    billing_error.__suppress_context__ = True
                     logger.exception("Could not bill the vision describe calls of a request whose normalization failed")
                 raise
             # Shielded: the describe row is already out, so a drop mid-commit must not leave its
@@ -2768,9 +2774,12 @@ async def resolve_request_context(
             )
             raise _country_refusal(adapter, detail, code=exc.error_code) from exc
         except Exception as exc:
-            await uow.abandon()
-            await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
-            logger.error("Request setup failed after reservation: %s", exc)
+            logger.error("Request setup failed after reservation: %s", logged_exception_text(exc))
+            # exc can carry a raw provider cause, so neither the abandoned unit of work nor a
+            # refund failing here may chain it into whatever logs the escaping error.
+            async with settlement_guard(gate_instance or "unknown", gate_model, exc):
+                await uow.abandon()
+                await _facade_attr("refund_reservation", refund_reservation, _orig_refund_reservation)(db, reservation)
             raise adapter.error(
                 500,
                 "Failed to process request attachments",

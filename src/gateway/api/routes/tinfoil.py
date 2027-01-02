@@ -110,6 +110,7 @@ from gateway.services.providers import (
     serve_on_hosted_provider,
 )
 from gateway.services.traces import RequestClient, RequestTrace, is_subagent, resolve_session
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -194,7 +195,7 @@ async def _attestation(raw_request: Request, relay: TinfoilRelay) -> Response:
     except TinfoilAttestationQuestionError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except TinfoilRelayError as exc:
-        logger.warning("Tinfoil attestation relay failed: %s", exc)
+        logger.warning("Tinfoil attestation relay failed: %s", logged_exception_text(exc))
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=_ATTESTATION_UNAVAILABLE_DETAIL) from exc
     if status_code != status.HTTP_200_OK:
         logger.warning("Tinfoil's attestation service answered %s", status_code)
@@ -585,7 +586,9 @@ async def tinfoil_relay(
     except TinfoilAnswerLostError as exc:
         # The enclave has the request and may have served it at the deployment's cost: charged, not
         # refunded.
-        logger.warning("Tinfoil received a request for %s and its answer never arrived: %s", label, exc)
+        logger.warning(
+            "Tinfoil received a request for %s and its answer never arrived: %s", label, logged_exception_text(exc)
+        )
         with anyio.CancelScope(shield=True):
             await settlement.charge_hold()
             await settlement.record(
@@ -598,14 +601,14 @@ async def tinfoil_relay(
             )
         raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=_ANSWER_LOST_DETAIL) from exc
     except TinfoilEnclaveUnverifiedError as exc:
-        logger.error("Refused to relay to an unverified Tinfoil enclave for %s: %s", label, exc)
+        logger.error("Refused to relay to an unverified Tinfoil enclave for %s: %s", label, logged_exception_text(exc))
         await settlement.refund()
         await settlement.record(
             usage_row("error", error_message=_UNVERIFIED_DETAIL, status_code=status.HTTP_502_BAD_GATEWAY)
         )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=_UNVERIFIED_DETAIL) from exc
     except TinfoilRelayError as exc:
-        logger.warning("Tinfoil relay failed for %s: %s", label, exc)
+        logger.warning("Tinfoil relay failed for %s: %s", label, logged_exception_text(exc))
         await settlement.refund()
         await settlement.record(
             usage_row("error", error_message=_UNREACHABLE_DETAIL, status_code=status.HTTP_502_BAD_GATEWAY)
@@ -809,7 +812,7 @@ class _UpstreamPump:
                 if self._discarded > _TRAILER_GRACE_BYTES:
                     return
         except Exception as exc:
-            logger.warning("Tinfoil relay for %s ended early: %s", self._label, exc)
+            logger.warning("Tinfoil relay for %s ended early: %s", self._label, logged_exception_text(exc))
         if not self._discard:
             await self._queue.put(None)
 

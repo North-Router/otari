@@ -174,7 +174,13 @@ from gateway.services.providers import (
     unpriced_model_refusal,
 )
 from gateway.services.sovereignty import SovereigntyMap, SovereigntyService
-from gateway.services.upstream_redaction import PASSTHROUGH_PROVIDER_ERROR_DETAIL, stored_error_message
+from gateway.services.upstream_redaction import (
+    PASSTHROUGH_PROVIDER_ERROR_DETAIL,
+    _cut_links_to_provider,
+    logged_exception_text,
+    settlement_guard,
+    stored_error_message,
+)
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     resolve_workspace_id,
@@ -1405,7 +1411,8 @@ async def run_passthrough(
             await refund_reservation(db, reservation)
 
         # Shielded like the cancellation branch: a task cancelled mid-refund must not strand the hold.
-        await _finish_or_cancel(record_failure_and_refund())
+        async with settlement_guard(resolved.provider, resolved.model, e):
+            await _finish_or_cancel(record_failure_and_refund())
 
         missing = missing_credential(e)
         if missing is not None:
@@ -1434,7 +1441,13 @@ async def run_passthrough(
             ) from e
 
         _, error_class = classify_local_attempt_error(e)
-        logger.error("Provider call failed for %s:%s (%s): %s", resolved.provider, resolved.model, error_class, e)
+        logger.error(
+            "Provider call failed for %s:%s (%s): %s",
+            resolved.provider,
+            resolved.model,
+            error_class,
+            logged_exception_text(e),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure.unclassified_detail(PASSTHROUGH_PROVIDER_ERROR_DETAIL),
@@ -2134,11 +2147,12 @@ async def run_decision(
     call_key = str(uuid.uuid4())
     given_back = False
 
-    async def undo(*, keep_writes: bool = False) -> None:
+    async def undo(*, keep_writes: bool = False, provider_exc: BaseException | None = None) -> None:
         """The port commits nothing, so the session is rolled back first and the release lands in
         the refund's commit; one already released lands nothing. ``keep_writes`` commits what the
         port wrote with the refund instead. A failure is logged, never raised, so the caller gets
-        what ended the request.
+        what ended the request. ``provider_exc`` is the request's own failure this runs under,
+        when that failure can carry the provider's echo.
         """
         nonlocal given_back
         if given_back or reservation is None:
@@ -2154,7 +2168,12 @@ async def run_decision(
                         await billing.release_hold(
                             organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key
                         )
-                    except BaseException:
+                    except BaseException as hold_error:
+                        # undo() runs under the request's own failure, whose text can be the
+                        # provider's echo of it; the chain would print that through this line.
+                        # A chained raise prints its cause's context too, so cut those links.
+                        _cut_links_to_provider(hold_error, provider_exc)
+                        hold_error.__suppress_context__ = True
                         logger.exception(
                             "The hold of %s on organization %s is still claimed; release it by hand",
                             funding.hold,
@@ -2342,17 +2361,25 @@ async def run_decision(
                 status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status
             )
 
-            async def record_and_undo() -> None:
+            async def record_and_undo(provider_exc: BaseException) -> None:
                 try:
                     await log_writer.put(failed_row)
                 finally:
-                    await undo()
+                    await undo(provider_exc=provider_exc)
 
-            await run_to_completion(record_and_undo())
-            logger.error("Decision failed for %s:%s: %s", provider_name, model, exc)
+            # A write or refund failing here would chain the provider's echo of the request into
+            # whatever logs the escaping failure; the guard cuts those links.
+            async with settlement_guard(provider_name, model, exc):
+                await run_to_completion(record_and_undo(exc))
+            # The failure line sits after the guarded settlement so a settlement failure logs its own
+            # redacted trace instead of a second copy of this line.
+            logger.error("Decision failed for %s:%s: %s", provider_name, model, logged_exception_text(exc))
             raise exc.response from exc
-    except BaseException:
-        await _finish_or_cancel(undo())
+    except BaseException as exc:
+        # undo() awaits the billing port, so a failure in it chains this request's own failure,
+        # whose text can be the provider's echo; the guard cuts that link.
+        async with settlement_guard(provider_name, model, exc):
+            await _finish_or_cancel(undo(provider_exc=exc))
         raise
 
     # Set once the writer has the row, so settling again never publishes a second priced one.

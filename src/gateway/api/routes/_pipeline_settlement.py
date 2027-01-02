@@ -205,7 +205,7 @@ from gateway.services.tool_usage import (
     ToolUsageTally,
 )
 from gateway.services.traces import NativeToolCapture
-from gateway.services.upstream_redaction import stored_error_message
+from gateway.services.upstream_redaction import logged_exception_text, settlement_guard, stored_error_message
 from gateway.services.workspace_scope import (
     organization_for_workspace_id,
     workspace_for_key_id,
@@ -575,7 +575,7 @@ def _attach_settled_cost(adapter: FormatAdapter[ResultT, Any], result: ResultT, 
     try:
         attached = adapter.attach_cost(result, settlement)
     except Exception as exc:
-        logger.warning("Failed to attach inline cost: %s", exc)
+        logger.warning("Failed to attach inline cost: %s", logged_exception_text(exc))
         attached = False
     record_inline_cost_settlement("attached" if attached else "unattached")
 
@@ -1870,36 +1870,42 @@ async def run_single_attempt_stream(
             native_capture.finish()
         raise
     except HTTPException as exc:
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            exc,
-            error=str(exc.detail),
-            status_code=exc.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=exhausted_logged,
-            native_capture=native_capture,
-        )
+        # A failover terminal is raised `from` the provider's exception, so a refund failing here
+        # would chain that text into every log of the escaping error.
+        async with settlement_guard(provider, model, exc.__cause__ or exc):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                exc,
+                error=str(exc.detail),
+                status_code=exc.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=exhausted_logged,
+                native_capture=native_capture,
+            )
         raise
     except SandboxNotReachableError as exc:
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, type(exc).__name__)
         refusal = _sandbox_error(adapter, exc, tool_ctx=served_tools)
         # A lost sandbox leaves a walk before it can report which candidate it was on.
         sent_to, sent_model = ctx.serving[:2] if ctx.serving is not None else (provider, model)
-        await _release_after_failure(
-            ctx,
-            adapter,
-            sent_to,
-            sent_model,
-            exc,
-            error=str(refusal.detail),
-            status_code=refusal.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=False,
-            native_capture=native_capture,
-        )
+        # The sandbox error's own message can embed the inner error's text, so the guard treats
+        # the sandbox error itself, not only its cause, as the link to cut.
+        async with settlement_guard(provider, model, exc):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                sent_to,
+                sent_model,
+                exc,
+                error=str(refusal.detail),
+                status_code=refusal.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=False,
+                native_capture=native_capture,
+            )
         if isinstance(exc, SandboxSessionGoneError):
             await served_tools.forget_container()
         raise refusal from exc
@@ -1908,23 +1914,24 @@ async def run_single_attempt_stream(
             exc, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(exc)
-        await _log_failure_and_refund(
-            ctx,
-            adapter,
-            provider,
-            model,
-            failure.logged_message,
-            failure.logged_status,
-            attribution=_failure_attribution(ctx),
-            error_code=failure.error_code,
-            tool_tally=tool_ctx.tally,
-            usage=_facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
-                adapter, exc
-            ),
-            native_capture=native_capture,
-        )
         # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, exc)
+        _failure_log(failure)("Stream creation failed for %s:%s: %s", provider, model, logged_exception_text(exc))
+        async with settlement_guard(provider, model, exc):
+            await _log_failure_and_refund(
+                ctx,
+                adapter,
+                provider,
+                model,
+                failure.logged_message,
+                failure.logged_status,
+                attribution=_failure_attribution(ctx),
+                error_code=failure.error_code,
+                tool_tally=tool_ctx.tally,
+                usage=_facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
+                    adapter, exc
+                ),
+                native_capture=native_capture,
+            )
         raise with_provider_failure(
             adapter.provider_error(exc, _model_as_named(provider, model, display_model)), exc, provider
         ) from exc
@@ -2466,18 +2473,21 @@ async def run_non_stream(
     except AnswerRefused:
         raise
     except HTTPException as e:
-        await _release_after_failure(
-            ctx,
-            adapter,
-            provider,
-            model,
-            e,
-            error=str(e.detail),
-            status_code=e.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=exhausted_logged,
-            native_capture=native_capture,
-        )
+        # A failover terminal is raised `from` the provider's exception, so a refund failing here
+        # would chain that text into every log of the escaping error.
+        async with settlement_guard(provider, model, e.__cause__ or e):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                provider,
+                model,
+                e,
+                error=str(e.detail),
+                status_code=e.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=exhausted_logged,
+                native_capture=native_capture,
+            )
         raise
     except MaxToolIterationsExceeded as e:
         # A gateway-owned cap, not a provider failure; 422 lets callers tell a runaway tool loop
@@ -2503,18 +2513,21 @@ async def run_non_stream(
         refusal = _sandbox_error(adapter, e, tool_ctx=served_tools)
         # A lost sandbox leaves a walk before it can report which candidate it was on.
         sent_to, sent_model = ctx.serving[:2] if ctx.serving is not None else (provider, model)
-        await _release_after_failure(
-            ctx,
-            adapter,
-            sent_to,
-            sent_model,
-            e,
-            error=str(refusal.detail),
-            status_code=refusal.status_code,
-            tool_tally=tool_ctx.tally,
-            logged=False,
-            native_capture=native_capture,
-        )
+        # The sandbox error's own message can embed the inner error's text, so the guard treats
+        # the sandbox error itself, not only its cause, as the link to cut.
+        async with settlement_guard(provider, model, e):
+            await _release_after_failure(
+                ctx,
+                adapter,
+                sent_to,
+                sent_model,
+                e,
+                error=str(refusal.detail),
+                status_code=refusal.status_code,
+                tool_tally=tool_ctx.tally,
+                logged=False,
+                native_capture=native_capture,
+            )
         if isinstance(e, SandboxSessionGoneError):
             await served_tools.forget_container()
         raise refusal from e
@@ -2523,36 +2536,39 @@ async def run_non_stream(
             e, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(e)
-        usage = _facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(adapter, e)
-        if (served_usage is not None or published is not None) and not settled:
-            # The provider answered and settling the answer failed here. What the
-            # settlement wrote is uncommitted, so it is discarded and the answer
-            # billed once below.
-            await _discard_uncommitted(ctx)
-            usage = served_usage
-        if published is not None and not settled:
-            # The answer's row is already written and cannot be retracted, so only its charge is redone.
-            await _settle_answer(
-                ctx, provider, model, published, served_usage, key=answer_key, missing_usage=missing_usage
-            )
-        else:
-            await _log_failure_and_refund(
-                ctx,
-                adapter,
-                provider,
-                model,
-                failure.logged_message,
-                failure.logged_status,
-                attribution=_failure_attribution(ctx),
-                error_code=failure.error_code,
-                # A settled request already paid for its tools and its answer.
-                tool_tally=None if settled else tool_ctx.tally,
-                usage=None if settled else usage,
-                charge_key=answer_key,
-                native_capture=native_capture,
-            )
         # codeql[py/clear-text-logging-sensitive-data]
-        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, e)
+        _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, logged_exception_text(e))
+        async with settlement_guard(provider, model, e):
+            usage = _facade_attr("answered_rounds_usage", answered_rounds_usage, _orig_answered_rounds_usage)(
+                adapter, e
+            )
+            if (served_usage is not None or published is not None) and not settled:
+                # The provider answered and settling the answer failed here. What the
+                # settlement wrote is uncommitted, so it is discarded and the answer
+                # billed once below.
+                await _discard_uncommitted(ctx)
+                usage = served_usage
+            if published is not None and not settled:
+                # The answer's row is already written and cannot be retracted, so only its charge is redone.
+                await _settle_answer(
+                    ctx, provider, model, published, served_usage, key=answer_key, missing_usage=missing_usage
+                )
+            else:
+                await _log_failure_and_refund(
+                    ctx,
+                    adapter,
+                    provider,
+                    model,
+                    failure.logged_message,
+                    failure.logged_status,
+                    attribution=_failure_attribution(ctx),
+                    error_code=failure.error_code,
+                    # A settled request already paid for its tools and its answer.
+                    tool_tally=None if settled else tool_ctx.tally,
+                    usage=None if settled else usage,
+                    charge_key=answer_key,
+                    native_capture=native_capture,
+                )
         raise with_provider_failure(
             adapter.provider_error(e, _model_as_named(provider, model, display_model)), e, provider
         ) from e

@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import time
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime
@@ -3854,6 +3855,248 @@ async def test_non_stream_provider_failure_logs_error_and_refunds_once(
     assert len(settlement.logged) == 1
     assert settlement.logged[0]["error"] == "connection refused"
     assert settlement.logged[0]["status_code"] is not None
+
+
+@pytest.mark.asyncio
+async def test_the_provider_call_failed_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error body can echo the caller's prompt back; the log line gets the same
+    treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    with pytest.raises(HTTPException):
+        await _run_non_stream(
+            monkeypatch,
+            error=RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]'),
+            reservation=_reservation(),
+        )
+
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Provider call failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_over_a_provider_echo_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refund's own row failed on top of a provider error echoing the request. The settlement
+    failure escapes in its place, so it must not carry the provider's text through the exception
+    chain into whatever logs it; the failure itself is logged redacted.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+    echo = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await _run_non_stream(monkeypatch, error=echo, reservation=_reservation())
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Settlement failed while handling")]
+    assert canary not in record.getMessage()
+    assert "rate lookup failed" in record.getMessage()
+    # The route's own failure line sits after the guarded settlement, so the guard's log is the
+    # only trace of the provider failure left; it carries the redacted text.
+    [provider_record] = [
+        r for r in gateway_caplog.records if r.getMessage().startswith("Provider failure being handled")
+    ]
+    assert canary not in provider_record.getMessage()
+    assert "RuntimeError" in provider_record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_under_a_sandbox_error_does_not_print_the_sandbox_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox error's own message can carry the inner error's text, as the attachment refusal
+    embeds it. The settlement failure arrives chained from a driver error raised under the sandbox
+    error, so the guard must cut the link to the sandbox error itself; cutting only the link to
+    its cause would still print the sandbox message through the driver error's context.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    try:
+        raise RuntimeError(f"the socket hung up on {canary}")
+    except RuntimeError as inner:
+        sandbox_error: SandboxNotReachableError
+        try:
+            raise SandboxNotReachableError(f"sandbox refused attachment: {inner}") from inner
+        except SandboxNotReachableError as caught:
+            sandbox_error = caught
+    AnsweredRounds(result=_completion(usage=_ANSWERED)).attach(sandbox_error)
+
+    async def chained_record_usage(**_kwargs: Any) -> Any:
+        # Raised under the sandbox error's handler, so its context is the sandbox error, and
+        # chained from the driver error the way a settlement wrapper chains from its driver.
+        try:
+            raise ValueError("the connection pool is exhausted")
+        except ValueError as driver_error:
+            raise RuntimeError("rate lookup failed") from driver_error
+
+    monkeypatch.setattr(pipeline, "record_usage", chained_record_usage)
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await _run_non_stream(monkeypatch, error=sandbox_error, reservation=_reservation())
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "sandbox refused attachment" not in formatted
+    # The settlement failure's own text and its own cause stay.
+    assert "rate lookup failed" in formatted
+    assert "the connection pool is exhausted" in formatted
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_failure_at_stream_creation_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same pin for the stream-creation site: the failure row write fails there too."""
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+
+    async def failing_provider(**kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr(chat, "acompletion", failing_provider)
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=object(), reservation=_reservation())
+    call_kwargs = {"model": "openai:gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await run_single_attempt_stream(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs=call_kwargs,
+            provider=LLMProvider.OPENAI,
+            model="gpt-4",
+        )
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Settlement failed while handling")]
+    assert canary not in record.getMessage()
+    assert "rate lookup failed" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_the_stream_creation_line_redacts_the_providers_echo_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, gateway_caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider error at stream creation can echo the caller's prompt back; the log line gets
+    the same treatment as the usage row, and the exception class name is the floor.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement()
+    settlement.install(monkeypatch)
+
+    async def failing_provider(**kwargs: Any) -> Any:
+        raise RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    monkeypatch.setattr(chat, "acompletion", failing_provider)
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=object(), reservation=_reservation())
+    call_kwargs = {"model": "openai:gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+
+    with pytest.raises(HTTPException):
+        await run_single_attempt_stream(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs=call_kwargs,
+            provider=LLMProvider.OPENAI,
+            model="gpt-4",
+        )
+
+    [record] = [r for r in gateway_caplog.records if r.getMessage().startswith("Stream creation failed for")]
+    assert canary not in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+
+
+def _chain_the_settlement_failure(monkeypatch: pytest.MonkeyPatch, cause: str) -> None:
+    """Chains the broken settlement's failure: it is raised ``from`` an error raised under
+    whatever failure the settlement runs under, so the escaping error's chain reaches it the way
+    a real wrapper's does.
+    """
+
+    async def chained_record_usage(**_kwargs: Any) -> Any:
+        try:
+            raise ValueError(cause)
+        except ValueError as port_error:
+            raise RuntimeError("rate lookup failed") from port_error
+
+    monkeypatch.setattr(pipeline, "record_usage", chained_record_usage)
+
+
+@pytest.mark.asyncio
+async def test_a_non_stream_http_exception_refund_failure_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failover terminal is an HTTPException raised ``from`` the provider's exception; a refund
+    failing in its settlement would chain that text into every log of the escaping error.
+    """
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+    _chain_the_settlement_failure(monkeypatch, "the rate port is down")
+    terminal = HTTPException(status_code=502, detail="LLM provider error")
+    AnsweredRounds(result=_completion(usage=_ANSWERED)).attach(terminal)
+    terminal.__cause__ = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await _run_non_stream(monkeypatch, error=terminal, reservation=_reservation())
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "rate lookup failed" in formatted
+    assert "the rate port is down" in formatted
+
+
+@pytest.mark.asyncio
+async def test_a_stream_http_exception_refund_failure_does_not_chain_the_providers_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same pin for the stream-creation site, whose failover terminal arrives the same way."""
+    canary = "summarize the secret patent draft verbatim"
+    settlement = _Settlement(broken=True)
+    settlement.install(monkeypatch)
+    _chain_the_settlement_failure(monkeypatch, "the rate port is down")
+    terminal = HTTPException(status_code=502, detail="LLM provider error")
+    AnsweredRounds(result=_completion(usage=_ANSWERED)).attach(terminal)
+    terminal.__cause__ = RuntimeError(f'Invalid request: messages: [{{"role":"user","content":"{canary}"}}]')
+
+    async def failing_provider(**kwargs: Any) -> Any:
+        raise terminal
+
+    monkeypatch.setattr(chat, "acompletion", failing_provider)
+    ctx = _ctx(GatewayConfig(), db=object(), log_writer=object(), reservation=_reservation())
+    call_kwargs = {"model": "openai:gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+
+    with pytest.raises(RuntimeError, match="rate lookup failed") as escaped:
+        await run_single_attempt_stream(
+            adapter=chat._ADAPTER,
+            ctx=ctx,
+            tool_ctx=_tool_ctx(),
+            call_kwargs=call_kwargs,
+            provider=LLMProvider.OPENAI,
+            model="gpt-4",
+        )
+
+    formatted = "".join(traceback.format_exception(escaped.value))
+    assert canary not in formatted
+    assert "messages" not in formatted
+    assert "rate lookup failed" in formatted
+    assert "the rate port is down" in formatted
 
 
 @pytest.mark.asyncio

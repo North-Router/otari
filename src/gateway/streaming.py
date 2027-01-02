@@ -26,6 +26,7 @@ from gateway.core.usage import (
 )
 from gateway.log_config import logger
 from gateway.model_labeling import relabel_model
+from gateway.services.upstream_redaction import logged_exception_text
 
 if TYPE_CHECKING:
     from gateway.core.config import GatewayConfig
@@ -520,7 +521,9 @@ async def streaming_generator(
                 attach_settlement(cost_carrier, settlement)
             except Exception as attach_err:
                 # codeql[py/clear-text-logging-sensitive-data]
-                logger.error("Failed to attach streaming settlement for %s: %s", label, attach_err)
+                logger.error(
+                    "Failed to attach streaming settlement for %s: %s", label, logged_exception_text(attach_err)
+                )
         if terminal_buffer:
             final_chunk = terminal_buffer.pop()
             for buffered_chunk in terminal_buffer:
@@ -552,7 +555,7 @@ async def streaming_generator(
             logger.error("Failed to log streaming error usage: %s", _describe_settlement_error(log_err))
         log = logger.warning if is_external_failure is not None and is_external_failure(e) else logger.error
         # codeql[py/clear-text-logging-sensitive-data]
-        log("Streaming error for %s: %s", label, e)
+        log("Streaming error for %s: %s", label, logged_exception_text(e))
     finally:
         # A client disconnect cancels the response's anyio scope, which then
         # cancels every await made inside it, these included.

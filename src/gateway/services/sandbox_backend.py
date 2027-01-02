@@ -25,6 +25,7 @@ from gateway.ports.file_storage_port import FILE_STORE_ERRORS
 from gateway.services.code_execution import CONTAINER_ID_PREFIX, ContainerLease, SandboxContainers, new_container_id
 from gateway.services.tool_usage import TOOL_BUDGET_EXCEEDED_TEXT, TOOL_ERROR_SENTINEL, ToolUsageTally, is_tool_error
 from gateway.services.traces import RequestTrace, ToolSpans
+from gateway.services.upstream_redaction import logged_exception_text
 from gateway.types.code_execution import ResultBlock
 from gateway.types.tool_charges import gateway_tool_pricing_key
 
@@ -355,7 +356,7 @@ class SandboxBackend:
             try:
                 stored = await self._store_output(filename, budget)
             except SandboxNotReachableError as exc:
-                logger.warning("sandbox output %r could not be fetched: %s", filename, exc)
+                logger.warning("sandbox output %r could not be fetched: %s", filename, logged_exception_text(exc))
                 continue
             except OutputOverBudget:
                 logger.warning(
@@ -363,7 +364,7 @@ class SandboxBackend:
                 )
                 continue
             except Exception as exc:  # noqa: BLE001 - a storage failure must not fail the run
-                logger.warning("sandbox output %r could not be stored: %s", filename, exc)
+                logger.warning("sandbox output %r could not be stored: %s", filename, logged_exception_text(exc))
                 continue
             if stored is None:
                 continue

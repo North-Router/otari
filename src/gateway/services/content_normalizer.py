@@ -609,7 +609,8 @@ async def _normalize_block(
     try:
         text = await _extract_to_text(src, config, stats, upstream_user, country_gate, billed_workspace_id)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("content normalizer: extraction failed for %s: %s", src.kind, exc)
+        # The class only: a parser's error can quote the document text it choked on.
+        logger.warning("content normalizer: extraction failed for %s: %s", src.kind, type(exc).__name__)
         if src.needs_inline:
             raise ProviderUploadFailedError from exc
         return block
